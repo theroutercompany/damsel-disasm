@@ -196,13 +196,18 @@ fn a_trace_that_goes_over_its_ranges_again_and_again_is_followed_up_to_a_point_a
 
 #[test]
 fn processes_forked_past_the_ranges_held_start_with_no_memory_and_the_report_says_so() {
-    // 2,000 mappings, then 1,000 forks whose children never end: two
+    // 2,000 mappings, then 1,000 forks whose children never end and
+    // each go over one page of what they have (a child that does not
+    // shares the ranges of its parent, and holds none of its own): two
     // million ranges if every child kept a copy.
     let mut text = pages_side_by_side(2_000);
     for index in 0..1_000u32 {
         text.push_str(&format!("2.{index:06} fork() = {}\n", 1_000 + index));
     }
-    let report = report(read(&[(100, &text)]), &mut Files::default());
+    let child = format!("3.000000 mprotect({BASE:#x}, 4096, PROT_READ|PROT_WRITE) = 0\n");
+    let mut threads: Vec<(u32, &str)> = vec![(100, text.as_str())];
+    threads.extend((0..1_000u32).map(|index| (1_000 + index, child.as_str())));
+    let report = report(read(&threads), &mut Files::default());
     let notes = notes(&report);
     assert!(
         notes

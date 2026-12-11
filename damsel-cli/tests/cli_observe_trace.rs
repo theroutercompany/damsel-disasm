@@ -336,8 +336,10 @@ fn imported_logs_of_a_thread_with_no_end_leave_the_count_of_alarms_incomplete() 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_incomplete() {
-    // A time of day does not tell one day from the next, so a recording that ran past midnight
-    // is replayed out of order. A line whose time is before the one before it says the same.
+    // A time of day does not tell one day from the next, so a recording with times of day that
+    // shows no midnight may have run past one, and is marked. One that shows it (a time that goes
+    // back by more than half a day) is put in order of the days. A line whose time is a little
+    // before the one before it says the clock went back.
     let dir = work_dir("clock");
     let map = "mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f0000001000 <0.000001>";
     let protect = "mprotect(0x7f0000001000, 4096, PROT_READ|PROT_EXEC) = 0 <0.000001>";
@@ -354,10 +356,21 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         format!("23:59:59.000001 {map}\n00:00:00.000002 {protect}\n00:00:00.000003 {exit}\n"),
     )
     .expect("write log");
-    // A second log of the same recording, with a time of day too: the note counts the two logs.
+    // A second log of the same recording, past midnight too.
     std::fs::write(
         dir.join("night.301"),
         "23:59:59.000004 getpid() = 301 <0.000001>\n00:00:00.000005 +++ exited with 0 +++\n",
+    )
+    .expect("write log");
+    // Two logs with times of day that show no midnight: the note counts the two logs.
+    std::fs::write(
+        dir.join("day.300"),
+        format!("13:00:01.000001 {map}\n13:00:01.000002 {protect}\n13:00:01.000003 {exit}\n"),
+    )
+    .expect("write log");
+    std::fs::write(
+        dir.join("day.301"),
+        "13:00:01.000004 getpid() = 301 <0.000001>\n13:00:01.000005 +++ exited with 0 +++\n",
     )
     .expect("write log");
     // A clock that went back between the two calls.
@@ -386,17 +399,29 @@ fn a_recording_in_times_of_day_or_with_a_clock_that_went_back_leaves_the_count_i
         "{epoch:#}"
     );
     assert_eq!(epoch["alarms_incomplete"], false, "{epoch:#}");
+    // Past midnight, seen: the alarm of the epoch recording, and nothing to say.
     let night = report_of("night");
-    assert_eq!(night["alarms_incomplete"], true, "{night:#}");
-    assert!(
-        night["notes"].to_string().contains("record with -ttt"),
+    assert_eq!(night["alarms_incomplete"], false, "{night:#}");
+    assert_eq!(
+        night["alarms"].as_array().map(Vec::len),
+        Some(1),
         "{night:#}"
     );
     assert!(
-        night["notes"]
+        !night["notes"].to_string().contains("times of day"),
+        "{night:#}"
+    );
+    let day = report_of("day");
+    assert_eq!(day["alarms_incomplete"], true, "{day:#}");
+    assert!(
+        day["notes"].to_string().contains("record with -ttt"),
+        "{day:#}"
+    );
+    assert!(
+        day["notes"]
             .to_string()
             .contains("2 logs with times of day"),
-        "{night:#}"
+        "{day:#}"
     );
     let back = report_of("back");
     assert_eq!(back["alarms_incomplete"], true, "{back:#}");

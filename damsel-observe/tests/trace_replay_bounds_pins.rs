@@ -168,11 +168,13 @@ fn the_thread_that_ran_execve_is_gone_and_its_id_does_not_keep_the_old_memory() 
 const BASE: u64 = 0x7f10_0000_0000;
 
 #[test]
-fn a_fork_is_charged_for_every_range_it_copies() {
-    // 3,000 mappings and 4,000 forks of the process that holds them:
-    // twelve million units of work for a log of about half a megabyte,
-    // which allows less than ten million. A fork that cost one unit
-    // whatever it copies would never stop the replay.
+fn a_child_that_changes_its_ranges_is_charged_for_every_range_it_copies() {
+    // 3,000 mappings and 4,000 forks of the process that holds them,
+    // whose children each go over a page of them: a child holds the
+    // ranges of its parent until then, and copies them when it does,
+    // twelve million units of work for a log of about half a
+    // megabyte, which allows less than ten million. A copy that cost
+    // one unit whatever it copies would never stop the replay.
     const RANGES: u64 = 3_000;
     const FORKS: u32 = 4_000;
     let mut text = String::new();
@@ -188,15 +190,27 @@ fn a_fork_is_charged_for_every_range_it_copies() {
     for index in 0..FORKS {
         writeln!(text, "2.{index:06} fork() = {}", 1_000 + index).expect("write to a string");
     }
-    let report = report(read(&[(100, &text)]));
+    let children: Vec<(u32, String)> = (0..FORKS)
+        .map(|index| {
+            (
+                1_000 + index,
+                format!("2.{index:06} mprotect({BASE:#x}, 4096, {RW}) = 0\n"),
+            )
+        })
+        .collect();
+    let mut threads: Vec<(u32, &str)> = vec![(100, text.as_str())];
+    threads.extend(children.iter().map(|(tid, text)| (*tid, text.as_str())));
+    let report = report(read(&threads));
     let stopped = report["replay_stopped_at"].as_u64().expect("stopped");
+    // The forks and the calls of the children alternate from event
+    // 3,000 on.
     let first_fork = RANGES;
     assert!(
-        (first_fork..first_fork + u64::from(FORKS)).contains(&stopped),
+        (first_fork..first_fork + 2 * u64::from(FORKS)).contains(&stopped),
         "{stopped}"
     );
-    // Ten million units at 3,001 a fork: not past the 3,500th.
-    assert!(stopped < first_fork + 3_500, "{stopped}");
+    // Ten million units at 3,001 a copy: not past the 3,500th.
+    assert!(stopped < first_fork + 2 * 3_500, "{stopped}");
     assert!(
         notes(&report)
             .iter()
