@@ -508,13 +508,54 @@ fn a_refused_mprotect_has_changed_the_mappings_before_the_one_it_was_refused_at(
 }
 
 #[test]
+fn a_refused_mprotect_at_pages_no_traced_call_mapped_may_have_changed_every_range() {
+    // Recorded (`eacces3.c`, linked static): a mapping of `a.bin`
+    // (opened O_RDWR, mapped PROT_READ) just below `[vvar]`, which the
+    // kernel mapped and no traced call shows. `mprotect` over the
+    // mapping and the first page of `[vvar]` is refused with EACCES, and
+    // the mapping is writable by then: the program wrote a `ret` into
+    // it, made it r-x and ran it. Shared in one run, private in the
+    // other.
+    for directory in ["eacces-vvar/t", "eacces-vvar-private/t"] {
+        let report = recorded(directory);
+        assert_eq!(
+            kinds(&report),
+            [vec!["writable_to_executable"]],
+            "{directory}: {:?}",
+            report["alarms"]
+        );
+        assert_eq!(report["alarms_incomplete"], false, "{directory}");
+    }
+}
+
+#[test]
+fn a_refused_mprotect_that_changed_nothing_does_not_hide_the_one_that_changed_a_mapping_before_it()
+{
+    // Recorded (`eacces2.c`): a shared mapping W of `a.bin` (O_RDWR), a
+    // two-page shared mapping of `b.bin` (O_RDONLY) cut in two by
+    // `mprotect(second page, PROT_NONE)`. Call 1, over both pages of
+    // `b.bin`, is refused at the first page and changes nothing. Call 2,
+    // over W and the first page of `b.bin`, is refused at that page
+    // after W was made writable: the program wrote into W and ran it.
+    let report = recorded("eacces-twice/t");
+    assert_eq!(
+        kinds(&report),
+        [vec!["writable_to_executable"]],
+        "{:?}",
+        report["alarms"]
+    );
+    assert_eq!(report["alarms_incomplete"], false);
+}
+
+#[test]
 fn a_child_that_makes_a_whole_shared_mapping_writable_as_its_first_change_raises_the_alarm() {
     // Recorded: the parent maps a file shared and r-x, forks, and the
     // child makes exactly that mapping writable (the first call of the
     // child that changes memory). The pages are mapped by two processes
-    // and were executable. The second log maps 8192 bytes and the call
-    // names half of them, so the call splits the range (that case
-    // raised the alarm before).
+    // and were executable. The first log is recorded. The second is
+    // written from it (the same log with a mapping of 8192 bytes, so
+    // that the call names half of it and splits the range; that case
+    // raised the alarm before): it is not a recording.
     for directory in [
         "fork-child-mprotects-whole-range/t",
         "fork-child-mprotects-split-range/t",
@@ -610,4 +651,43 @@ fn the_alarm_of_a_huge_page_mapping_covers_the_whole_mapping() {
         .map(|alarm| alarm["length"].as_u64().unwrap())
         .collect();
     assert_eq!(lengths, [0x20_0000, 0x4000_0000, 0x20_0000, 0x1_0000]);
+}
+
+#[test]
+fn a_huge_page_size_the_log_does_not_give_as_strace_prints_it_is_a_call_not_followed() {
+    // Written, not recorded: no kernel returns from a call with these
+    // operands, so only a log that was changed holds them. The operand
+    // of `<<MAP_HUGE_SHIFT` is a number from 1 to 63 and the size it
+    // gives is at least a page and at most 16 GiB (34, the largest any
+    // kernel has); a flags number with the shift in its bits is read the
+    // same way.
+    let line = |flags: &str| {
+        format!(
+            "1.000000 mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|{flags}, -1, 0) = {BASE:#x}\n"
+        )
+    };
+    for operand in [
+        "0<<MAP_HUGE_SHIFT",
+        "11<<MAP_HUGE_SHIFT",
+        "64<<MAP_HUGE_SHIFT",
+        "x<<MAP_HUGE_SHIFT",
+        "4294967317<<MAP_HUGE_SHIFT",
+        "35<<MAP_HUGE_SHIFT",
+        "63<<MAP_HUGE_SHIFT",
+        "0x8c000000",
+    ] {
+        let report = report(read(&[(100, &line(operand))]));
+        assert!(
+            notes(&report)
+                .iter()
+                .any(|note| note.contains("calls that change memory were not followed")),
+            "{operand}: {:?}",
+            report["notes"]
+        );
+        assert_eq!(report["alarms_incomplete"], true, "{operand}");
+    }
+    // The largest size is followed.
+    let report = report(read(&[(100, &line("34<<MAP_HUGE_SHIFT"))]));
+    assert_eq!(report["alarms_incomplete"], false, "{:?}", report["notes"]);
+    assert_eq!(report["alarms"][0]["length"], 1u64 << 34);
 }

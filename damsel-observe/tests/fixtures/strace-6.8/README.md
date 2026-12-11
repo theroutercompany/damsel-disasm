@@ -378,7 +378,8 @@ over a mapping of a file that can be written and a shared mapping of one that
 cannot fails with EACCES, and the kernel has made the first one writable.
 `fork-child-mprotects-whole-range/` (`forkwx.c`): the child makes exactly the
 shared mapping of its parent writable. `fork-child-mprotects-split-range/` is
-the same program with a mapping of 8192 bytes (so that the call splits it).
+not a recording: it is that log written with a mapping of 8192 bytes (one
+number changed) so that the call splits the range.
 
 ```c
 /* eacces.c */
@@ -437,6 +438,108 @@ int main(void) {
   int st; waitpid(c, &st, 0);
   ((void (*)(void))p)();
   fprintf(stderr, "parent ran code the child wrote (child status %d)\n", st);
+  return 0;
+}
+```
+
+## Logs added for the second review of the follow-ups (`tests/trace_replay_followups.rs`)
+
+Recorded with strace 6.8 on Linux 6.18, one run each (the directory of the
+working files is replaced by `/work`):
+
+    cc -O1 -g0 eacces2.c -o eacces2
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-twice/t ./eacces2
+    cc -O1 -g0 -static eacces3.c -o eacces3
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-vvar/t ./eacces3
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-vvar-private/t ./eacces3 private
+
+`eacces3` is linked `-static` so that the page below `[vvar]` is free.
+
+`eacces-vvar/` and `eacces-vvar-private/` (`eacces3.c`): a mapping of `a.bin`
+(opened O_RDWR, mapped PROT_READ; shared in one run, private in the other)
+just below `[vvar]`. `mprotect` over the mapping and the first page of
+`[vvar]` is refused with EACCES at `[vvar]`, which no traced call mapped, after
+the mapping was made writable. The program writes a `ret` into the mapping,
+makes it r-x and runs it.
+
+`eacces-twice/` (`eacces2.c`): a shared mapping of `a.bin` (O_RDWR), then a
+two-page shared mapping of `b.bin` (O_RDONLY) cut in two by a `mprotect` of
+its second page to PROT_NONE. A `mprotect` of both pages of `b.bin` is refused
+at the first page and changes nothing. A second one over the mapping of
+`a.bin` and that page is refused at the same page after the mapping of `a.bin`
+was made writable.
+
+```c
+/* eacces2.c */
+// Round 2 probe for refused_from. A shared mapping W of a file opened O_RDWR
+// (mapped PROT_READ), then a shared two-page mapping X of a file opened
+// O_RDONLY, cut in two ranges by a mprotect(PROT_NONE) of its second page.
+// Call 1: mprotect(X, RW) = EACCES at X0 (nothing changed).
+// Call 2: mprotect(W + X0, RW) = EACCES at X0, after W was made writable.
+// The program then writes a ret into W, makes it r-x and runs it.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(void) {
+  int a = open("/work/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int b0 = open("/work/b.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096); ftruncate(b0, 8192); close(b0);
+  int b = open("/work/b.bin", O_RDONLY);
+  char *base = mmap(NULL, 12288, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *pw = mmap(base, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, a, 0);
+  char *px = mmap(base + 4096, 8192, PROT_READ, MAP_SHARED | MAP_FIXED, b, 0);
+  int r0 = mprotect(px + 4096, 4096, PROT_NONE);
+  int r1 = mprotect(px, 8192, PROT_READ | PROT_WRITE);
+  int e1 = errno;
+  int r2 = mprotect(base, 8192, PROT_READ | PROT_WRITE);
+  int e2 = errno;
+  pw[0] = (char)0xc3; // faults unless W became writable
+  fprintf(stderr, "split=%d first=%d/%d second=%d/%d wrote=%02x\n", r0, r1, e1, r2, e2, (unsigned char)pw[0]);
+  int r3 = mprotect(pw, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pw)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r3);
+  return 0;
+}
+```
+
+```c
+/* eacces3.c */
+// Round 2 probe for refused_from. A shared mapping W of a file opened O_RDWR
+// (mapped PROT_READ) placed just below [vvar], which the kernel mapped before
+// the first traced call and which may never be writable. One mprotect(RW) over
+// W and the first page of [vvar] is refused with EACCES at [vvar], after W was
+// made writable (W is private with the argument "private"). The program writes a ret into W, makes it r-x and runs it.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  int priv = argc > 1 && !strcmp(argv[1], "private");
+  unsigned long vvar = 0, lo, hi;
+  char line[512];
+  FILE *maps = fopen("/proc/self/maps", "r");
+  while (fgets(line, sizeof line, maps))
+    if (strstr(line, "[vvar]") && sscanf(line, "%lx-%lx", &lo, &hi) == 2) vvar = lo;
+  fclose(maps);
+  if (!vvar) return 2;
+  int a = open("/work/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096);
+  char *pw = mmap((void *)(vvar - 4096), 4096, PROT_READ, (priv ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED_NOREPLACE, a, 0);
+  if (pw == MAP_FAILED) return 3;
+  int r = mprotect(pw, 8192, PROT_READ | PROT_WRITE);
+  int e = errno;
+  pw[0] = (char)0xc3; // faults unless W became writable
+  fprintf(stderr, "mprotect=%d errno=%d wrote=%02x\n", r, e, (unsigned char)pw[0]);
+  int r3 = mprotect(pw, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pw)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r3);
   return 0;
 }
 ```

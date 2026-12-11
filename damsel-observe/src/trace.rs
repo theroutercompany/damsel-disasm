@@ -3396,6 +3396,70 @@ mod replay_pins {
         }
     }
 
+    fn work_meter(work: u64) -> Meter {
+        Meter {
+            work_left: work,
+            ..meter(10)
+        }
+    }
+
+    fn pages_of(runs: &[(u64, u64)]) -> Pages {
+        let mut meter = meter(100);
+        let mut pages = Pages::default();
+        for (from, to) in runs {
+            pages.add(*from, *to, &mut meter);
+        }
+        pages
+    }
+
+    #[test]
+    fn meets_asks_for_a_page_in_both_sets_within_the_range() {
+        let mut meter = meter(10);
+        let held = pages_of(&[(0, 10), (20, 30)]);
+        // Neither is all.
+        assert!(held.meets(&pages_of(&[(5, 6)]), 0, 40, &mut meter));
+        assert!(!held.meets(&pages_of(&[(10, 20)]), 0, 40, &mut meter));
+        assert!(held.meets(&pages_of(&[(25, 26)]), 0, 40, &mut meter));
+        // A run that starts before the range is cut at its start.
+        assert!(held.meets(&pages_of(&[(6, 7)]), 5, 8, &mut meter));
+        assert!(!held.meets(&pages_of(&[(0, 4)]), 5, 8, &mut meter));
+        // A run that ends where the range starts is not in it.
+        assert!(!held.meets(&pages_of(&[(0, 10)]), 10, 20, &mut meter));
+        // A run that starts at the end of the range is not in it.
+        assert!(!held.meets(&pages_of(&[(20, 30)]), 10, 20, &mut meter));
+        // Nothing in an empty range.
+        assert!(!held.meets(&pages_of(&[(0, 10)]), 5, 5, &mut meter));
+    }
+
+    #[test]
+    fn meets_with_all_of_one_side_asks_the_other_side_alone() {
+        let mut meter = meter(10);
+        let all = Pages {
+            all: true,
+            ..Pages::default()
+        };
+        let some = pages_of(&[(5, 6)]);
+        assert!(all.meets(&some, 0, 10, &mut meter));
+        assert!(!all.meets(&some, 6, 10, &mut meter));
+        assert!(some.meets(&all, 0, 10, &mut meter));
+        assert!(!some.meets(&all, 6, 10, &mut meter));
+        assert!(!all.meets(&Pages::default(), 0, 10, &mut meter));
+        assert!(!Pages::default().meets(&all, 0, 10, &mut meter));
+    }
+
+    #[test]
+    fn meets_says_yes_when_the_work_is_out() {
+        // The pages do not meet, and a visited run costs one unit.
+        let held = pages_of(&[(0, 10)]);
+        let other = pages_of(&[(20, 30)]);
+        let mut meter = work_meter(0);
+        assert!(held.meets(&other, 0, 40, &mut meter));
+        assert!(meter.exhausted);
+        let mut meter = work_meter(1);
+        assert!(!held.meets(&other, 0, 40, &mut meter));
+        assert_eq!(meter.work_left, 0);
+    }
+
     #[test]
     fn runs_of_pages_that_touch_or_overlap_are_one_run() {
         let mut meter = meter(10);
