@@ -19,9 +19,28 @@
 //! The stack-pointer adjustments fold when they are plain constant
 //! lowerings in the entry block and constant raises (or a reset from the
 //! frame pointer, x86 `leave`) in the exits, and the stack pointer is back
-//! at its entry value at every exit. The frame-pointer setup (`mov x29,
-//! sp`, `add x29, sp, #n`, `mov rbp, rsp`) folds when the frame pointer
-//! itself is one of the folded pairs.
+//! at its entry value at every exit. They fold only if every statement
+//! that stays visible and names `sp` sees the same `sp` offset, the body
+//! offset (after the lowerings); otherwise the function keeps its `sp`
+//! updates, because a line like `*(sp + 0x8)` must mean one slot.
+//!
+//! The frame-pointer setup (`mov x29, sp`, `add x29, sp, #n`, `mov rbp,
+//! rsp`) folds when the frame pointer itself is one of the folded pairs
+//! and no statement that stays visible names the frame pointer. Where the
+//! body still says `fp - 4` next to `sp + 8`, the setup stays, so the
+//! relation `fp = sp + 0x10` is on the page.
+//!
+//! A register that holds a copy of `sp` or `fp` (`mov x9, sp`) and is
+//! dereferenced is placed when its offset is known (the access counts as
+//! an access of that slot); when it is not known (an indexed access, a
+//! copy that came from another block), no save or restore folds.
+//!
+//! The fold line counts the instructions it names. They are exactly the
+//! `elided` entries whose reason is one of the frame reasons (callee-saved
+//! register save or restore, stack frame setup or teardown, frame pointer
+//! setup); pointer authentication and other DEC-F07 entries have no line
+//! and are not counted. A folded address is on the fold line and in
+//! `elided`, never on a body line.
 //!
 //! An instruction folds only when every statement it lifted to folds (a
 //! pre-indexed `stp` is two stores and an `sp` update). Anything the model
@@ -40,7 +59,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrameElision {
     pub site: u64,
-    pub mnemonic: &'static str,
+    /// The mnemonic of the decoded instruction.
+    pub mnemonic: String,
     /// The reason for the `elided` array.
     pub reason: String,
     pub save_restore: bool,
@@ -64,7 +84,7 @@ pub(crate) fn apply(function: &IrFunction, plan: &[FrameElision]) -> IrFunction 
             match by_site.get(&site_of(&statement)) {
                 Some(entry) => {
                     if seen.insert(entry.site) {
-                        statements.push(elided_marker(entry.mnemonic, entry.site));
+                        statements.push(elided_marker(&entry.mnemonic, entry.site));
                     }
                 }
                 None => statements.push(statement),
@@ -160,6 +180,16 @@ struct Context {
     setup: Option<Id>,
     fp_other_write: bool,
     final_offsets: BTreeMap<usize, i64>,
+    /// The stack pointer offset each statement is evaluated at.
+    offsets: BTreeMap<Id, i64>,
+    /// Registers that are ever assigned a copy of the stack or frame
+    /// pointer (or of such a copy, plus or minus a constant).
+    copy_regs: BTreeSet<String>,
+    /// In the block being walked: the frame position a copy register
+    /// holds, or `None` once it holds something else.
+    block_copies: BTreeMap<String, Option<i64>>,
+    /// A copy register is used in a way the pass cannot place.
+    copy_unknown: bool,
 }
 
 /// Position of the frame address an expression names, relative to the
@@ -218,7 +248,10 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
         return None;
     }
 
-    let mut ctx = Context::default();
+    let mut ctx = Context {
+        copy_regs: copy_registers(function),
+        ..Context::default()
+    };
     let (entry_offset, entry_fp) = walk(&mut ctx, function, entry, 0, None, true)?;
     for index in 0..function.blocks.len() {
         if index != entry {
@@ -263,6 +296,17 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
         }
     }
 
+    // The body offset: where the entry block's lowerings leave the stack
+    // pointer. The model allows no raise before the last lowering there.
+    let body_offset = ctx
+        .offsets
+        .iter()
+        .filter(|(id, _)| id.block == entry)
+        .map(|(_, offset)| *offset)
+        .chain(ctx.final_offsets.get(&entry).copied())
+        .min()
+        .unwrap_or(0);
+
     // Registers whose save and restore are exact.
     let mut registers: BTreeSet<String> = BTreeSet::new();
     let mut restores: BTreeMap<Id, String> = BTreeMap::new();
@@ -299,13 +343,13 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
             }
             matched.push(restore);
         }
-        if !exact {
+        if !exact || ctx.copy_unknown {
             continue;
         }
         let overlaps = |start: i64, width: u64| {
-            // An access whose width the lift does not know counts by its
-            // first byte.
-            let width = (width as i64).max(1);
+            // An access whose width the lift does not know counts as a
+            // full register, the safe side.
+            let width = if width == 0 { 8 } else { width as i64 };
             start < slot + 8 && *slot < start + width
         };
         let others = ctx
@@ -364,6 +408,32 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
             frame_pointer = false;
             changed = true;
         }
+        // The setup stays while a visible statement names the frame
+        // pointer: the reader needs `fp = sp + n` to place it.
+        if frame_pointer {
+            let named = sites.values().flatten().any(|id| {
+                ctx.setup != Some(*id)
+                    && categorize(*id, &registers, frame, frame_pointer).is_none()
+                    && statement_names(&function.blocks[id.block].statements[id.index], "fp")
+            });
+            if named {
+                frame_pointer = false;
+                changed = true;
+            }
+        }
+        // The stack pointer adjustments fold only if every visible
+        // statement that names `sp` sees the body offset.
+        if frame {
+            let moved = sites.values().flatten().any(|id| {
+                categorize(*id, &registers, frame, frame_pointer).is_none()
+                    && statement_names(&function.blocks[id.block].statements[id.index], "sp")
+                    && ctx.offsets.get(id) != Some(&body_offset)
+            });
+            if moved {
+                frame = false;
+                changed = true;
+            }
+        }
         for ids in sites.values() {
             let categories: Vec<Option<Category>> = ids
                 .iter()
@@ -396,7 +466,6 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
         }
     }
 
-    let x86 = uses_x86_registers(function);
     let mut plan = Vec::new();
     for (site, ids) in &sites {
         let categories: Vec<Option<Category>> = ids
@@ -406,10 +475,6 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
         if categories.iter().any(|c| c.is_none()) {
             continue;
         }
-        let statements: Vec<&IrStatement> = ids
-            .iter()
-            .map(|id| &function.blocks[id.block].statements[id.index])
-            .collect();
         let has = |wanted: Category| categories.contains(&Some(wanted));
         let lowers = ids
             .iter()
@@ -433,7 +498,7 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
         }
         plan.push(FrameElision {
             site: *site,
-            mnemonic: mnemonic(&statements, x86),
+            mnemonic: function.mnemonics.get(site)?.clone(),
             reason: reasons.join(" and "),
             save_restore: has(Category::Save) || has(Category::Restore),
             frame: has(Category::Frame),
@@ -441,120 +506,6 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
         });
     }
     Some(plan)
-}
-
-fn uses_x86_registers(function: &IrFunction) -> bool {
-    fn x86_name(name: &str) -> bool {
-        matches!(
-            name,
-            "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "flags"
-        )
-    }
-    fn in_expr(expression: &IrExpr) -> bool {
-        match expression {
-            IrExpr::Value(IrValue::Register(name)) => x86_name(name),
-            IrExpr::Value(_) => false,
-            IrExpr::BinOp { lhs, rhs, .. } => in_expr(lhs) || in_expr(rhs),
-            IrExpr::Select {
-                taken, not_taken, ..
-            } => in_expr(taken) || in_expr(not_taken),
-            IrExpr::AddrOf { base, .. } => x86_name(base),
-            IrExpr::IndexedAddr { base, index, .. } => x86_name(base) || x86_name(index),
-            IrExpr::SegmentAddr { .. } => false,
-        }
-    }
-    function
-        .blocks
-        .iter()
-        .flat_map(|b| &b.statements)
-        .any(|s| match s {
-            IrStatement::Assign {
-                destination,
-                expression,
-                ..
-            } => x86_name(destination) || in_expr(expression),
-            IrStatement::Load {
-                destination,
-                address,
-                ..
-            } => x86_name(destination) || in_expr(address),
-            IrStatement::Store { address, value, .. } => in_expr(address) || in_expr(value),
-            _ => false,
-        })
-}
-
-/// The mnemonic of the instruction the statements came from.
-fn mnemonic(statements: &[&IrStatement], x86: bool) -> &'static str {
-    let stores = statements
-        .iter()
-        .filter(|s| matches!(s, IrStatement::Store { .. }))
-        .count();
-    let loads = statements
-        .iter()
-        .filter(|s| matches!(s, IrStatement::Load { .. }))
-        .count();
-    let mut sp_assign: Option<&IrExpr> = None;
-    let mut fp_assign: Option<&IrExpr> = None;
-    for statement in statements {
-        if let IrStatement::Assign {
-            destination,
-            expression,
-            ..
-        } = statement
-        {
-            match canon(destination).as_str() {
-                "sp" => {
-                    // `leave` resets from the frame pointer, then adds.
-                    if !matches!(sp_assign, Some(IrExpr::Value(_))) {
-                        sp_assign = Some(expression);
-                    }
-                }
-                "fp" => fp_assign = Some(expression),
-                _ => {}
-            }
-        }
-    }
-    let reset = matches!(sp_assign, Some(IrExpr::Value(_)));
-    if x86 {
-        if reset && loads > 0 {
-            return "leave";
-        }
-        if stores > 0 {
-            return "push";
-        }
-        if loads > 0 {
-            return "pop";
-        }
-    } else {
-        if stores > 1 {
-            return "stp";
-        }
-        if stores == 1 {
-            return "str";
-        }
-        if loads > 1 {
-            return "ldp";
-        }
-        if loads == 1 {
-            return "ldr";
-        }
-    }
-    if reset {
-        return "mov";
-    }
-    if let Some(expression) = fp_assign {
-        return if matches!(expression, IrExpr::Value(_)) {
-            "mov"
-        } else {
-            "add"
-        };
-    }
-    match sp_assign {
-        Some(IrExpr::BinOp {
-            op: IrBinOp::Sub, ..
-        }) => "sub",
-        _ => "add",
-    }
 }
 
 /// Walk one block, tracking the stack pointer and the frame pointer
@@ -570,8 +521,10 @@ fn walk(
 ) -> Option<(i64, Option<i64>)> {
     let mut offset = start_offset;
     let mut fp = start_fp;
+    ctx.block_copies.clear();
     for (index, statement) in function.blocks[block].statements.iter().enumerate() {
         let id = Id { block, index };
+        ctx.offsets.insert(id, offset);
         match statement {
             IrStatement::Assign {
                 destination,
@@ -650,6 +603,11 @@ fn walk(
                     continue;
                 }
                 scan(ctx, id, expression, true, offset, fp, is_entry)?;
+                let copy = copy_position(ctx, expression, offset, fp);
+                if copy.is_none() && mentions_copy(ctx, expression) {
+                    ctx.copy_unknown = true;
+                }
+                ctx.block_copies.insert(destination.clone(), copy);
                 touch(ctx, id, &destination, is_entry);
             }
             IrStatement::Load {
@@ -663,7 +621,8 @@ fn walk(
                     return None;
                 }
                 let width = u64::from(access.bytes);
-                let position = frame_address(ctx, id, address, offset, fp, is_entry)?;
+                let position = frame_address(ctx, id, address, offset, fp, is_entry, width)?;
+                ctx.block_copies.insert(destination.clone(), None);
                 if let Some(position) = position {
                     ctx.accesses.push((position, width, id));
                     ctx.loads.push((id, destination.clone(), position, width));
@@ -683,7 +642,7 @@ fn walk(
                 ..
             } => {
                 let width = u64::from(access.bytes);
-                let position = frame_address(ctx, id, address, offset, fp, is_entry)?;
+                let position = frame_address(ctx, id, address, offset, fp, is_entry, width)?;
                 if let Some(position) = position {
                     ctx.accesses.push((position, width, id));
                     if is_entry
@@ -737,6 +696,7 @@ fn frame_address(
     offset: i64,
     fp: Option<i64>,
     is_entry: bool,
+    width: u64,
 ) -> Option<Option<i64>> {
     match address {
         IrExpr::AddrOf { base, displacement } => match base_position(base, offset, fp) {
@@ -745,6 +705,18 @@ fn frame_address(
                 let base = canon(base);
                 if base == "sp" {
                     return None;
+                }
+                // A dereference through a copy of the stack or frame
+                // pointer: an access of that slot when it is known.
+                if ctx.copy_regs.contains(&base) {
+                    match ctx.block_copies.get(&base) {
+                        Some(Some(position)) => {
+                            let slot = position.checked_add(*displacement)?;
+                            ctx.accesses.push((slot, width.max(8), id));
+                        }
+                        Some(None) => {}
+                        None => ctx.copy_unknown = true,
+                    }
                 }
                 touch(ctx, id, &base, is_entry);
                 Some(None)
@@ -824,10 +796,151 @@ fn scan(
             if is_frame_register(base) || is_frame_register(index) {
                 return None;
             }
+            for register in [canon(base), canon(index)] {
+                if ctx.copy_regs.contains(&register)
+                    && ctx.block_copies.get(&register) != Some(&None)
+                {
+                    ctx.copy_unknown = true;
+                }
+            }
             touch(ctx, id, &canon(base), is_entry);
             touch(ctx, id, &canon(index), is_entry);
         }
         IrExpr::SegmentAddr { .. } => {}
     }
     Some(())
+}
+
+/// The registers that are ever assigned the stack or frame pointer, or a
+/// register that holds one, plus or minus a constant.
+fn copy_registers(function: &IrFunction) -> BTreeSet<String> {
+    let mut copies: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let before = copies.len();
+        for statement in function.blocks.iter().flat_map(|b| &b.statements) {
+            let IrStatement::Assign {
+                destination,
+                expression,
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            let destination = canon(destination);
+            if destination == "sp" || destination == "fp" {
+                continue;
+            }
+            let source = match expression {
+                IrExpr::Value(IrValue::Register(register)) => Some(register),
+                IrExpr::BinOp {
+                    op: IrBinOp::Add | IrBinOp::Sub,
+                    lhs,
+                    rhs,
+                } => match (&**lhs, &**rhs) {
+                    (
+                        IrExpr::Value(IrValue::Register(register)),
+                        IrExpr::Value(IrValue::Const(_)),
+                    ) => Some(register),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(register) = source {
+                let register = canon(register);
+                if register == "sp" || register == "fp" || copies.contains(&register) {
+                    copies.insert(destination);
+                }
+            }
+        }
+        if copies.len() == before {
+            return copies;
+        }
+    }
+}
+
+/// The frame position an assigned expression holds: a copy of the stack
+/// or frame pointer, or of a known copy, plus or minus a constant.
+fn copy_position(ctx: &Context, expression: &IrExpr, offset: i64, fp: Option<i64>) -> Option<i64> {
+    let held = |register: &str| match canon(register).as_str() {
+        "sp" => Some(offset),
+        "fp" => fp,
+        other => ctx.block_copies.get(other).copied().flatten(),
+    };
+    match expression {
+        IrExpr::Value(IrValue::Register(register)) => held(register),
+        IrExpr::BinOp { op, lhs, rhs } => match (&**lhs, &**rhs, op) {
+            (
+                IrExpr::Value(IrValue::Register(register)),
+                IrExpr::Value(IrValue::Const(amount)),
+                IrBinOp::Add | IrBinOp::Sub,
+            ) => {
+                let amount = constant(*amount)?;
+                let signed = if matches!(op, IrBinOp::Add) {
+                    amount
+                } else {
+                    -amount
+                };
+                held(register)?.checked_add(signed)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether an expression reads a register that may hold a copy of the
+/// stack or frame pointer.
+fn mentions_copy(ctx: &Context, expression: &IrExpr) -> bool {
+    let may_hold = |register: &str| {
+        let register = canon(register);
+        ctx.copy_regs.contains(&register) && ctx.block_copies.get(&register) != Some(&None)
+    };
+    match expression {
+        IrExpr::Value(IrValue::Register(register)) => may_hold(register),
+        IrExpr::Value(_) | IrExpr::SegmentAddr { .. } => false,
+        IrExpr::BinOp { lhs, rhs, .. } => mentions_copy(ctx, lhs) || mentions_copy(ctx, rhs),
+        IrExpr::Select {
+            taken, not_taken, ..
+        } => mentions_copy(ctx, taken) || mentions_copy(ctx, not_taken),
+        IrExpr::AddrOf { base, .. } => may_hold(base),
+        IrExpr::IndexedAddr { base, index, .. } => may_hold(base) || may_hold(index),
+    }
+}
+
+/// Whether a statement names the register (by canonical name) anywhere.
+fn statement_names(statement: &IrStatement, register: &str) -> bool {
+    fn in_expr(expression: &IrExpr, register: &str) -> bool {
+        match expression {
+            IrExpr::Value(IrValue::Register(name)) => canon(name) == register,
+            IrExpr::Value(_) | IrExpr::SegmentAddr { .. } => false,
+            IrExpr::BinOp { lhs, rhs, .. } => in_expr(lhs, register) || in_expr(rhs, register),
+            IrExpr::Select {
+                taken, not_taken, ..
+            } => in_expr(taken, register) || in_expr(not_taken, register),
+            IrExpr::AddrOf { base, .. } => canon(base) == register,
+            IrExpr::IndexedAddr { base, index, .. } => {
+                canon(base) == register || canon(index) == register
+            }
+        }
+    }
+    match statement {
+        IrStatement::Assign {
+            destination,
+            expression,
+            ..
+        } => canon(destination) == register || in_expr(expression, register),
+        IrStatement::Load {
+            destination,
+            address,
+            ..
+        } => canon(destination) == register || in_expr(address, register),
+        IrStatement::Store { address, value, .. } => {
+            in_expr(address, register) || in_expr(value, register)
+        }
+        IrStatement::Call {
+            target: IrCallTarget::Register(name),
+            ..
+        } => canon(name) == register,
+        IrStatement::Call { .. } | IrStatement::Unknown { .. } => false,
+    }
 }

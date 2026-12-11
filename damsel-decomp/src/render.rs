@@ -45,7 +45,8 @@ pub struct PseudocodeLine {
     pub id: String,
     /// What the line is: `signature`, `stmt`, `branch`, `if`, `else`,
     /// `close`, `do`, `while`, `goto`, `return`, `trap`, `unknown-end`,
-    /// `elided` (the fold line of the frame boilerplate), `label` or `end` (`end-of-window` is never printed).
+    /// `elided` (the fold line of the frame boilerplate, see below), `label`
+    /// or `end` (`end-of-window` is never printed).
     #[serde(default)]
     pub kind: String,
     /// Start of the block the line belongs to; `None` for the signature
@@ -54,7 +55,13 @@ pub struct PseudocodeLine {
     pub block_address: Option<u64>,
     pub indent: usize,
     pub text: String,
-    /// The instructions this line stands for, in address order.
+    /// The instructions this line stands for, in address order. The fold
+    /// line (kind `elided`, DEC-F08) is a navigation line: it names the
+    /// folded frame instructions, which are also listed in
+    /// `Pseudocode::elided` (the entries whose reason is a frame reason)
+    /// and are on no body line. A consumer that wants the instructions
+    /// that have a body line skips lines of kind `elided`. The `(N
+    /// instructions)` in its text is the number of addresses it names.
     pub source_addresses: Vec<u64>,
     /// Warnings (unknown semantics, unresolved targets).
     pub warnings: Vec<String>,

@@ -31,9 +31,10 @@ fn main_renders_with_calls_frame_and_honest_unknowns() {
     assert!(text.iter().any(|l| *l == "return;"));
     assert_eq!(*text.last().unwrap(), "}");
 
-    // The real prologue and epilogue (frame allocation, saved fp and lr,
-    // frame pointer setup) fold into one line under the signature, and the
-    // instructions are listed as elided (DEC-F08).
+    // The real prologue and epilogue (frame allocation, saved fp and lr)
+    // fold into one line under the signature, and exactly those four
+    // instructions are listed as elided (DEC-F08). The frame pointer
+    // setup stays, because the body names fp.
     assert!(
         text[1].starts_with("// elided: callee-saved register save/restore"),
         "got: {text:?}"
@@ -42,7 +43,7 @@ fn main_renders_with_calls_frame_and_honest_unknowns() {
         !text.iter().any(|l| l.contains("sp = (sp")),
         "got: {text:?}"
     );
-    assert!(pseudocode.elided.len() >= 4, "{:?}", pseudocode.elided);
+    assert_eq!(pseudocode.elided.len(), 4, "{:?}", pseudocode.elided);
 
     // Both calls render: the stub at 0x4f4 by its import name, and
     // _exported_sum by address, because this disassembly was requested

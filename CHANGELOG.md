@@ -17,12 +17,19 @@ GitHub prerelease conventions:
   [sp, #-N]!`, `sub sp, sp, #N`, `push`, `pop`, `leave`) and the frame
   pointer setup. A pair folds only when it is exact: the register is not
   read or written before its save, every return restores it from the same
-  slot, and nothing else reads or writes that slot; otherwise the lines
-  stay. Each folded instruction is in the `elided` array with its address,
-  mnemonic and a reason (`callee-saved register save`, `callee-saved
-  register restore`, `stack frame setup`, `stack frame teardown`, `frame
-  pointer setup`). The fold line (kind `elided`) names the folded
-  addresses, so every line still has a source address.
+  slot, and nothing else reads or writes that slot (a read through a copy
+  of `sp` counts); otherwise the lines stay. The `sp` adjustments fold only
+  when every visible line that names `sp` sees the same `sp`; the frame
+  pointer setup stays (`fp = (sp + 0x10);`) while a visible line names the
+  frame pointer. The rule for the addresses: a folded instruction's address
+  is on the fold line (its `source_addresses`, kind `elided`) and in the
+  `elided` array with its real mnemonic and a reason (`callee-saved
+  register save`, `callee-saved register restore`, `stack frame setup`,
+  `stack frame teardown`, `frame pointer setup`), and never on a body line.
+  `<N>` counts the instructions the fold line names, which are the `elided`
+  entries with those reasons; pointer authentication and other entries
+  without a line are in `elided` but not in `<N>`. `--addresses` shows the
+  first folded address on the fold line.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts

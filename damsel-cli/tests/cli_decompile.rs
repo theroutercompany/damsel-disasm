@@ -1147,7 +1147,7 @@ fn exported_sum_prologue_and_epilogue_fold_into_one_line() {
         "// elided: callee-saved register save/restore, stack frame setup/teardown \
          (4 instructions)"
     );
-    assert!(texts.contains(&"fp = sp + 0x10;"), "{texts:#?}");
+    assert!(texts.contains(&"fp = (sp + 0x10);"), "{texts:#?}");
     assert!(
         texts.iter().all(|t| !t.contains("sp = (sp")),
         "{texts:#?}"

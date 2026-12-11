@@ -189,7 +189,7 @@ fn arm64_leaf_with_frame_folds_sub_sp_and_frame_pointer() {
         elided_addresses(&rendered.pseudocode),
         [0x1000, 0x1004, 0x1018, 0x101c]
     );
-    assert!(lines.contains(&"fp = sp + 0x10;"), "{lines:#?}");
+    assert!(lines.contains(&"fp = (sp + 0x10);"), "{lines:#?}");
     // The local stays visible.
     assert!(
         lines
@@ -231,7 +231,7 @@ fn x86_leave_epilogue_folds() {
     let rendered = x86(&[
         0x55, // push rbp
         0x48, 0x89, 0xe5, // mov rbp, rsp
-        0xc7, 0x45, 0xfc, 0x07, 0x00, 0x00, 0x00, // mov dword ptr [rbp-4], 7
+        0x89, 0x7d, 0xfc, // mov dword ptr [rbp-4], edi
         0x8b, 0x45, 0xfc, // mov eax, dword ptr [rbp-4]
         0xc9, // leave
         0xc3, // ret
@@ -242,13 +242,13 @@ fn x86_leave_epilogue_folds() {
         lines[1],
         "// elided: callee-saved register save/restore, stack frame setup/teardown (2 instructions)"
     );
-    assert!(lines.contains(&"fp = sp;") || lines.contains(&"rbp = sp;"), "{lines:#?}");
+    assert!(lines.contains(&"rbp = sp;"), "{lines:#?}");
     assert_eq!(
         elided(&rendered.pseudocode)
             .into_iter()
             .map(|(address, mnemonic, _)| (address, mnemonic))
             .collect::<Vec<_>>(),
-        [(0x1000, "push".to_string()), (0x100e, "leave".to_string())]
+        [(0x1000, "push".to_string()), (0x100a, "leave".to_string())]
     );
     assert_coverage(&rendered);
 }
@@ -422,11 +422,11 @@ fn h2_frame_pointer_setup_stays_while_the_body_names_the_frame_pointer() {
     ]);
     not_folded(&rendered, &[0x1008]);
     let lines = body(&rendered.pseudocode);
-    assert!(lines.contains(&"fp = sp + 0x10;"), "{lines:#?}");
+    assert!(lines.contains(&"fp = (sp + 0x10);"), "{lines:#?}");
     // Everything else of the boilerplate still folds.
     assert_eq!(
         elided_addresses(&rendered.pseudocode),
-        [0x1000, 0x1004, 0x101c, 0x1020]
+        [0x1000, 0x1004, 0x1018, 0x101c]
     );
     assert_coverage(&rendered);
 }
@@ -516,13 +516,12 @@ fn m2_fold_line_counts_exactly_the_elided_entries_it_names() {
         .pseudocode
         .elided
         .iter()
-        .filter(|entry| {
-            entry.reason.contains("callee-saved") || entry.reason.contains("frame")
-        })
+        .filter(|entry| entry.reason.contains("callee-saved") || entry.reason.contains("frame"))
         .count();
     assert_eq!(fold.source_addresses.len(), frame_entries);
     assert!(
-        fold.text.ends_with(&format!("({frame_entries} instructions)")),
+        fold.text
+            .ends_with(&format!("({frame_entries} instructions)")),
         "{}",
         fold.text
     );
