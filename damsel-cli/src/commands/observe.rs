@@ -187,6 +187,13 @@ pub(crate) fn owned_by(path: &Path, uid: Option<u32>) -> bool {
 /// looked at; in a directory another user can change, that user could
 /// put another project there in between.
 pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
+    trusted_dir_in(dir, uid, None)
+}
+
+/// As `trusted_dir`, with the text of `/etc/passwd` and `/etc/group`
+/// given (in this order) instead of read: a test can then say whose
+/// private group a group is, whoever runs it.
+fn trusted_dir_in(dir: &Path, uid: Option<u32>, files: Option<(&str, &str)>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -209,7 +216,8 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
         }
         // A directory of the user that only the user's private group can
         // write is the user's alone (umask 002 with user private groups).
-        let mut files: Option<(String, String)> = None;
+        let mut files: Option<(String, String)> =
+            files.map(|(passwd, group)| (passwd.to_string(), group.to_string()));
         let mut private_to_user = |gid: u32| {
             let (passwd, group) = files.get_or_insert_with(|| {
                 let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
@@ -243,7 +251,7 @@ pub(crate) fn trusted_dir(dir: &Path, uid: Option<u32>) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = (dir, uid);
+        let _ = (dir, uid, files);
         false
     }
 }
@@ -1296,7 +1304,7 @@ mod tests {
         if let Err(error) =
             std::fs::create_dir_all(odd_dir.join(std::ffi::OsStr::from_bytes(b"\xff.damsel")))
         {
-            assert_eq!(error.raw_os_error(), Some(libc_eilseq()), "{error}");
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ), "{error}");
             eprintln!("skipped the non-UTF-8 case: {error}");
             std::fs::remove_dir_all(&base).expect("remove");
             return;
@@ -1318,11 +1326,6 @@ mod tests {
         std::fs::write(other.join("lib2.so"), b"").expect("file");
         assert!(beside_project(&other.join("lib2.so")).is_none());
         std::fs::remove_dir_all(&base).expect("remove");
-    }
-
-    /// EILSEQ, "illegal byte sequence": 84 on Linux, 92 on macOS.
-    fn libc_eilseq() -> i32 {
-        if cfg!(target_os = "macos") { 92 } else { 84 }
     }
 
     /// A project with one function, which starts at 0x1000 and holds
@@ -1733,7 +1736,7 @@ mod tests {
     }
 
     #[test]
-    fn a_private_group_helps_a_user_but_not_root_and_not_through_an_acl() {
+    fn a_private_group_helps_a_user_but_not_root() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!(
             "damsel-observe-group-{}-{:?}",
@@ -1760,22 +1763,83 @@ mod tests {
             own != 0 && private && cfg!(target_os = "linux")
         );
 
-        // An ACL shows in the group bits as its mask, and names other
-        // users: the private group says nothing about them.
         #[cfg(target_os = "linux")]
         assert!(!super::has_acl(&project));
-        let acl = std::process::Command::new("setfacl")
-            .args(["-m", "u:65534:rwx"])
-            .arg(&project)
-            .status();
-        if acl.is_ok_and(|status| status.success()) {
-            assert!(super::has_acl(&project));
-            assert!(!trusted_dir(&project, Some(own)));
+        std::fs::remove_dir_all(&base).expect("remove");
+    }
+
+    /// An ACL shows in the group bits as its mask, and names other
+    /// users: the private group says nothing about them. The files the
+    /// group is read from are given, so that this tells the check for
+    /// an ACL apart whoever runs it and whatever groups the machine has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_acl_makes_the_directory_of_a_private_group_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-acl-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let project = base.join("app.damsel");
+        std::fs::create_dir_all(&project).expect("create");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        // Root gives the directory to an ordinary user; any other user
+        // already is that user.
+        if std::fs::metadata(&project).expect("metadata").uid() == 0 {
+            std::os::unix::fs::chown(&project, Some(65534), Some(65534)).expect("chown");
+        }
+        let metadata = std::fs::metadata(&project).expect("metadata");
+        let (own, gid) = (metadata.uid(), metadata.gid());
+        let passwd = format!("someone:x:{own}:{gid}::/nonexistent:/bin/sh\n");
+        let group = format!("someone:x:{gid}:\n");
+        let files = Some((passwd.as_str(), group.as_str()));
+        assert!(!super::has_acl(&project));
+        assert!(
+            super::trusted_dir_in(&project, Some(own), files),
+            "a group-writable directory of the user's private group is trusted"
+        );
+
+        // `system.posix_acl_access` of an ACL that gives another user
+        // access: version 2, then (tag, permissions, id) entries.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (0x01u16, 7u16, u32::MAX),
+            (0x02, 7, 12345),
+            (0x04, 7, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permissions.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(project.as_os_str().as_bytes()).expect("no NUL")
+        };
+        // SAFETY: the strings are NUL-terminated and the value is a
+        // buffer of the length given, all alive for the call.
+        let set = unsafe {
+            libc::lsetxattr(
+                path.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if set != 0 {
+            // A file system without ACLs: nothing to tell apart here.
+            eprintln!("skipped the ACL case: {}", std::io::Error::last_os_error());
         } else {
-            eprintln!("skipped the ACL case: setfacl did not run");
+            assert!(super::has_acl(&project));
+            assert!(!super::trusted_dir_in(&project, Some(own), files));
         }
         std::fs::remove_dir_all(&base).expect("remove");
     }
+
     use std::os::unix::fs::MetadataExt;
 
     #[test]
