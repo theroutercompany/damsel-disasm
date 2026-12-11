@@ -245,7 +245,10 @@ public extension DamselCommandPalette {
     /// 1. A typed address or route, because it names one place.
     /// 2. An enabled command when the query is a command word
     ///    (`isCommandWordQuery`), so that `route` runs Copy Selected Route
-    ///    and does not open a recent route.
+    ///    and does not open a recent route. When several commands match,
+    ///    the one whose title has the fewest words that are not words of
+    ///    the query wins, so that `hex` runs Show Hex and not Copy as Hex
+    ///    Bytes. Titles that tie keep the order of `entries`.
     /// 3. The first row that can run, in the order of `entries`. A
     ///    symbol row comes before the rows of the listing (MAC-F02).
     static func defaultEntry(matching query: String, in entries: [DamselPaletteEntry]) -> DamselPaletteEntry? {
@@ -257,11 +260,22 @@ public extension DamselCommandPalette {
                 break
             }
         }
-        let command = entries.first { entry in
-            guard case .command(let result) = entry, entry.canRun else {
-                return false
+        let queryWords = Set(SearchText.normalize(query).split(separator: " ").map(String.init))
+        var command: DamselPaletteEntry?
+        var commandExtraWords = Int.max
+        for entry in entries {
+            guard case .command(let result) = entry, entry.canRun,
+                  isCommandWordQuery(query, title: result.descriptor.title) else {
+                continue
             }
-            return isCommandWordQuery(query, title: result.descriptor.title)
+            let extraWords = SearchText.normalize(result.descriptor.title)
+                .split(separator: " ")
+                .filter { !queryWords.contains(String($0)) }
+                .count
+            if extraWords < commandExtraWords {
+                command = entry
+                commandExtraWords = extraWords
+            }
         }
         return command ?? entries.first(where: \.canRun)
     }
