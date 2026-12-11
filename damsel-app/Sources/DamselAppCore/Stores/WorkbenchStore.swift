@@ -235,6 +235,10 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the requests for the first page of the Functions list. An
     /// answer for an older request is dropped.
     private var projectFunctionsGeneration = 0
+    /// True while a step to the next or the previous function waits for
+    /// the server or for the jump it asked for (MAC-F30). A step asked
+    /// for in that time is dropped.
+    private var isSteppingFunction = false
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
@@ -983,6 +987,14 @@ public final class WorkbenchStore: ObservableObject {
             return referenceStepAvailability(.next)
         case .previousReference:
             return referenceStepAvailability(.previous)
+        case .nextFunction, .previousFunction:
+            guard project != nil else {
+                return .disabled(FunctionStep.needsProjectReason)
+            }
+            guard functionStepOrigin != nil else {
+                return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
         case .followSelection:
             return .enabled
         case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer,
@@ -2243,6 +2255,69 @@ public final class WorkbenchStore: ObservableObject {
             return nil
         }
         return await projectFunction(holding: instruction.address)
+    }
+
+    // MARK: - Next and previous function (MAC-F30)
+
+    /// The address a step to a neighbouring function starts from: the
+    /// selected instruction, else the first row of the listing.
+    private var functionStepOrigin: UInt64? {
+        selectedInstruction?.address ?? disassembly?.instructions.first?.address
+    }
+
+    /// Goes to the next or the previous function of the open project.
+    /// Next goes to the function that starts after the selected
+    /// instruction (the first row of the listing without a selection).
+    /// Previous goes to the last function that starts before it, which
+    /// from inside a function is the start of that function. The server
+    /// is asked, because the Functions list holds only the pages and the
+    /// filter it shows. A row of the listing is selected in place and any
+    /// other address takes the jump path, which decodes it and records
+    /// the place it left. Returns false when there is no such function,
+    /// the request failed, the selection moved while it waited, or the
+    /// jump did not happen. Without such a function the banner says so.
+    @discardableResult
+    public func selectFunction(_ direction: FindDirection) async -> Bool {
+        guard !isSteppingFunction, let origin = functionStepOrigin else {
+            return false
+        }
+        isSteppingFunction = true
+        defer { isSteppingFunction = false }
+        guard let context = await annotationContextStartingServer() else {
+            return false
+        }
+        let target: ProjectFunction?
+        do {
+            target = try await FunctionStep.find(direction, from: origin) { query in
+                try await context.client.projectFunctions(projectId: context.projectId, query: query)
+            }
+        } catch {
+            return annotationRequestFailed(error, in: context)
+        }
+        guard isCurrent(context), functionStepOrigin == origin else {
+            return false
+        }
+        guard let target else {
+            bannerMessage = direction == .next ? FunctionStep.noNextMessage : FunctionStep.noPreviousMessage
+            return false
+        }
+        return await jumpReportingResult(to: target.address)
+    }
+
+    /// The name of the function that holds the selected instruction, for
+    /// the subtitle of the window. The Functions list gives the current
+    /// name, a rename included, else the listing gives its symbol. A
+    /// function without either is `sub_` and its start. Nil when the
+    /// listing, its analysis and the Functions list tell no function.
+    public var currentFunctionName: String? {
+        guard let function = selectionFunction else {
+            return nil
+        }
+        return FunctionStep.displayName(
+            start: function.start,
+            listedName: projectFunctions.first { $0.address == function.start }?.name,
+            symbol: function.symbol
+        )
     }
 
     /// The text Edit Comment starts with: the comments of the function

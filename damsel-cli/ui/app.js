@@ -156,6 +156,10 @@ const elements = !inPage ? {} : {
   inspectorTitle: document.getElementById("inspector-title"),
   inspectorWhere: document.getElementById("inspector-where"),
   inspectorContent: document.getElementById("inspector-content"),
+  dataInspector: document.getElementById("data-inspector"),
+  dataEndian: document.getElementById("data-endian"),
+  dataStatus: document.getElementById("data-status"),
+  dataRows: document.getElementById("data-rows"),
   sectionGroup: document.getElementById("section-group"),
   symbolGroup: document.getElementById("symbol-group"),
   addressGroup: document.getElementById("address-group"),
@@ -857,6 +861,7 @@ function forgetImage() {
   forgetCalls();
   forgetFindBytes();
   forgetGraph();
+  forgetData();
   previews.clear();
   hidePreview();
   forgetSession(pageStorage("sessionStorage"));
@@ -899,6 +904,7 @@ function adoptImage(image) {
   forgetCalls();
   forgetFindBytes();
   forgetGraph();
+  forgetData();
   previews.clear();
   forgetMinimap();
   populateSections();
@@ -1863,6 +1869,8 @@ function renderInspector() {
     elements.inspectorWhere.hidden = true;
     elements.inspectorContent.innerHTML =
       '<p class="inspector-empty">Select an instruction to inspect references and recovered values.</p>';
+    forgetData();
+    elements.inspectorContent.append(elements.dataInspector);
     renderHex();
     renderPseudocode();
     followCalls();
@@ -1897,6 +1905,9 @@ function renderInspector() {
     blocks.push(renderAnalysisBlock(data.analysis));
   }
   elements.inspectorContent.innerHTML = blocks.join("");
+  // The data section outlives the blocks above: it is put back after them.
+  elements.inspectorContent.append(elements.dataInspector);
+  renderData(instruction);
 
   elements.inspectorContent
     .querySelectorAll("[data-jump-target]")
@@ -12349,6 +12360,363 @@ async function renderHex() {
   }
 }
 
+// --- The data inspector: the selected bytes read as typed values.
+
+const DATA_STRING_BYTES = 64;
+const DATA_NUMBER_BYTES = 16;
+const DATA_INTEGERS = [
+  [1, "int8", "uint8"],
+  [2, "int16", "uint16"],
+  [4, "int32", "uint32"],
+  [8, "int64", "uint64"],
+];
+
+// The byte order of the image. Every supported target (arm64, arm64e,
+// x86_64) is little-endian; the reader can flip it in the inspector.
+function dataEndianness(architecture) {
+  return "little";
+}
+
+// The integer of `width` bytes at the start of `bytes`, as a BigInt (a
+// Number would round above 2^53), or null if there are fewer bytes.
+function readInteger(bytes, width, signed, little) {
+  if (!Array.isArray(bytes) || bytes.length < width) {
+    return null;
+  }
+  let value = 0n;
+  for (let step = 0; step < width; step += 1) {
+    const byte = bytes[little ? width - 1 - step : step];
+    value = (value << 8n) | BigInt(byte & 0xff);
+  }
+  return signed ? BigInt.asIntN(width * 8, value) : value;
+}
+
+// The float of `width` bytes (4 or 8) at the start of `bytes`, or null.
+function readFloat(bytes, width, little) {
+  if (!Array.isArray(bytes) || bytes.length < width) {
+    return null;
+  }
+  const view = new DataView(new ArrayBuffer(width));
+  for (let at = 0; at < width; at += 1) {
+    view.setUint8(at, bytes[at] & 0xff);
+  }
+  return width === 4 ? view.getFloat32(0, little) : view.getFloat64(0, little);
+}
+
+// A float as text: the shortest form that reads back as the same value of
+// that width, "NaN", "Infinity", "-Infinity" and "-0" named.
+function formatFloat(value, width) {
+  if (Number.isNaN(value)) {
+    return "NaN";
+  }
+  if (value === Infinity || value === -Infinity) {
+    return value > 0 ? "Infinity" : "-Infinity";
+  }
+  if (value === 0) {
+    return Object.is(value, -0) ? "-0" : "0";
+  }
+  if (width === 4) {
+    for (let digits = 1; digits <= 9; digits += 1) {
+      const candidate = Number(value.toPrecision(digits));
+      if (Math.fround(candidate) === value) {
+        return String(candidate);
+      }
+    }
+  }
+  return String(value);
+}
+
+// The C string at the start of `bytes`: up to the first NUL or 64 bytes.
+// `text` holds printable ASCII; the rest is escaped, so the text is safe to
+// show. `length` counts the bytes read.
+function cstringPreview(bytes) {
+  const list = Array.isArray(bytes) ? bytes : [];
+  const escapes = { 9: "\\t", 10: "\\n", 13: "\\r", 34: '\\"', 92: "\\\\" };
+  let text = "";
+  let length = 0;
+  let terminated = false;
+  for (const byte of list) {
+    if (length >= DATA_STRING_BYTES) {
+      break;
+    }
+    if (byte === 0) {
+      terminated = true;
+      break;
+    }
+    text +=
+      escapes[byte] ??
+      (byte >= 0x20 && byte <= 0x7e
+        ? String.fromCharCode(byte)
+        : `\\x${(byte & 0xff).toString(16).padStart(2, "0")}`);
+    length += 1;
+  }
+  const truncated = !terminated && length >= DATA_STRING_BYTES && list.length > DATA_STRING_BYTES;
+  return { text, length, terminated, truncated };
+}
+
+// Where a 64-bit pointer lands in the image: `{ address, section, symbol }`,
+// or null if it lands in no section. `symbol` is the function (from the
+// project's list) that starts exactly there, else null.
+function pointerTarget(value, sections, functions) {
+  if (typeof value !== "bigint" || !Array.isArray(sections)) {
+    return null;
+  }
+  const holder = sections.find((section) => {
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    return start !== null && size !== null && value >= start && value - start < size;
+  });
+  if (!holder) {
+    return null;
+  }
+  const address = `0x${value.toString(16)}`;
+  const found = Array.isArray(functions)
+    ? functions.find((entry) => addressBigInt(entry?.address) === value && typeof entry?.name === "string")
+    : null;
+  return { address, section: String(holder.name ?? ""), symbol: found ? found.name : null };
+}
+
+// The bytes to ask the hex route for: from `address` to 64 bytes on, inside
+// the section that holds it. Null if no section does.
+function dataRequest(address, sections) {
+  const at = addressBigInt(address);
+  if (at === null || !Array.isArray(sections)) {
+    return null;
+  }
+  for (const section of sections) {
+    const start = addressBigInt(section?.address);
+    const size = addressBigInt(section?.size);
+    if (start === null || size === null || at < start || at - start >= size) {
+      continue;
+    }
+    const left = start + size - at;
+    const wanted = BigInt(DATA_STRING_BYTES);
+    return { address: `0x${at.toString(16)}`, length: Number(left < wanted ? left : wanted) };
+  }
+  return null;
+}
+
+// The bytes of a hex route answer as numbers, or null if it is damaged.
+function dataBytes(payload) {
+  const expanded = expandHex(payload);
+  if (!Array.isArray(expanded?.rows) || (typeof payload?.data === "string" && expanded.rows.length === 0 && payload.data !== "")) {
+    return null;
+  }
+  return expanded.rows.flatMap((row) => row.hex.map((byte) => Number.parseInt(byte, 16)));
+}
+
+// The rows of the inspector from `bytes`: `{ id, label, values, note,
+// short }`. Each value is `{ text, copy, jump? }`; `short` says what is
+// missing when the bytes run out, and then `values` is empty.
+function dataRows(bytes, { little, sections, functions }) {
+  const list = Array.isArray(bytes) ? bytes : [];
+  const numbers = list.slice(0, DATA_NUMBER_BYTES);
+  const missing = (width) => ({
+    values: [],
+    note: "",
+    short: `needs ${width} byte${width === 1 ? "" : "s"}, ${list.length} here`,
+  });
+  const rows = [];
+  for (const [width, signedId, unsignedId] of DATA_INTEGERS) {
+    for (const [id, signed] of [
+      [signedId, true],
+      [unsignedId, false],
+    ]) {
+      const value = readInteger(numbers, width, signed, little);
+      if (value === null) {
+        rows.push({ id, label: id, ...missing(width) });
+        continue;
+      }
+      const hex = `0x${BigInt.asUintN(width * 8, value).toString(16).padStart(width * 2, "0")}`;
+      rows.push({
+        id,
+        label: id,
+        note: "",
+        values: [
+          { text: value.toString(), copy: value.toString() },
+          { text: hex, copy: hex },
+        ],
+      });
+    }
+  }
+  for (const [id, width] of [
+    ["float32", 4],
+    ["float64", 8],
+  ]) {
+    const value = readFloat(numbers, width, little);
+    if (value === null) {
+      rows.push({ id, label: id, ...missing(width) });
+      continue;
+    }
+    const text = formatFloat(value, width);
+    rows.push({ id, label: id, note: "", values: [{ text, copy: text }] });
+  }
+  const pointer = readInteger(numbers, 8, false, little);
+  if (pointer === null) {
+    rows.push({ id: "pointer", label: "pointer", ...missing(8) });
+  } else {
+    const hex = `0x${pointer.toString(16)}`;
+    const target = pointerTarget(pointer, sections, functions);
+    const value = { text: hex, copy: hex };
+    if (target !== null) {
+      value.jump = target.address;
+    }
+    rows.push({
+      id: "pointer",
+      label: "pointer",
+      note: target === null ? "" : [target.symbol, target.section].filter((part) => part).join(" · "),
+      values: [value],
+    });
+  }
+  const preview = cstringPreview(list);
+  const shown = `"${preview.text}"${preview.truncated ? "…" : ""}`;
+  rows.push({
+    id: "string",
+    label: "string",
+    note: preview.terminated ? `${preview.length} bytes` : preview.truncated ? "first 64 bytes" : "no NUL in view",
+    values: [{ text: shown, copy: preview.text }],
+  });
+  return rows;
+}
+
+// What the inspector holds: the bytes of the selected row, the byte order
+// the reader picked (null: the image's own), and the request in flight.
+const dataBox = { key: null, bytes: null, little: null, controller: null, status: "" };
+
+function dataLittle() {
+  return dataBox.little ?? dataEndianness(state.architecture) === "little";
+}
+
+function forgetData() {
+  dataBox.controller?.abort();
+  Object.assign(dataBox, { key: null, bytes: null, little: null, controller: null, status: "" });
+  if (inPage) {
+    elements.dataInspector.hidden = true;
+    elements.dataRows.replaceChildren();
+    elements.dataStatus.textContent = "";
+  }
+}
+
+function drawData() {
+  const rows = elements.dataRows;
+  rows.replaceChildren();
+  elements.dataEndian.textContent = dataLittle() ? "little-endian" : "big-endian";
+  elements.dataEndian.setAttribute("aria-pressed", String(!dataLittle()));
+  elements.dataStatus.textContent = dataBox.status;
+  if (dataBox.bytes === null) {
+    return;
+  }
+  const functions = projectShown() ? state.functions : null;
+  for (const entry of dataRows(dataBox.bytes, { little: dataLittle(), sections: state.sections, functions })) {
+    const line = document.createElement("div");
+    line.className = "detail-row data-row";
+    line.dataset.dataRow = entry.id;
+    const label = document.createElement("span");
+    label.className = "detail-key";
+    label.textContent = entry.label;
+    line.append(label);
+    const cell = document.createElement("span");
+    cell.className = "mono data-values";
+    if (entry.short) {
+      cell.textContent = entry.short;
+      cell.classList.add("data-short");
+    }
+    for (const value of entry.values) {
+      const part = document.createElement(value.jump ? "button" : "span");
+      part.className = "data-value";
+      part.textContent = value.text;
+      if (value.jump) {
+        part.type = "button";
+        part.classList.add("data-link");
+        part.title = `Go to ${value.jump}`;
+        part.addEventListener("click", () => jumpToAddress(value.jump));
+      }
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "data-copy";
+      copy.textContent = "copy";
+      copy.title = `Copy ${entry.label} ${value.copy}`;
+      copy.setAttribute("aria-label", `Copy ${entry.label} value`);
+      copy.addEventListener("click", async () => {
+        try {
+          await window.navigator.clipboard.writeText(value.copy);
+          setBanner(`Copied ${entry.label} ${value.text}.`, "info");
+        } catch (error) {
+          setBanner("The browser did not allow writing to the clipboard.");
+        }
+      });
+      cell.append(part, copy);
+    }
+    if (entry.note) {
+      const note = document.createElement("span");
+      note.className = "data-note";
+      note.textContent = entry.note;
+      cell.append(note);
+    }
+    line.append(cell);
+    rows.append(line);
+  }
+}
+
+// Reads the bytes at the selected row, once per selection: the request of
+// the selection before is dropped.
+async function renderData(instruction) {
+  const section = elements.dataInspector;
+  const address = instruction ? formatAddress(instruction.address) : "n/a";
+  const request = dataRequest(address, state.sections);
+  if (request === null) {
+    const little = dataBox.little;
+    forgetData();
+    dataBox.little = little;
+    section.hidden = false;
+    dataBox.status = address === "n/a" ? "" : "This address is not inside a section of the file.";
+    drawData();
+    return;
+  }
+  section.hidden = false;
+  const key = `${state.imageId}:${request.address}`;
+  if (key === dataBox.key) {
+    drawData();
+    return;
+  }
+  dataBox.controller?.abort();
+  const controller = new AbortController();
+  Object.assign(dataBox, { key, bytes: null, controller, status: "Reading bytes…" });
+  drawData();
+  const imageId = state.imageId;
+  let bytes = null;
+  let status = null;
+  try {
+    const response = await apiFetch(
+      `/api/images/${imageId}/hex?address=${request.address}&length=${request.length}`,
+      { signal: controller.signal },
+    );
+    status = response.status;
+    bytes = response.ok ? dataBytes(await response.json()) : null;
+  } catch (error) {
+    bytes = null;
+  }
+  if (controller.signal.aborted || dataBox.controller !== controller || imageId !== state.imageId) {
+    return;
+  }
+  dataBox.controller = null;
+  if (!dataReadIsFinal(status)) {
+    // Selecting the row again reads it again.
+    dataBox.key = null;
+  }
+  dataBox.bytes = bytes;
+  dataBox.status = bytes === null ? "The bytes could not be read." : bytes.length === 0 ? "The file holds no bytes here." : "";
+  drawData();
+}
+
+// Whether the answer of a read of the inspector's bytes stands for the
+// row: an answer, or a refusal (4xx). No answer (`null`, the request
+// failed) or a server error may pass, so the row is read again when it is
+// selected again.
+export function dataReadIsFinal(status) {
+  return Number.isInteger(status) && status < 500;
+}
+
 // --- Hover preview.
 
 async function fetchPreview(address) {
@@ -13010,6 +13378,7 @@ async function restorePlace() {
   forgetFunctions();
   forgetFindBytes();
   forgetImports();
+  forgetData();
   resetPalette();
   state.notes = new Map();
   // The notes arrive on their own; the listing is drawn again with them.
@@ -14420,6 +14789,10 @@ if (inPage) {
   installEventHandlers();
   state.recentFiles = loadRecentFiles(pageStorage("localStorage"));
   renderRecentFiles();
+  elements.dataEndian.addEventListener("click", () => {
+    dataBox.little = !dataLittle();
+    drawData();
+  });
   applySettings(loadSettings(pageStorage("localStorage")));
   updateTargetControls();
   updateFileSummary();
@@ -14434,6 +14807,15 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  cstringPreview,
+  dataBytes,
+  dataEndianness,
+  dataRequest,
+  dataRows,
+  formatFloat,
+  pointerTarget,
+  readFloat,
+  readInteger,
   MINIMAP_MAX_BUCKETS,
   MINIMAP_PIXELS_PER_BUCKET,
   createDragHistory,
