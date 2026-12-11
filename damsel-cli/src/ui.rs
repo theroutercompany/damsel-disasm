@@ -23,6 +23,7 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 #[cfg(test)]
 mod annotation_index_tests;
 mod coverage;
+mod exports;
 mod find_bytes;
 mod functions;
 mod image;
@@ -802,6 +803,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/imports",
             get(imports::image_imports_page),
+        )
+        .route(
+            "/api/images/{image_id}/exports",
+            get(exports::image_exports_page),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);

@@ -11,13 +11,13 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 /// The rows of a page when the request names no `limit`.
-const DEFAULT_LIMIT: usize = 100;
+pub(super) const DEFAULT_LIMIT: usize = 100;
 /// The most rows a page has.
-const MAX_LIMIT: usize = 1000;
+pub(super) const MAX_LIMIT: usize = 1000;
 
 /// The paging value `name` of the query: `None` when absent, else a
 /// non-negative integer; anything else is a 400 `invalid_args`.
-fn paging_value(query: &HashMap<String, String>, name: &str) -> Result<Option<usize>, ApiError> {
+pub(super) fn paging_value(query: &HashMap<String, String>, name: &str) -> Result<Option<usize>, ApiError> {
     query
         .get(name)
         .map(|text| {
