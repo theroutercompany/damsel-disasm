@@ -721,3 +721,56 @@ extension DamselAPIClient {
         return "api/projects/\(project)/search?mode=fuzzy&q=\(uriComponent(query.text))&limit=\(query.limit)"
     }
 }
+
+// MARK: - Coverage navigator (issue 531)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no coverage route refuses, as for the project
+    /// routes above.
+    func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse {
+        throw DamselClientError.invalidResponse
+    }
+
+    func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse {
+        let url = try apiURL(Self.projectCoveragePath(projectId: projectId, section: nil, buckets: nil))
+        return try await send(URLRequest(url: url), as: ProjectCoverageResponse.self)
+    }
+
+    public func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse {
+        let url = try apiURL(Self.projectCoveragePath(projectId: projectId, section: section, buckets: buckets))
+        return try await send(URLRequest(url: url), as: ProjectCoverageSectionResponse.self)
+    }
+
+    /// The path and the query of the coverage route, relative to the
+    /// server URL. The project id is one path segment. The name of a
+    /// section has a colon in a Mach-O, so it is escaped.
+    static func projectCoveragePath(projectId: String, section: String?, buckets: Int?) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        var items: [String] = []
+        if let section {
+            items.append("section=\(uriComponent(section))")
+        }
+        if let buckets {
+            items.append("buckets=\(buckets)")
+        }
+        let path = "api/projects/\(project)/coverage"
+        return items.isEmpty ? path : "\(path)?\(items.joined(separator: "&"))"
+    }
+}

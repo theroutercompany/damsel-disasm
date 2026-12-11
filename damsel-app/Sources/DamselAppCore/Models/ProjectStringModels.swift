@@ -110,11 +110,13 @@ public enum ProjectStringsLoad: Equatable, Sendable {
 }
 
 /// The list at the bottom of the control pane of an open project: its
-/// functions, its strings, or the search of its names (issue 489).
+/// functions, its strings, the search of its names
+/// (issue 489), or the coverage of its sections (issue 531).
 public enum ProjectNavigator: String, CaseIterable, Identifiable, Sendable {
     case functions
     case strings
     case search
+    case coverage
 
     public var id: String { rawValue }
 
@@ -126,6 +128,8 @@ public enum ProjectNavigator: String, CaseIterable, Identifiable, Sendable {
             return "Strings"
         case .search:
             return "Search"
+        case .coverage:
+            return "Coverage"
         }
     }
 }
