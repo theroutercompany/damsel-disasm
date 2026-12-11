@@ -140,4 +140,33 @@ fn the_same_frames_read_as_offsets_in_the_file_are_in_no_segment() {
         .find(|module| module.path == PROGRAM)
         .expect("the program is a module");
     assert_eq!(module.state, "mismatch", "{module:?}");
+    // The way out is named.
+    let detail = module.detail.clone().unwrap_or_default();
+    assert!(detail.contains("--unwinder libdw"), "{detail}");
+}
+
+#[test]
+fn a_frame_just_after_the_last_byte_of_the_text_is_placed() {
+    // A program whose last instruction is `syscall`: the innermost frame
+    // is the address after it, 0x401000 + 0x445.
+    let dir = std::env::temp_dir().join(format!("damsel-libdw-end-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(
+        dir.join("t.1"),
+        format!("1900000000.000100 getpid() = 1 <0.000010>\n > {PROGRAM}() [0x401445]\n"),
+    )
+    .expect("log");
+    let mut log = read_logs(&dir.join("t"), ParseLimits::default()).expect("logs");
+    log.frame_addresses = FrameAddresses::StaticAddress;
+    let report = build_trace_report(log, &mut OneFile);
+    let _ = std::fs::remove_dir_all(&dir);
+    let frame = &report.events[0].frames[0];
+    assert_eq!(frame.static_address, Some(0x401445), "{frame:?}");
+    assert!(frame.unresolved.is_none(), "{frame:?}");
+    let module = report
+        .modules
+        .iter()
+        .find(|module| module.path == PROGRAM)
+        .expect("module");
+    assert_eq!(module.state, "read", "{module:?}");
 }

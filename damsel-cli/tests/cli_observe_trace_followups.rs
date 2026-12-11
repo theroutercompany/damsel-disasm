@@ -736,3 +736,102 @@ fn a_quit_signal_leaves_no_log_directory() {
     assert_eq!(status.signal(), None, "ended by the signal itself");
     assert!(logs_left(&tmp).is_empty(), "left: {:?}", logs_left(&tmp));
 }
+
+#[test]
+fn a_refused_keep_leaves_nothing_it_made() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("keep-refused");
+    let open = work.join("open");
+    std::fs::create_dir(&open).expect("open");
+    set_mode(&open, 0o777);
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--keep"])
+        .arg(open.join("sub/logs"))
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("trace_unwritable"), "{text}");
+    assert!(
+        std::fs::read_dir(&open).expect("open").next().is_none(),
+        "left behind: {:?}",
+        logs_left(&open)
+    );
+}
+
+#[test]
+fn a_signal_from_the_terminal_reaches_the_program_once() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("tty");
+    let tmp = work.join("tmp");
+    std::fs::create_dir(&tmp).expect("tmp");
+    let (ready, got) = (work.join("ready"), work.join("got"));
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: opens a pseudo-terminal; the ids are used below.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(opened, 0, "no pseudo-terminal");
+    // SAFETY: the descriptors were just made and are owned here.
+    let (master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"));
+    command
+        .env("TMPDIR", &tmp)
+        .args([
+            "observe", "trace", "--format", "json", "--", "/bin/sh", "-c",
+        ])
+        .arg("trap 'echo got >> \"$2\"' INT; echo $$ > \"$1\"; while [ ! -s \"$2\" ]; do sleep 0.05; done; sleep 1")
+        .arg("sh")
+        .arg(&ready)
+        .arg(&got)
+        .stdin(slave.try_clone().expect("slave"))
+        .stdout(std::fs::File::create(work.join("out")).expect("out"))
+        .stderr(slave);
+    // SAFETY: only async-signal-safe calls between fork and exec: a new
+    // session with the terminal as its own.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("start damsel-cli");
+    wait_for("the program", Duration::from_secs(20), || {
+        number_in(&ready).is_some()
+    });
+    {
+        use std::io::Write;
+        (&master).write_all(b"\x03").expect("Ctrl-C");
+    }
+    let status = end_of(&mut child, Duration::from_secs(20)).expect("damsel ended");
+    let times = std::fs::read_to_string(&got)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        times, 1,
+        "the program got the signal {times} times ({status:?})"
+    );
+}
