@@ -27,6 +27,7 @@ mod find_bytes;
 mod functions;
 mod image;
 mod imports;
+mod sections;
 mod open_path;
 #[cfg(test)]
 mod project_image_tests;
@@ -149,6 +150,8 @@ impl StoreInner {
 struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    /// The sections route's answer, measured by the first request.
+    sections: Arc<OnceLock<serde_json::Value>>,
     /// The file the image was read from, for an image opened by path: its
     /// requests check that it is still that file. `None` for an upload.
     origin: Option<Arc<open_path::Origin>>,
@@ -161,6 +164,7 @@ struct StoredImage {
 struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    sections: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
 }
 
@@ -169,6 +173,7 @@ impl StoredImage {
         StoredImageHandle {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
+            sections: Arc::clone(&self.sections),
             origin: self.origin.clone(),
         }
     }
@@ -565,6 +570,7 @@ impl ImageStore {
         let stored = StoredImage {
             image,
             labels: Arc::new(OnceLock::new()),
+            sections: Arc::new(OnceLock::new()),
             origin,
             digest,
             len,
@@ -802,6 +808,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/imports",
             get(imports::image_imports_page),
+        )
+        .route(
+            "/api/images/{image_id}/sections",
+            get(sections::image_sections),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);

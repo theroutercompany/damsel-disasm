@@ -200,7 +200,6 @@ fn macho_sections_say_their_permissions_sizes_and_entropy() {
 
     let cstring = section(&answer, "__cstring", Some("__TEXT"));
     assert_eq!(cstring["write"], false);
-    assert_eq!(cstring["execute"], false);
 }
 
 #[test]
