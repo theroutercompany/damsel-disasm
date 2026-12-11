@@ -5,7 +5,8 @@ public struct DamselGoToQuery: Equatable, Sendable {
     /// The text sent as `expr`: the query without the spaces around it,
     /// and without the `@` of a palette address.
     public let expression: String
-    /// True when the text is a base and a `+` or `-` and an offset.
+    /// True when the text is a base and a `+` or `-` or a space and an
+    /// offset.
     public let hasOffset: Bool
 }
 
@@ -110,16 +111,24 @@ public extension DamselCommandPalette {
         return DamselGoToQuery(expression: expression, hasOffset: hasOffset)
     }
 
-    /// True when the text ends in a `+` or `-` and a number, after a base.
-    /// Only the last operator counts: a name can hold `+`, `-` and
-    /// spaces, as `-[Foo bar]` and `operator+` do. The first character
-    /// is never the operator.
+    /// True when the text ends in a number after a base and a `+` or `-`,
+    /// or after white space. The route reads white space before a number
+    /// as `+`, so `main 4` is `main+4`.
     private static func hasGoToOffset(_ text: String) -> Bool {
+        operatorOffset(text) ?? spaceOffset(text)
+    }
+
+    /// Whether the last `+` or `-` makes an offset: nil when the text has
+    /// no operator that can. Only the last operator counts: a name can
+    /// hold `+`, `-` and spaces, as `-[Foo bar]` and `operator+` do. The
+    /// first character is never the operator. Text after the operator that
+    /// is no number leaves the answer to the white space (`a-b 4`).
+    private static func operatorOffset(_ text: String) -> Bool? {
         var index = text.endIndex
         while index > text.startIndex {
             index = text.index(before: index)
             guard index > text.startIndex else {
-                return false
+                return nil
             }
             guard text[index] == "+" || text[index] == "-" else {
                 continue
@@ -129,9 +138,31 @@ public extension DamselCommandPalette {
             guard !base.isEmpty, let first = offset.first else {
                 return false
             }
+            guard first.isASCII, first.isNumber else {
+                return nil
+            }
             // `0x` alone is a number that is still being typed.
-            return first.isASCII && first.isNumber && offset.lowercased() != "0x"
+            return offset.lowercased() != "0x"
         }
-        return false
+        return nil
+    }
+
+    /// True when the text ends in white space and a number, after a base
+    /// that is not digits and spaces alone (`12 4` is two numbers).
+    private static func spaceOffset(_ text: String) -> Bool {
+        guard let space = text.lastIndex(where: \.isWhitespace) else {
+            return false
+        }
+        let offset = text[text.index(after: space)...]
+        let base = text[..<space].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty,
+              let first = offset.first,
+              first.isASCII, first.isNumber,
+              offset.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              offset.lowercased() != "0x"
+        else {
+            return false
+        }
+        return !base.allSatisfy { $0.isASCII && ($0.isNumber || $0 == " ") }
     }
 }
