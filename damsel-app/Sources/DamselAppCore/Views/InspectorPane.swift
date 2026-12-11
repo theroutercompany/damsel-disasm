@@ -13,6 +13,7 @@ struct InspectorPane: View {
                     VStack(alignment: .leading, spacing: 18) {
                         routeSection()
                         instructionSection(instruction)
+                        functionSection()
                         referenceSection(instruction)
                         linkageSection(instruction, analysis: store.disassembly?.analysis)
                         objcReferenceSection(instruction, analysis: store.disassembly?.analysis)
@@ -113,6 +114,116 @@ struct InspectorPane: View {
             DetailRow("Address", addressCase.address(instruction.address))
             DetailRow("Opcode", instruction.opcodeText)
             DetailRow("Rendered", instruction.rendered)
+        }
+    }
+
+    /// What the analysis found in the function that holds the selected
+    /// instruction (issue 518): its range, how it was found, its call
+    /// sites by kind, and the imports and strings it uses. The callers
+    /// and callees are in the Calls panel.
+    @ViewBuilder
+    private func functionSection() -> some View {
+        if store.project != nil {
+            // A name filter can hide the function from the selection, and
+            // the summary then stays for the same instruction.
+            let function = store.selectionFunction?.start ?? store.functionSummary.function
+            let load = FunctionSummaryList.load(of: store.functionSummary, selection: function)
+            InspectorSection(title: "Function") {
+                if load == .loaded, let summary = store.functionSummary.summary {
+                    functionRows(summary, start: function)
+                }
+                if let status = FunctionSummaryList.statusText(hasFunction: function != nil, load: load) {
+                    EmptyDetail(status)
+                }
+                if case .failed = load {
+                    Button("Try Again") {
+                        Task { await store.retryFunctionSummary() }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(.caption, design: .monospaced))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func functionRows(_ summary: ProjectFunctionSummary, start: UInt64?) -> some View {
+        DetailRow("Name", summary.name ?? start.map { addressCase.address($0) } ?? summary.function)
+        if let range = FunctionSummaryList.range(of: summary.bound) {
+            DetailRow(
+                "Range",
+                "\(addressCase.address(range.lowerBound)) to \(addressCase.address(range.upperBound))"
+            )
+            let size = FunctionSummaryList.sizeText(range.upperBound - range.lowerBound)
+            DetailRow(
+                "Size",
+                FunctionSummaryList.stopReason(of: summary.bound).map { "\(size), stops at \($0)" } ?? size
+            )
+        } else {
+            DetailRow("Range", "No bound recovered")
+        }
+        if !summary.seeds.isEmpty {
+            DetailRow("Found by", summary.seeds.joined(separator: ", "))
+        }
+        if let totals = FunctionSummaryList.callTotalsText(summary.calls) {
+            DetailRow("Call Sites", totals)
+        }
+        if let unresolved = FunctionSummaryList.unresolvedText(FunctionSummaryList.unresolvedCount(summary.calls)) {
+            EmptyDetail(unresolved)
+        }
+        functionValues("Imports", summary.imports) { name in
+            Text(name)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+        functionValues("Strings", summary.strings) { id in
+            if let address = FunctionSummaryList.stringAddress(of: id) {
+                Button(addressCase.address(address)) {
+                    Task { await store.jump(to: address) }
+                }
+                .font(.system(.caption, design: .monospaced))
+                .buttonStyle(.borderless)
+                .help("Jump to \(addressCase.address(address))")
+                .targetPreview(address)
+            } else {
+                Text(id)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+        }
+        functionValues("Problems", summary.problems) { problem in
+            Text(problem)
+                .font(.system(.caption, design: .monospaced))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+    }
+
+    /// A titled list of at most `FunctionSummaryList.rowLimit` rows, and
+    /// how many more there are.
+    @ViewBuilder
+    private func functionValues<Row: View>(
+        _ title: String,
+        _ values: [String],
+        @ViewBuilder row: @escaping (String) -> Row
+    ) -> some View {
+        if !values.isEmpty {
+            let limited = FunctionSummaryList.limited(values)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(title) (\(values.count))")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                ForEach(Array(limited.shown.enumerated()), id: \.offset) { _, value in
+                    row(value)
+                }
+                if let more = FunctionSummaryList.moreText(hidden: limited.hidden) {
+                    EmptyDetail(more)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

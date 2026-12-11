@@ -240,19 +240,19 @@ final class FunctionSummaryTests: XCTestCase {
     }
 
     func testStatusTexts() {
-        func state(_ function: UInt64?, _ load: ProjectFunctionSummaryLoad) -> ProjectFunctionSummaryState {
-            var state = ProjectFunctionSummaryState()
-            state.function = function
-            state.load = load
-            return state
+        func make(_ function: UInt64?, _ load: ProjectFunctionSummaryLoad) -> ProjectFunctionSummaryState {
+            var made = ProjectFunctionSummaryState()
+            made.function = function
+            made.load = load
+            return made
         }
         // The load that shows is the load of the function of the
         // selection. Another function is still loading.
-        XCTAssertEqual(FunctionSummaryList.load(of: state(0x10, .loaded), selection: 0x10), .loaded)
-        XCTAssertEqual(FunctionSummaryList.load(of: state(0x10, .loaded), selection: 0x20), .loading)
-        XCTAssertEqual(FunctionSummaryList.load(of: state(nil, .idle), selection: 0x20), .loading)
-        XCTAssertEqual(FunctionSummaryList.load(of: state(0x10, .failed("no")), selection: 0x10), .failed("no"))
-        XCTAssertEqual(FunctionSummaryList.load(of: state(0x10, .loaded), selection: nil), .idle)
+        XCTAssertEqual(FunctionSummaryList.load(of: make(0x10, .loaded), selection: 0x10), .loaded)
+        XCTAssertEqual(FunctionSummaryList.load(of: make(0x10, .loaded), selection: 0x20), .loading)
+        XCTAssertEqual(FunctionSummaryList.load(of: make(nil, .idle), selection: 0x20), .loading)
+        XCTAssertEqual(FunctionSummaryList.load(of: make(0x10, .failed("no")), selection: 0x10), .failed("no"))
+        XCTAssertEqual(FunctionSummaryList.load(of: make(0x10, .loaded), selection: nil), .idle)
 
         XCTAssertEqual(
             FunctionSummaryList.statusText(hasFunction: false, load: .idle),

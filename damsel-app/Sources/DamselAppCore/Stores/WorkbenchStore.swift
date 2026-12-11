@@ -40,6 +40,7 @@ public final class WorkbenchStore: ObservableObject {
             refreshFindMatches()
             scheduleFollowSelection()
             scheduleCallsSync()
+            scheduleFunctionSummarySync()
         }
     }
     @Published public private(set) var pseudocode: PseudocodeResponse?
@@ -154,6 +155,7 @@ public final class WorkbenchStore: ObservableObject {
             if selectedInstructionAddress != oldValue {
                 scheduleFollowSelection()
                 scheduleCallsSync()
+                scheduleFunctionSummarySync()
             }
         }
     }
@@ -173,6 +175,7 @@ public final class WorkbenchStore: ObservableObject {
         didSet {
             // The list can tell the function of the selection.
             scheduleCallsSync()
+            scheduleFunctionSummarySync()
         }
     }
     /// True when the server may have more functions than the list shows.
@@ -236,6 +239,9 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var callers = ProjectCalls()
     /// The functions the function calls.
     @Published public private(set) var callees = ProjectCalls()
+    /// What the Function section of the inspector shows (issue 518): the
+    /// summary of the function that holds the selected instruction.
+    @Published public private(set) var functionSummary = ProjectFunctionSummaryState()
     /// The renames and the comments of the open project, by the start
     /// address of their function (MAC-F14). They are read with the
     /// project and again after each edit.
@@ -295,6 +301,22 @@ public final class WorkbenchStore: ObservableObject {
     /// Calls panel. A test puts a wait in its place that it ends itself.
     var callsSyncDelay: @MainActor @Sendable () async -> Void = {
         _ = try? await Task.sleep(nanoseconds: ProjectCallList.syncDelayNanoseconds)
+    }
+    /// Counts the requests for a summary, and the functions, images and
+    /// projects that were shown. An answer for an older count is dropped
+    /// (issue 518).
+    private var functionSummaryRequestID = 0
+    /// The selected instruction that the Function section was last
+    /// checked for. Nil while no function is shown.
+    private var functionSummarySelection: UInt64?
+    /// The check of the Function section against the selection, after
+    /// the newest change of the selection.
+    private(set) var functionSummarySyncTask: Task<Void, Never>?
+    /// Waits for the selection to rest before the scheduled check of the
+    /// Function section. A test puts a wait in its place that it ends
+    /// itself.
+    var functionSummarySyncDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: FunctionSummaryList.syncDelayNanoseconds)
     }
     /// Counts the project opens. A newer open ends an older one that
     /// still waits for its server.
@@ -2233,6 +2255,8 @@ public final class WorkbenchStore: ObservableObject {
             await refreshProjectFunctionRow(at: address, in: context)
             // The Calls panel lists functions by name.
             await reloadCallsAfterRename()
+            // The summary names the function.
+            await reloadFunctionSummaryAfterRename(of: address)
         }
     }
 
@@ -4546,6 +4570,8 @@ public final class WorkbenchStore: ObservableObject {
         resetProjectStrings()
         // The calls belong to the project that was shown.
         resetProjectCalls()
+        // So does the summary of the function.
+        resetFunctionSummary()
         // So does the search.
         resetProjectSearch()
         targetKind = .section
@@ -5576,6 +5602,136 @@ extension WorkbenchStore {
         callsFunctionStart = function
         callsSelectionAddress = selection
         await loadCalls(callsDirection)
+    }
+}
+
+// MARK: - Function section (issue 518)
+
+@MainActor
+extension WorkbenchStore {
+    /// Starts the check of the section against the selection, after a
+    /// short wait. A newer call ends a check that still waits, so a burst
+    /// of changes asks once. A check that loads is not ended: it runs on,
+    /// and an answer for a function that the selection has left is
+    /// dropped. Nothing runs without an open project.
+    fileprivate func scheduleFunctionSummarySync() {
+        guard project != nil else {
+            return
+        }
+        functionSummarySyncTask?.cancel()
+        let delay = functionSummarySyncDelay
+        functionSummarySyncTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            let check = Task { @MainActor in
+                await self.syncFunctionSummary()
+            }
+            await check.value
+        }
+    }
+
+    /// Makes the section belong to the function of the selection. Another
+    /// function empties it and asks for that function. The same function
+    /// is asked for once: a refusal stays until Try Again. Nothing is
+    /// asked without an open project or a function.
+    public func syncFunctionSummary() async {
+        guard project != nil, let start = selectionFunction?.start else {
+            // A name filter hides the Functions list from the selection.
+            // The summary stays only when that is all that changed: the
+            // same instruction is selected and a filter is listed.
+            let onlyTheFilterHides = project != nil
+                && listedFunctionsNameFilter != nil
+                && selectedInstructionAddress != nil
+                && selectedInstructionAddress == functionSummarySelection
+            if functionSummary.function != nil && !onlyTheFilterHides {
+                resetFunctionSummary()
+            }
+            return
+        }
+        if start != functionSummary.function {
+            resetFunctionSummary()
+            functionSummary.function = start
+        }
+        functionSummarySelection = selectedInstructionAddress
+        guard functionSummary.load == .idle else {
+            return
+        }
+        await loadFunctionSummary()
+    }
+
+    /// Asks again for the function of the section after a refusal.
+    public func retryFunctionSummary() async {
+        guard functionSummary.function != nil else {
+            return
+        }
+        await loadFunctionSummary()
+    }
+
+    /// True while an answer of `requestID` for `function` of the project
+    /// `projectID` still belongs to the section.
+    private func functionSummaryAnswerIsCurrent(
+        requestID: Int,
+        project projectID: String,
+        function: UInt64
+    ) -> Bool {
+        functionSummaryRequestID == requestID
+            && project?.id == projectID
+            && functionSummary.function == function
+    }
+
+    /// Asks the server for the summary of the function of the section.
+    /// An answer that arrives after a newer request, or after another
+    /// function, project or binary was shown, is dropped. A refusal shows
+    /// the message of the server in the section.
+    private func loadFunctionSummary() async {
+        guard let opened = project, let function = functionSummary.function else {
+            return
+        }
+        functionSummaryRequestID += 1
+        let requestID = functionSummaryRequestID
+        var fresh = ProjectFunctionSummaryState()
+        fresh.function = function
+        fresh.load = .loading
+        functionSummary = fresh
+        guard let client else {
+            functionSummary.load = .failed(FunctionSummaryList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectSummary(projectId: opened.id, function: function)
+            guard functionSummaryAnswerIsCurrent(requestID: requestID, project: opened.id, function: function) else {
+                return
+            }
+            functionSummary.summary = answer
+            functionSummary.load = .loaded
+        } catch {
+            guard functionSummaryAnswerIsCurrent(requestID: requestID, project: opened.id, function: function) else {
+                return
+            }
+            functionSummary.load = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Empties the section for another function, image or project. An
+    /// answer that is still on its way is dropped.
+    fileprivate func resetFunctionSummary() {
+        functionSummaryRequestID += 1
+        functionSummary = ProjectFunctionSummaryState()
+        functionSummarySelection = nil
+    }
+
+    /// Asks again after a rename of the function of the section, its undo
+    /// or its redo: the summary holds the name.
+    fileprivate func reloadFunctionSummaryAfterRename(of address: UInt64) async {
+        guard functionSummary.function == address else {
+            return
+        }
+        await loadFunctionSummary()
     }
 }
 
