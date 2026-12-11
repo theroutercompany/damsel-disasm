@@ -132,3 +132,32 @@ test("find_bytes_is_one_entry_of_the_shortcut_table", async () => {
     .map((shortcut) => shortcut.match[0].key);
   assert.equal(keys.filter((key) => key === "b").length, 1, "b is taken once");
 });
+
+test("find_bytes_pattern_splits_on_ascii_whitespace_only", async () => {
+  const { parseBytePattern } = await loadApp();
+  // The server splits on ASCII whitespace: a no-break space or an ideographic
+  // space is no separator, so the group is no byte and the box says so.
+  for (const space of [" ", "　", " ", "\v"]) {
+    const checked = parseBytePattern(`48${space}8b`);
+    assert.equal(checked.bytes, 0, JSON.stringify(space));
+    assert.ok(checked.error !== null, JSON.stringify(space));
+  }
+  assert.deepEqual(parseBytePattern("48\t8b\n??\r00\f01"), { bytes: 5, error: null });
+});
+
+test("find_bytes_page_holds_an_address_once", async () => {
+  const { findBytesPage } = await loadApp();
+  const page = findBytesPage({
+    matches: [
+      { address: "0x1000", section: ".a" },
+      { address: "0x1000", section: ".b" },
+      { address: "0x1001", section: ".b" },
+    ],
+    truncated: false,
+    next: null,
+  });
+  assert.deepEqual(
+    page.matches.map((match) => match.address),
+    ["0x1000", "0x1001"],
+  );
+});
