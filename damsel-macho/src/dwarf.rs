@@ -39,7 +39,10 @@ pub fn import_structs(path: &Path) -> Result<Vec<DwarfStruct>, MachoError> {
     let data = std::fs::read(path).map_err(|error| {
         MachoError::MalformedSharedCache(format!("dwarf read {}: {error}", path.display()))
     })?;
-    let file = MachOFile64::<Endianness, &[u8]>::parse(&data).map_err(|error| {
+    // Object 0.41 reads the symbol string table while it parses the file, so the DWARF
+    // sections are read through a copy in which a bad table is hidden.
+    let tolerant = crate::symbol_strings::tolerate_symbol_strings(&data);
+    let file = MachOFile64::<Endianness, &[u8]>::parse(tolerant.as_ref()).map_err(|error| {
         MachoError::MalformedSharedCache(format!("dwarf parse {}: {error}", path.display()))
     })?;
     import_structs_from(&file)
