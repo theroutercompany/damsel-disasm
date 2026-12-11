@@ -671,6 +671,16 @@ mod tests {
         assert_eq!(addresses(&found), [0x1000, 0x2000]);
     }
 
+    /// The last address as `after`, with a section at address 0: nothing
+    /// follows it, and the offset past it does not overflow.
+    #[test]
+    fn after_the_last_address_over_a_section_at_zero_finds_nothing() {
+        let bytes = [0xcc; 4];
+        let sections = [section(".a", 0, &bytes)];
+        let found = find(&sections, &pattern("cc"), Some(u64::MAX), 10, 1 << 20);
+        assert!(found.matches.is_empty() && found.stopped.is_none());
+    }
+
     #[test]
     fn the_scan_is_bounded_and_continues_where_it_stopped() {
         let mut bytes = vec![0u8; 100];
