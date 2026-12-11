@@ -10,6 +10,14 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- ELF: the PLT entries of a linked x86_64 or aarch64 image are named from
+  their imports. Each entry (`.plt`, `.plt.sec`, `.plt.got`) is matched to
+  the dynamic relocation (`JUMP_SLOT`, `GLOB_DAT`) of the GOT slot its code
+  jumps through, so a call into the PLT carries a stub reference with the
+  import's name (no version), and the pseudocode shows `abort()` and
+  `printf(...)` instead of `sub_10d0()`. An entry with no matching
+  relocation stays unnamed. The undefined symbols of an object file are
+  reported as stub references the same way.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts

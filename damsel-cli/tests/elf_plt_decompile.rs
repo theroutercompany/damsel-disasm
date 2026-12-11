@@ -97,7 +97,16 @@ fn disassembly_of_a_plt_call_carries_a_stub_reference() {
     let (_dir, target) = analyzed("elf-plt-x86_64-ibt");
     let out = Command::cargo_bin("damsel-cli")
         .unwrap()
-        .args(["--format", "json", "disasm", "--at", "0x14e1", "--count", "1"])
+        .args([
+            "--format",
+            "json",
+            "disasm",
+            "--show-references",
+            "--at",
+            "0x14e1",
+            "--count",
+            "1",
+        ])
         .arg(&target)
         .output()
         .unwrap();
