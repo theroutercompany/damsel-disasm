@@ -451,6 +451,13 @@
               <p class="inspector-empty">
                 Select an instruction to inspect references and recovered values.
               </p>
+              <section class="inspector-block data-inspector" id="data-inspector" aria-label="Data" hidden>
+                <h3>Data</h3>
+                <button class="data-endian" id="data-endian" type="button" aria-pressed="false"
+                  title="Read the bytes as little-endian or big-endian">little-endian</button>
+                <p class="data-status" id="data-status" role="status"></p>
+                <div class="detail-list" id="data-rows"></div>
+              </section>
             </div>
           </aside>
         </main>
