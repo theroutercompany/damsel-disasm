@@ -55,7 +55,7 @@ const MAX_LISTED_NAMES: usize = 1_000_000;
 /// The most names one prefix probe of a suggestion pass reads. The
 /// prefixes of a query name nested ranges of names, so a prefix that
 /// names more than this is not read, nor is a shorter one.
-const MAX_PREFIX_ROWS: usize = 2048;
+const MAX_PREFIX_ROWS: usize = 1024;
 /// The longest query, in bytes, a suggestion pass runs for; names longer
 /// than this many characters are not compared either.
 const MAX_SUGGESTION_TEXT: usize = 256;
