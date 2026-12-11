@@ -42,6 +42,9 @@ mod query;
 pub mod resolve;
 
 pub use listing::FunctionRow;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use query::take_probe_steps;
 pub use query::{
     FunctionCursor, FunctionOrder, FunctionPosition, NameHit, NameKind, NameRow, NavAnnotation,
     NavFunction, NavString, NavXref, XrefCursor, XrefTarget,

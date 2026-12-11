@@ -454,3 +454,96 @@ fn an_unusable_index_is_read_around() {
         Some(0x1100)
     );
 }
+
+/// A project of `functions` functions `fn_0000000`..., `imports` imports
+/// `_imp_00000`... and `symbols` data symbols `_sym_00000`..., written
+/// through the store.
+fn large_project(dir: &Path, functions: usize, imports: usize, symbols: usize) -> StoreHandle {
+    let meta = AnalysisProjectMeta {
+        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
+        name: "large".to_string(),
+        analyzer_version: "0.1.0".to_string(),
+    };
+    let mut store = open_store(&dir.join("p.damsel/project.db"), Create::New, &meta).unwrap();
+    let first = source(&mut store, "large");
+    store.begin_batch().unwrap();
+    for i in 0..functions {
+        let start = 0x1000 + 0x20 * i as u64;
+        let object = format!("function:{start:#x}");
+        put(&mut store, first, &object, "seed", "function_starts");
+        let seed = format!("symbol_table|name=fn_{i:07}|size=0");
+        put(&mut store, first, &object, "seed", &seed);
+        let bound = format!("{start:#x}-{:#x}|stop=return", start + 0x10);
+        put(&mut store, first, &object, "function_bound", &bound);
+    }
+    for i in 0..imports {
+        let payload = "dylib=/usr/lib/libSystem.B.dylib|lazy=0|weak=0";
+        let object = format!("import:_imp_{i:05}");
+        put(&mut store, first, &object, "import", payload);
+    }
+    for i in 0..symbols {
+        let payload = format!("Data|{:#x}|size=0", 0x9000_0000 + 8 * i as u64);
+        let object = format!("symbol:_sym_{i:05}");
+        put(&mut store, first, &object, "symbol", &payload);
+    }
+    store.commit_batch().unwrap();
+    store
+}
+
+/// What an unknown name suggests, and the steps the name probes of the
+/// index took to find it.
+fn suggestions_and_work(resolver: &Resolver<'_>, expr: &str) -> (Vec<String>, u64) {
+    let _ = nav::take_probe_steps();
+    match resolver.resolve(expr, NameSpace::All) {
+        Err(ResolveError::UnknownName { suggestions, .. }) => {
+            (suggestions, nav::take_probe_steps())
+        }
+        other => panic!("{expr}: {other:?}"),
+    }
+}
+
+/// Imports and symbols past their share of a suggestion pass are probed
+/// by pieces of the query, and a piece that every function contains must
+/// not make that probe walk every function: the work of a pass is bounded
+/// by the number of probes, not by the size of the project.
+#[test]
+fn more_imports_and_symbols_than_their_share_do_not_make_a_miss_dear() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = project_sized(dir.path());
+    drop(nav::open(&store).unwrap());
+    let resolver = Resolver::open_indexed(&store).unwrap().unwrap();
+    // The typos are of a function, a symbol and an import, each of them
+    // past the share, and one is a piece nothing contains.
+    let cases = [
+        ("fn_0006123x", "fn_0006123"),
+        ("xfn_0012499", "fn_0012499"),
+        ("_sym_0300x", "_sym_03000"),
+        ("xsym_03000", "_sym_03000"),
+        ("_imp_0300x", "import:_imp_03000"),
+        ("\"fn_0006123", "fn_0006123"),
+    ];
+    for (typo, expected) in cases {
+        let (suggestions, steps) = suggestions_and_work(&resolver, typo);
+        assert_eq!(
+            suggestions.first().map(String::as_str),
+            Some(expected),
+            "{typo}: {suggestions:?}"
+        );
+        assert!(steps < STEP_BOUND, "{typo}: {steps} steps");
+    }
+}
+
+/// The project of [`more_imports_and_symbols_than_their_share_do_not_make_a_miss_dear`].
+fn project_sized(dir: &Path) -> StoreHandle {
+    // More imports and symbols than their share (a third of 10,000, and a
+    // half of the rest), and enough functions that a probe that walks
+    // them is dear.
+    large_project(dir, 30_000, 4_000, 4_000)
+}
+
+/// Steps of the name probes of one pass, above which it reads more than
+/// the matches it is allowed: a probe reads at most `MAX_PIECE_MATCHES`
+/// matches of the trigram table, whatever their kind. A pass takes about
+/// 50,000 steps in this project, and over 200,000 when a probe for imports
+/// or symbols walks every function a piece names (30,000 here).
+const STEP_BOUND: u64 = 100_000;

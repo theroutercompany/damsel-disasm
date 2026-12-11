@@ -1068,7 +1068,9 @@ impl Nav {
         )?;
         let rows =
             statement.query_map(params![query, kind.code(), sql_limit(limit)], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let names = rows.collect::<Result<_, _>>()?;
+        count_probe_steps(&statement);
+        Ok(names)
     }
 
     /// Up to `limit` names of `kind` of at most `longest` characters.
@@ -1085,6 +1087,33 @@ impl Nav {
             params![kind.code(), sql_limit(longest), sql_limit(limit)],
             |r| r.get(0),
         )?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let names = rows.collect::<Result<_, _>>()?;
+        count_probe_steps(&statement);
+        Ok(names)
     }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static PROBE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds the virtual machine steps `statement` took to this thread's count.
+/// Debug builds only, for the tests that bound the work of a suggestion
+/// pass; the count is not part of any output.
+#[cfg(debug_assertions)]
+fn count_probe_steps(statement: &rusqlite::Statement<'_>) {
+    let steps = statement.reset_status(rusqlite::StatementStatus::VmStep);
+    PROBE_STEPS.with(|total| total.set(total.get() + u64::try_from(steps).unwrap_or(0)));
+}
+
+#[cfg(not(debug_assertions))]
+fn count_probe_steps(_statement: &rusqlite::Statement<'_>) {}
+
+/// The steps the name probes of this thread took since the last call, and
+/// the count back to zero. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_probe_steps() -> u64 {
+    PROBE_STEPS.with(|total| total.replace(0))
 }
