@@ -420,3 +420,38 @@ fn a_long_project_listing_runs_in_a_small_address_space() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A window that ends inside an instruction word
+// ---------------------------------------------------------------------------
+
+/// A Mach-O window whose size is not a whole number of words says in its
+/// header why it stopped, whatever the size of the pieces: `--at` two bytes
+/// into a function reaches the end of the function with two bytes left over,
+/// and the listing is the same bytes as with one piece. A piece boundary
+/// that left those two bytes as a piece of their own, with no instruction in
+/// it, changed the stop reason. The rows per piece are those of a debug
+/// build; a release build ignores them.
+#[test]
+fn a_window_ending_inside_a_word_keeps_its_stop_reason() {
+    let scratch = Scratch::new("tail");
+    let bytes = std::fs::read(repo_root().join("fixtures/bin/arm64-symbolized")).expect("fixture");
+    let project = analyzed(&scratch, "arm64-symbolized", &bytes);
+    // The function at 0x100000460 is 0x40 bytes long; two bytes in leaves 0x3e.
+    let args = |format: &'static [&'static str]| {
+        let mut args: Vec<&str> = format.to_vec();
+        args.extend(["disasm", project.as_str(), "--at", "0x100000462"]);
+        args.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    for format in [&[][..], &["--format", "json"][..]] {
+        let args = args(format);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let whole = transcript(&args, None);
+        assert!(whole.starts_with("exit: Some(0)"), "{whole}");
+        assert!(whole.contains("ByteLimitReached"), "one piece: {whole}");
+        for rows in ["1", "3", "4", "7"] {
+            let pieces = transcript(&args, Some(rows));
+            assert_eq!(pieces, whole, "{rows} rows per piece, {format:?}");
+        }
+    }
+}
