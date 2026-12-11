@@ -260,6 +260,14 @@ const elements = !inPage ? {} : {
   importsRetry: document.getElementById("imports-retry"),
   importsList: document.getElementById("imports-list"),
   importsSpace: document.getElementById("imports-space"),
+  sectionsButton: document.getElementById("sections-button"),
+  sectionsPane: document.getElementById("sections-pane"),
+  sectionsClose: document.getElementById("sections-close"),
+  sectionsStatus: document.getElementById("sections-status"),
+  sectionsMessage: document.getElementById("sections-message"),
+  sectionsRetry: document.getElementById("sections-retry"),
+  sectionsList: document.getElementById("sections-list"),
+  sectionsRows: document.getElementById("sections-rows"),
   callsButton: document.getElementById("calls-button"),
   callsSection: document.getElementById("calls-section"),
   callsClose: document.getElementById("calls-close"),
@@ -487,6 +495,7 @@ function updateFileSummary() {
   elements.functionsButton.hidden = state.project === null;
   elements.callsButton.hidden = state.project === null;
   elements.importsButton.hidden = !state.imageId;
+  elements.sectionsButton.hidden = !state.imageId;
   syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
@@ -856,6 +865,7 @@ function forgetImage() {
   closeXrefs();
   forgetFunctions();
   forgetImports();
+  forgetSections();
   forgetCalls();
   forgetFindBytes();
   forgetGraph();
@@ -898,6 +908,7 @@ function adoptImage(image) {
   closeXrefs();
   forgetFunctions();
   forgetImports();
+  forgetSections();
   forgetCalls();
   forgetFindBytes();
   forgetGraph();
@@ -5137,6 +5148,15 @@ const SHORTCUTS = [
     available: needsImage,
     run: () => toggleImports(),
   },
+  {
+    action: "sections",
+    match: [{ key: "e" }],
+    title: "Show or hide the sections",
+    description:
+      "Show or hide the sections of the image with their flags, sizes and entropy (above 7.2 bits per byte: likely compressed or encrypted); Enter or a click on a row goes to the start of the section, and the arrows move between rows",
+    available: needsImage,
+    run: () => toggleSections(),
+  },
 ];
 
 const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
@@ -5556,6 +5576,7 @@ function installEventHandlers() {
   installFindBytesHandlers();
   installFunctionsHandlers();
   installImportsHandlers();
+  installSectionsHandlers();
   installCallsHandlers();
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
@@ -6955,6 +6976,7 @@ function toggleStrings() {
   closeFunctions();
   closeFindBytes();
   closeImports();
+  closeSections();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -7492,6 +7514,7 @@ function toggleFindBytes() {
   closeStrings();
   closeFunctions();
   closeImports();
+  closeSections();
   findBytesBox.opener = document.activeElement;
   elements.findBytesPane.hidden = false;
   elements.findBytesButton.setAttribute("aria-pressed", "true");
@@ -8540,6 +8563,7 @@ function toggleFunctions() {
   closeStrings();
   closeFindBytes();
   closeImports();
+  closeSections();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
   elements.functionsButton.setAttribute("aria-pressed", "true");
@@ -9078,6 +9102,7 @@ function toggleImports() {
   closeStrings();
   closeFunctions();
   closeFindBytes();
+  closeSections();
   importsBox.opener = document.activeElement;
   elements.importsPane.hidden = false;
   elements.importsButton.setAttribute("aria-pressed", "true");
@@ -9236,6 +9261,427 @@ function installImportsHandlers() {
     (event) => {
       if (event.target !== elements.importsList) {
         placeImports();
+      }
+    },
+    { capture: true, passive: true },
+  );
+}
+
+// --- The sections of the image (#527).
+
+// Shannon entropy, in bits per byte, over which a section is marked as
+// likely compressed or encrypted.
+const ENTROPY_PACKED = 7.2;
+
+// The URL of the sections route of image `imageId`.
+function sectionsRequest(imageId) {
+  return `/api/images/${encodeURIComponent(imageId)}/sections`;
+}
+
+// A count of bytes that the route gives, as the page keeps it.
+function sectionsCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+// Entropy: null, or a number from 0 up.
+function sectionsEntropy(value) {
+  return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
+// The answer of the sections route as the panel holds it, or null when it is
+// not one. The whole-file figures may be absent.
+function sectionsAnswer(answer) {
+  if (!answer || typeof answer !== "object" || !Array.isArray(answer.sections)) {
+    return null;
+  }
+  const sections = [];
+  for (const entry of answer.sections) {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      typeof entry.name !== "string" ||
+      entry.name === "" ||
+      typeof entry.address !== "string" ||
+      !sectionsCount(entry.size) ||
+      !sectionsCount(entry.fileSize) ||
+      !sectionsEntropy(entry.entropy ?? null)
+    ) {
+      return null;
+    }
+    sections.push({
+      name: entry.name,
+      segment: typeof entry.segment === "string" && entry.segment !== "" ? entry.segment : null,
+      address: entry.address,
+      size: entry.size,
+      fileSize: entry.fileSize,
+      read: typeof entry.read === "boolean" ? entry.read : null,
+      write: typeof entry.write === "boolean" ? entry.write : null,
+      execute: typeof entry.execute === "boolean" ? entry.execute : null,
+      entropy: entry.entropy ?? null,
+      sampled: entry.sampled === true,
+    });
+  }
+  const whole = answer.file;
+  let file = null;
+  if (whole && typeof whole === "object" && sectionsCount(whole.size) && sectionsEntropy(whole.entropy ?? null)) {
+    file = { size: whole.size, entropy: whole.entropy ?? null, sampled: whole.sampled === true };
+  }
+  return { sections, file };
+}
+
+// `r-x`: a dash for what the section does not allow, a question mark for
+// what the image does not say.
+function sectionFlags({ read = null, write = null, execute = null } = {}) {
+  const flag = (value, letter) => (value === null ? "?" : value ? letter : "-");
+  return flag(read, "r") + flag(write, "w") + flag(execute, "x");
+}
+
+// How the entropy reads: "none" without file bytes, "low" for nearly
+// constant bytes, "packed" over ENTROPY_PACKED, else "normal".
+function entropyLevel(entropy) {
+  if (typeof entropy !== "number" || !Number.isFinite(entropy)) {
+    return "none";
+  }
+  if (entropy > ENTROPY_PACKED) {
+    return "packed";
+  }
+  return entropy < 1 ? "low" : "normal";
+}
+
+// The number, two places, "~" in front when only a sample was read, a dash
+// for a section with no file bytes.
+function entropyText(entropy, sampled = false) {
+  if (typeof entropy !== "number" || !Number.isFinite(entropy)) {
+    return "—";
+  }
+  return `${sampled ? "~" : ""}${entropy.toFixed(2)}`;
+}
+
+// How full the bar of an entropy is, 0 to 1 (8 bits per byte is full).
+function entropyFraction(entropy) {
+  if (typeof entropy !== "number" || !Number.isFinite(entropy)) {
+    return 0;
+  }
+  return Math.min(Math.max(entropy / 8, 0), 1);
+}
+
+// "0x1000–0x1020": the first address and the one after the last; an empty
+// section is its address alone.
+function sectionRangeText(address, size) {
+  try {
+    if (!Number.isSafeInteger(size) || size <= 0) {
+      return address;
+    }
+    return `${address}–0x${(BigInt(address) + BigInt(size)).toString(16)}`;
+  } catch (error) {
+    return address;
+  }
+}
+
+// A size as the table shows it.
+function sectionSizeText(size) {
+  if (!sectionsCount(size) || size === 0) {
+    return "0";
+  }
+  if (size < 1024) {
+    return `${size} B`;
+  }
+  for (const [unit, name] of [
+    [1024 ** 3, "GiB"],
+    [1024 ** 2, "MiB"],
+    [1024, "KiB"],
+  ]) {
+    if (size >= unit) {
+      return `${(size / unit).toFixed(1)} ${name}`;
+    }
+  }
+  return `${size} B`;
+}
+
+// The line over the table.
+function sectionsStatusText(answer) {
+  if (!answer) {
+    return "";
+  }
+  const count = answer.sections.length;
+  if (count === 0) {
+    return "The image has no sections.";
+  }
+  const parts = [`${count} ${count === 1 ? "section" : "sections"}`];
+  const packed = answer.sections.filter((entry) => entropyLevel(entry.entropy) === "packed").length;
+  if (packed > 0) {
+    parts.push(`${packed} likely compressed or encrypted`);
+  }
+  if (answer.file && answer.file.entropy !== null) {
+    parts.push(`file ${entropyText(answer.file.entropy, answer.file.sampled)} bits per byte`);
+  }
+  return parts.join(" · ");
+}
+
+// The panel as the page has it: the answer of the image `image`.
+const sectionsBox = {
+  image: null,
+  answer: null,
+  failure: "",
+  loading: false,
+  controller: null,
+  opener: null,
+};
+
+function sectionsOpen() {
+  return !elements.sectionsPane.hidden;
+}
+
+function placeSections() {
+  placeOverInspector(elements.sectionsPane);
+}
+
+// One cell of a row; the text is set as text, never as markup.
+function sectionCell(...children) {
+  const cell = document.createElement("td");
+  cell.append(...children);
+  return cell;
+}
+
+function sectionLine(className, text) {
+  const line = document.createElement("span");
+  line.className = className;
+  line.textContent = text;
+  return line;
+}
+
+// The row of a section. Names are the file's own text: set as text only.
+function sectionRow(entry, index) {
+  const row = document.createElement("tr");
+  row.className = "sections-row";
+  row.tabIndex = 0;
+  row.dataset.index = String(index);
+  const level = entropyLevel(entry.entropy);
+  row.dataset.entropy = level;
+  row.title = [
+    entry.segment === null ? entry.name : `${entry.segment}:${entry.name}`,
+    sectionRangeText(entry.address, entry.size),
+    `${entry.size} bytes in memory, ${entry.fileSize} in the file`,
+    level === "packed" ? "Likely compressed or encrypted" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const name = sectionCell(
+    sectionLine("sections-name", stringDisplay(entry.name) ?? ""),
+    ...(entry.segment === null ? [] : [sectionLine("sections-segment", stringDisplay(entry.segment) ?? "")]),
+  );
+  const [start, end] = sectionRangeText(entry.address, entry.size).split("–");
+  const range = sectionCell(
+    sectionLine("sections-start", start),
+    ...(end === undefined ? [] : [sectionLine("sections-end", `–${end}`)]),
+  );
+  const size = sectionCell(
+    sectionLine("sections-size", sectionSizeText(entry.size)),
+    sectionLine(
+      "sections-file-size",
+      entry.fileSize === 0 ? "no file bytes" : `${sectionSizeText(entry.fileSize)} in file`,
+    ),
+  );
+  const flags = sectionCell(sectionLine("sections-flags", sectionFlags(entry)));
+
+  const entropy = sectionCell(sectionLine("sections-entropy", entropyText(entry.entropy, entry.sampled)));
+  if (level !== "none") {
+    const track = document.createElement("span");
+    track.className = "sections-bar";
+    track.setAttribute("aria-hidden", "true");
+    const fill = document.createElement("span");
+    fill.className = "sections-bar-fill";
+    fill.style.width = `${Math.round(entropyFraction(entry.entropy) * 100)}%`;
+    track.append(fill);
+    entropy.append(track);
+  }
+  if (level === "packed") {
+    entropy.append(sectionLine("sections-packed", "likely compressed or encrypted"));
+  }
+  row.append(name, range, size, flags, entropy);
+  return row;
+}
+
+function renderSections() {
+  const box = sectionsBox;
+  const hasFailure = box.failure !== "";
+  elements.sectionsMessage.hidden = !hasFailure;
+  elements.sectionsMessage.textContent = box.failure;
+  elements.sectionsRetry.hidden = !hasFailure;
+  elements.sectionsStatus.textContent = box.loading
+    ? "Reading the sections…"
+    : sectionsStatusText(box.answer);
+  elements.sectionsRows.replaceChildren(
+    ...(box.answer ? box.answer.sections.map((entry, index) => sectionRow(entry, index)) : []),
+  );
+  elements.sectionsList.hidden = box.answer === null;
+}
+
+function abortSectionsRequest() {
+  sectionsBox.controller?.abort();
+  sectionsBox.controller = null;
+}
+
+// Asks the route for the image on the page; an answer for another image,
+// or for a request given up, is dropped.
+async function readSections() {
+  abortSectionsRequest();
+  const image = state.imageId;
+  if (!image) {
+    return;
+  }
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  sectionsBox.controller = controller;
+  Object.assign(sectionsBox, { image, answer: null, failure: "", loading: true });
+  renderSections();
+  let answer = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(sectionsRequest(image), controller ? { signal: controller.signal } : {});
+    if (response.ok) {
+      failure = "The server did not answer with sections.";
+      answer = sectionsAnswer(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (sectionsBox.controller !== controller || sectionsBox.image !== image) {
+    return;
+  }
+  sectionsBox.controller = null;
+  Object.assign(sectionsBox, { answer, loading: false, failure: answer ? "" : failure });
+  if (sectionsOpen()) {
+    renderSections();
+  }
+}
+
+// `e` or the Sections button: shows the panel, or hides it.
+function toggleSections() {
+  if (sectionsOpen()) {
+    closeSections();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary first.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeFindBytes();
+  closeImports();
+  sectionsBox.opener = document.activeElement;
+  elements.sectionsPane.hidden = false;
+  elements.sectionsButton.setAttribute("aria-pressed", "true");
+  placeSections();
+  if (sectionsBox.image !== state.imageId || (sectionsBox.answer === null && !sectionsBox.loading)) {
+    readSections();
+  } else {
+    renderSections();
+  }
+  (elements.sectionsRows.querySelector(".sections-row") ?? elements.sectionsClose).focus({
+    preventScroll: true,
+  });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    elements.sectionsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeSections() {
+  if (!sectionsOpen()) {
+    return;
+  }
+  const inside = elements.sectionsPane.contains(document.activeElement);
+  elements.sectionsPane.hidden = true;
+  elements.sectionsButton.setAttribute("aria-pressed", "false");
+  const opener = sectionsBox.opener;
+  sectionsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. False when the
+// focus is elsewhere.
+function escapeInSections() {
+  if (!sectionsOpen() || !elements.sectionsPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeSections();
+  return true;
+}
+
+// The file of the page changed: what the table holds is of another. The
+// panel closes, what is on its way is given up and the rows go.
+function forgetSections() {
+  closeSections();
+  abortSectionsRequest();
+  Object.assign(sectionsBox, { image: null, answer: null, failure: "", loading: false });
+  elements.sectionsRows.replaceChildren();
+  elements.sectionsList.scrollTop = 0;
+  elements.sectionsStatus.textContent = "";
+  elements.sectionsMessage.textContent = "";
+  elements.sectionsMessage.hidden = true;
+  elements.sectionsRetry.hidden = true;
+}
+
+// A click or Enter on a row: the listing at the start of the section.
+function openSection(index) {
+  const entry = sectionsBox.answer?.sections[index];
+  if (entry) {
+    showAddress(entry.address);
+  }
+}
+
+function installSectionsHandlers() {
+  elements.sectionsButton.addEventListener("click", toggleSections);
+  elements.sectionsClose.addEventListener("click", closeSections);
+  elements.sectionsRetry.addEventListener("click", readSections);
+  elements.sectionsRows.addEventListener("click", (event) => {
+    const node = event.target instanceof Element ? event.target.closest(".sections-row") : null;
+    if (node) {
+      openSection(Number(node.dataset.index));
+    }
+  });
+  elements.sectionsRows.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const node = event.target instanceof Element ? event.target.closest(".sections-row") : null;
+    if (!node) {
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      openSection(Number(node.dataset.index));
+    } else if (event.key === " ") {
+      // Space is the table's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = event.key === "ArrowDown" ? node.nextElementSibling : node.previousElementSibling;
+      next?.focus();
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      const rows = elements.sectionsRows.children;
+      rows[event.key === "Home" ? 0 : rows.length - 1]?.focus();
+    }
+  });
+  window.addEventListener("resize", placeSections);
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (event.target !== elements.sectionsList) {
+        placeSections();
       }
     },
     { capture: true, passive: true },
@@ -12800,11 +13246,19 @@ function cancelLayers() {
   const functions = !strings && !found && escapeClosesReferences(busy) && escapeInFunctions();
   const imports =
     !strings && !found && !functions && escapeClosesReferences(busy) && escapeInImports();
+  const sections =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    escapeClosesReferences(busy) &&
+    escapeInSections();
   const calls =
     !strings &&
     !found &&
     !functions &&
     !imports &&
+    !sections &&
     escapeClosesReferences(busy) &&
     escapeInCalls();
   const alone =
@@ -12812,6 +13266,7 @@ function cancelLayers() {
     !found &&
     !functions &&
     !imports &&
+    !sections &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
   elements.shortcutOverlay.hidden = true;
@@ -12958,6 +13413,7 @@ async function restorePlace() {
       forgetFunctions();
       forgetFindBytes();
       forgetImports();
+      forgetSections();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -12968,6 +13424,7 @@ async function restorePlace() {
   forgetFunctions();
   forgetFindBytes();
   forgetImports();
+  forgetSections();
   forgetData();
   resetPalette();
   state.notes = new Map();
@@ -14606,6 +15063,16 @@ export {
   importsCountText,
   importsPage,
   importsRequest,
+  ENTROPY_PACKED,
+  entropyFraction,
+  entropyLevel,
+  entropyText,
+  sectionFlags,
+  sectionRangeText,
+  sectionSizeText,
+  sectionsAnswer,
+  sectionsRequest,
+  sectionsStatusText,
   functionsPage,
   functionsRequest,
   functionsScrollFor,
