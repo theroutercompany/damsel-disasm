@@ -4,22 +4,31 @@
 
 use super::image::ServedImage;
 use super::{ApiError, AppState, lookup_image};
+use crate::CliRunError;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The rows of a page when the request names no `limit`.
 const DEFAULT_LIMIT: usize = 100;
 /// The most rows a page has.
 const MAX_LIMIT: usize = 1000;
 
-#[derive(Debug, Deserialize)]
-pub(super) struct ImportsQuery {
-    q: Option<String>,
-    offset: Option<usize>,
-    limit: Option<usize>,
+/// The paging value `name` of the query: `None` when absent, else a
+/// non-negative integer; anything else is a 400 `invalid_args`.
+fn paging_value(query: &HashMap<String, String>, name: &str) -> Result<Option<usize>, ApiError> {
+    query
+        .get(name)
+        .map(|text| {
+            text.parse::<usize>().map_err(|_| {
+                CliRunError::invalid_args(format!(
+                    "invalid `{name}`: expected a non-negative integer"
+                ))
+                .into()
+            })
+        })
+        .transpose()
 }
 
 /// One import as the page lists it.
@@ -82,8 +91,30 @@ fn image_imports(image: &ServedImage) -> Vec<ImportRow> {
                 .iter()
                 .map(|external| external.name.as_str())
                 .collect();
+            // An unstripped ELF lists `free` (.dynsym) and `free@GLIBC_2.2.5`
+            // (.symtab): the versioned form goes when the bare one is listed.
+            let bare: HashSet<&str> = seen
+                .iter()
+                .copied()
+                .chain(
+                    image
+                        .symbols
+                        .iter()
+                        .filter(|symbol| !symbol.defined)
+                        .map(|symbol| symbol.name.as_str()),
+                )
+                .filter(|name| !name.contains('@'))
+                .collect();
             for symbol in &image.symbols {
-                if !symbol.defined && !symbol.name.is_empty() && seen.insert(symbol.name.as_str()) {
+                let versioned_twin = symbol
+                    .name
+                    .split_once('@')
+                    .is_some_and(|(base, _)| bare.contains(base));
+                if !symbol.defined
+                    && !symbol.name.is_empty()
+                    && !versioned_twin
+                    && seen.insert(symbol.name.as_str())
+                {
                     rows.push(ImportRow {
                         name: symbol.name.clone(),
                         library: None,
@@ -126,20 +157,22 @@ fn filtered_sorted(mut rows: Vec<ImportRow>, needle: &str) -> Vec<ImportRow> {
 ///   "total": 9, "offset": 0, "limit": 100 }
 /// ```
 ///
+/// A malformed or negative `offset` or `limit` is a 400 `invalid_args`.
 /// `total` counts every row that matches `q`. `library`, `address`, `lazy`
 /// and `weak` are `null` where the image does not say.
 pub(super) async fn image_imports_page(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
-    Query(query): Query<ImportsQuery>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let stored = lookup_image(&state, &image_id)?;
+    let offset = paging_value(&query, "offset")?.unwrap_or(0);
+    let limit = paging_value(&query, "limit")?;
     let rows = filtered_sorted(
         image_imports(&stored.image),
-        query.q.as_deref().unwrap_or_default(),
+        query.get("q").map_or("", String::as_str),
     );
-    let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let page: Vec<_> = rows
         .iter()
         .skip(offset)
