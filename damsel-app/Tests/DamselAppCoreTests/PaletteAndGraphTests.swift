@@ -140,6 +140,46 @@ final class PaletteAndGraphTests: XCTestCase {
         )
     }
 
+    /// Show Hex, Show in Hex and Copy as Hex Bytes all have `hex` as a
+    /// whole word. Return runs Show Hex, the title with the fewest other
+    /// words, whether or not an instruction is selected (issue 464).
+    func testHexQueryRunsShowHexWithAndWithoutASelectedInstruction() {
+        let selected = paletteEntries(matching: "hex")
+        XCTAssertTrue(selected.contains { $0.commandID == .copyBytes && $0.canRun }, "Copy as Hex Bytes can run")
+        XCTAssertTrue(selected.contains { $0.commandID == .showInHex && $0.canRun }, "Show in Hex can run")
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "hex", in: selected)?.commandID, .showHex)
+
+        let none = paletteEntries(
+            matching: "hex",
+            availability: { $0 == .copyBytes || $0 == .showInHex ? .disabled("No selection.") : .enabled }
+        )
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "hex", in: none)?.commandID, .showHex)
+    }
+
+    /// Titles with the same number of other words keep the order of the
+    /// rows: the first one wins. Both titles start with the query, so
+    /// they have the same score and are ordered by title.
+    func testCommandWordTiesKeepTheRowOrder() {
+        let entries = commandEntries(
+            matching: "alpha",
+            titles: [(.copySelectedRow, "Alpha Gamma"), (.copySelectedAddress, "Alpha Beta")]
+        )
+
+        XCTAssertEqual(entries.compactMap(\.commandID), [.copySelectedAddress, .copySelectedRow])
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "alpha", in: entries)?.commandID, .copySelectedAddress)
+    }
+
+    /// A title with fewer other words wins over an earlier row.
+    func testTighterCommandTitleWinsOverAnEarlierRow() {
+        let entries = commandEntries(
+            matching: "alpha",
+            titles: [(.copySelectedRoute, "Alpha Beta Gamma"), (.copySelectedRow, "Zeta Alpha")]
+        )
+
+        XCTAssertEqual(entries.compactMap(\.commandID), [.copySelectedRoute, .copySelectedRow])
+        XCTAssertEqual(DamselCommandPalette.defaultEntry(matching: "alpha", in: entries)?.commandID, .copySelectedRow)
+    }
+
     func testCommandTitleWinsOverBackEdgeBlocks() throws {
         let entries = paletteEntries(matching: "back", blocks: try sampleBlocks())
 
@@ -296,6 +336,22 @@ final class PaletteAndGraphTests: XCTestCase {
             analysis: nil,
             basicBlocks: blocks,
             availability: availability
+        )
+    }
+
+    private func commandEntries(
+        matching query: String,
+        titles: [(DamselCommandID, String)]
+    ) -> [DamselPaletteEntry] {
+        DamselCommandPalette.entries(
+            matching: query,
+            recentRoutes: [],
+            sections: [],
+            instructions: [],
+            analysis: nil,
+            basicBlocks: [],
+            commands: titles.map { DamselCommandDescriptor(id: $0.0, title: $0.1, menuPath: ["Edit"]) },
+            availability: { _ in .enabled }
         )
     }
 

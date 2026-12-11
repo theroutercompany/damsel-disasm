@@ -493,6 +493,23 @@ enum Linking {
 /// object file that is not linked, `unsupported_architecture` for another
 /// machine.
 fn load_elf(label: String, bytes: Vec<u8>, linking: Linking) -> Result<ElfImage, CliRunError> {
+    check_elf_header(&bytes, linking)?;
+    damsel_elf::load_bytes(Some(label), bytes).map_err(|error| {
+        let code = match &error {
+            damsel_elf::ElfError::UnsupportedLayout(_) => "unsupported_input",
+            damsel_elf::ElfError::NotAnElf(_) | damsel_elf::ElfError::Malformed(_) => {
+                "malformed_input"
+            }
+            damsel_elf::ElfError::Io(_) => "load_error",
+        };
+        CliRunError::command(code, error.to_string())
+    })
+}
+
+/// The refusals of [`load_elf`] that the ELF header alone decides: its
+/// class, byte order, machine and, unless `linking` allows it, an object
+/// file. A header cut short passes what it does not hold.
+fn check_elf_header(bytes: &[u8], linking: Linking) -> Result<(), CliRunError> {
     const EI_CLASS: usize = 4;
     const EI_DATA: usize = 5;
     const E_TYPE: usize = 0x10;
@@ -550,16 +567,14 @@ fn load_elf(label: String, bytes: Vec<u8>, linking: Linking) -> Result<ElfImage,
                 .into(),
         ));
     }
-    damsel_elf::load_bytes(Some(label), bytes).map_err(|error| {
-        let code = match &error {
-            damsel_elf::ElfError::UnsupportedLayout(_) => "unsupported_input",
-            damsel_elf::ElfError::NotAnElf(_) | damsel_elf::ElfError::Malformed(_) => {
-                "malformed_input"
-            }
-            damsel_elf::ElfError::Io(_) => "load_error",
-        };
-        CliRunError::command(code, error.to_string())
-    })
+    Ok(())
+}
+
+/// Whether an upload of a file that starts with `prefix` passes the ELF
+/// header checks: the refusal an upload of the whole file gets, decided
+/// from its first bytes.
+pub(super) fn check_uploaded_elf_header(prefix: &[u8]) -> Result<(), CliRunError> {
+    check_elf_header(prefix, Linking::Linked)
 }
 
 /// A part of an ELF image that the image routes treat as a section.
