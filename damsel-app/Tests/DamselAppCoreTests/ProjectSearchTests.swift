@@ -452,6 +452,23 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertNil(store.bannerMessage)
     }
 
+    /// An import has no address in this binary: nothing is asked and no
+    /// banner shows.
+    @MainActor
+    func testOpeningAnImportHitAsksNothingAndShowsNoBanner() async throws {
+        let servers = SearchServers()
+        let (store, client) = try await openedStore(servers)
+        let before = await client.disassemblyTargets
+        let hit = ProjectSearchHit(kind: "import", name: "_printf", address: nil)
+
+        let opened = await store.openProjectSearchHit(hit)
+
+        XCTAssertFalse(opened)
+        let after = await client.disassemblyTargets
+        XCTAssertEqual(after, before)
+        XCTAssertNil(store.bannerMessage)
+    }
+
     // MARK: - Command
 
     @MainActor

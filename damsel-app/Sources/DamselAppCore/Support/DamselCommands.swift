@@ -590,5 +590,6 @@ public extension Notification.Name {
     static let damselShowCommandPaletteCommand = Notification.Name("DamselShowCommandPaletteCommand")
     static let damselRunDisassemblyCommand = Notification.Name("DamselRunDisassemblyCommand")
     static let damselFocusInstructionFilterCommand = Notification.Name("DamselFocusInstructionFilterCommand")
+    static let damselFocusProjectSearchCommand = Notification.Name("DamselFocusProjectSearchCommand")
     static let damselClearInstructionFilterCommand = Notification.Name("DamselClearInstructionFilterCommand")
 }

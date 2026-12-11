@@ -6,8 +6,9 @@ import SwiftUI
 /// hits best first, see `ProjectSearchList`.
 ///
 /// A click on a row, or Return on it, goes to the hit on the jump path,
-/// so Back returns. A function goes to its address; a symbol or an
-/// import has none in the answer and is decoded by its name.
+/// so Back returns. A function goes to its address; a symbol has none in
+/// the answer and is decoded by its name. An import has no address in
+/// this binary: its row is disabled.
 struct ProjectSearchPane: View {
     @ObservedObject var store: WorkbenchStore
     @FocusState private var fieldFocused: Bool
@@ -74,6 +75,9 @@ struct ProjectSearchPane: View {
         .onAppear {
             fieldFocused = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .damselFocusProjectSearchCommand)) { _ in
+            fieldFocused = true
+        }
     }
 
     private var addressCase: AddressCase {
@@ -93,7 +97,15 @@ private struct ProjectSearchRow: View {
         ProjectSearchList.rowDetail(for: hit, address: addressText)
     }
 
+    /// An import has no address in this binary: its row cannot be opened.
+    private var isImport: Bool {
+        hit.kind == "import"
+    }
+
     private var helpText: String {
+        if isImport {
+            return "An import has no address in this binary."
+        }
         if let addressText {
             return "Jump to \(hit.name) at \(addressText)"
         }
@@ -119,9 +131,13 @@ private struct ProjectSearchRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isImport)
         .help(helpText)
         .accessibilityLabel("\(hit.name), \(detail)")
         .onKeyPress(.return) {
+            guard !isImport else {
+                return .ignored
+            }
             open()
             return .handled
         }

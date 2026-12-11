@@ -5503,9 +5503,12 @@ extension WorkbenchStore {
 
 @MainActor
 extension WorkbenchStore {
-    /// Shows the Search list. The server is asked when a text is typed.
+    /// Shows the Search list and asks its field to take the focus, also
+    /// when the list already shows. The server is asked when a text is
+    /// typed.
     public func showSearch() async {
         projectNavigator = .search
+        NotificationCenter.default.post(name: .damselFocusProjectSearchCommand, object: nil)
     }
 
     /// Starts the request for the typed text, after a short wait. A newer
@@ -5581,12 +5584,16 @@ extension WorkbenchStore {
     }
 
     /// What a click or Return on a row does: goes to the hit on the jump
-    /// path, so Back returns. A function goes to its address. A symbol or
-    /// an import has no address in the answer and is decoded by its name,
-    /// as a symbol of the palette is. Returns false when the jump did not
-    /// happen.
+    /// path, so Back returns. A function goes to its address. A symbol has
+    /// no address in the answer and is decoded by its name, as a symbol of
+    /// the palette is. An import has no address in this binary: it is not
+    /// opened, with no request and no banner. Returns false when the jump
+    /// did not happen.
     @discardableResult
     public func openProjectSearchHit(_ hit: ProjectSearchHit) async -> Bool {
+        if hit.kind == "import" {
+            return false
+        }
         if let address = hit.address {
             return await jumpReportingResult(to: address)
         }
