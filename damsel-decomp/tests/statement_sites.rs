@@ -328,7 +328,7 @@ fn x86_64_statement_lines_name_their_instructions() {
         [0x2012d6]
     );
     // The call.
-    assert_eq!(only_line(&pseudocode, "sub_2012c0();"), [0x2012e3]);
+    assert_eq!(only_line(&pseudocode, "sub_2012c0(rdi /* inferred: 1 args */);"), [0x2012e3]);
     // The loop test and its branch.
     assert_eq!(only_line(&pseudocode, "flags = (ebx - r14d);"), [0x2012ed]);
     assert_eq!(
@@ -359,8 +359,8 @@ fn x86_64_statement_lines_name_their_instructions() {
         only_line(&pseudocode, "*(uint32_t *)(0x2023e0) = eax;"),
         [0x201326]
     );
-    assert_eq!(only_line(&pseudocode, "sub_2012d0();"), [0x20131a]);
-    assert_eq!(only_line(&pseudocode, "sub_201300();"), [0x201321]);
+    assert_eq!(only_line(&pseudocode, "sub_2012d0(rdi /* inferred: 1 args */);"), [0x20131a]);
+    assert_eq!(only_line(&pseudocode, "sub_201300(rdi /* inferred: 1 args */);"), [0x201321]);
     assert_eq!(only_line(&pseudocode, "edi = eax;"), [0x20131f]);
 
     // checked_div: `test; je` then an unsupported `cdq`, and a trap.
@@ -403,7 +403,7 @@ fn arm64_statement_lines_name_their_instructions() {
         ),
         [0x2102f0]
     );
-    assert_eq!(only_line(&pseudocode, "sub_2102d4();"), [0x210304]);
+    assert_eq!(only_line(&pseudocode, "sub_2102d4(x0 /* inferred: 1 args */);"), [0x210304]);
     assert_eq!(only_line(&pseudocode, "w21 = (w21 + 0x1);"), [0x210308]);
     assert_eq!(only_line(&pseudocode, "goto sub_210320;"), [0x210318]);
     assert_eq!(only_line(&pseudocode, "return;"), [0x210330]);
@@ -427,7 +427,7 @@ fn arm64_statement_lines_name_their_instructions() {
         only_line(&pseudocode, "*(uint32_t *)(x19 + 0x43c) = w0;"),
         [0x210364]
     );
-    assert_eq!(only_line(&pseudocode, "sub_2102dc();"), [0x21035c]);
+    assert_eq!(only_line(&pseudocode, "sub_2102dc(x0 /* inferred: 1 args */);"), [0x21035c]);
     assert_eq!(only_line(&pseudocode, "sub_210334();"), [0x210360]);
 
     // early_return: compare-and-branch instructions are the branch line.
@@ -463,8 +463,8 @@ fn arm64_macho_function_names_its_instructions() {
         [0x1_0000_04e0]
     );
     assert_eq!(only_line(&pseudocode, "w8 = (w0 - 0xb);"), [0x1_0000_04e0]);
-    assert_eq!(only_line(&pseudocode, "puts();"), [0x1_0000_04d0]);
-    assert_eq!(only_line(&pseudocode, "_exported_sum();"), [0x1_0000_04dc]);
+    assert_eq!(only_line(&pseudocode, "puts(0x100000500);"), [0x1_0000_04d0]);
+    assert_eq!(only_line(&pseudocode, "_exported_sum(0x2, 0x3 /* inferred: 2 args */);"), [0x1_0000_04dc]);
     assert_eq!(only_line(&pseudocode, "w0 = 0x2;"), [0x1_0000_04d4]);
     assert_eq!(only_line(&pseudocode, "w1 = 0x3;"), [0x1_0000_04d8]);
     // The signature line stands for the entry.
@@ -1118,6 +1118,7 @@ fn a_statement_whose_text_looks_like_a_keyword_keeps_its_kind() {
         target: IrCallTarget::Named {
             address: 0x2000,
             name: name.to_string(),
+            origin: Default::default(),
         },
         site,
     };
@@ -1137,6 +1138,7 @@ fn a_statement_whose_text_looks_like_a_keyword_keeps_its_kind() {
         instruction_count: 4,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let pseudocode = render_pseudocode(&function, Some("f"));
     let kinds: Vec<(&str, &str)> = pseudocode

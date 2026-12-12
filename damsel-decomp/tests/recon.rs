@@ -109,6 +109,7 @@ fn opaque_predicate_detected_from_constant_flags() {
         instruction_count: 2,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let found = detect_opaque_predicates(&function);
     assert_eq!(found.len(), 1);
@@ -145,6 +146,7 @@ fn variable_condition_not_flagged_as_opaque() {
         instruction_count: 2,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     assert!(detect_opaque_predicates(&function).is_empty());
 }
