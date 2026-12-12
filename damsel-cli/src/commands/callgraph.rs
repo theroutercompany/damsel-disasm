@@ -14,15 +14,16 @@
 
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
-    project_json, resolve_project_dir, resolve_query_target,
+    resolve_project_dir, resolve_query_target_with,
 };
 use super::listing_source::{IndexMode, index_error, open_index};
 use crate::output;
 use clap::{Args, ValueEnum};
 use damsel_project::nav::Nav;
 use damsel_project::{CallGraph, StoreError, StoreHandle, function_summaries};
-use serde_json::{Value, json};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 
 /// The deepest walk.
@@ -172,18 +173,16 @@ impl Neighbourhood {
     }
 
     /// The edges as `(caller, callee)` pairs, in the order of the walk.
-    pub(crate) fn edges(&self, direction: Direction) -> Vec<(u64, u64)> {
-        let mut edges = Vec::new();
-        for node in &self.walk.nodes {
-            for &child in &node.children {
+    pub(crate) fn edges(&self, direction: Direction) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.walk.nodes.iter().flat_map(move |node| {
+            node.children.iter().map(move |&child| {
                 let child = self.walk.nodes[child].address;
-                edges.push(match direction {
+                match direction {
                     Direction::Callees => (node.address, child),
                     Direction::Callers => (child, node.address),
-                });
-            }
-        }
-        edges
+                }
+            })
+        })
     }
 
     /// The addresses of the children of the root.
@@ -213,6 +212,25 @@ pub(crate) fn line_text(name: &str) -> String {
     out
 }
 
+/// The target of a neighbourhood and the index that answers it: a name is
+/// looked up in the index when there is one (see
+/// [`resolve_query_target_with`]), and the walk then reads the same index.
+/// An address is not looked up, so a bad address is reported before the
+/// index is opened.
+pub(crate) fn resolve_with_index(
+    store: &StoreHandle,
+    mode: IndexMode,
+    target: &str,
+) -> Result<(u64, Option<Nav>), CliRunError> {
+    if target.starts_with("0x") {
+        let root = resolve_query_target_with(store, None, target)?;
+        return Ok((root, open_index(store, mode)?));
+    }
+    let index = open_index(store, mode)?;
+    let root = resolve_query_target_with(store, index.as_ref(), target)?;
+    Ok((root, index))
+}
+
 /// The neighbourhood of `root` from the source `mode` picks: the index,
 /// else (for `off` only) the facts. An index that cannot be had or read is
 /// an error, not a reason to read the facts.
@@ -224,11 +242,32 @@ pub(crate) fn neighbourhood(
     depth: usize,
     max_nodes: usize,
 ) -> Result<Neighbourhood, CliRunError> {
-    match open_index(store, mode)? {
-        Some(index) => from_index(&index, root, direction, depth, max_nodes)
-            .map_err(|error| index_error(&map_store_error(error).message)),
-        None => from_facts(store, root, direction, depth, max_nodes),
+    let index = open_index(store, mode)?;
+    neighbourhood_on(
+        store,
+        index.as_ref(),
+        root,
+        direction,
+        depth,
+        max_nodes,
+    )
+}
+
+/// [`neighbourhood`] on an index that is already open (`None` for the
+/// facts).
+pub(crate) fn neighbourhood_on(
+    store: &StoreHandle,
+    index: Option<&Nav>,
+    root: u64,
+    direction: Direction,
+    depth: usize,
+    max_nodes: usize,
+) -> Result<Neighbourhood, CliRunError> {
+    if let Some(index) = index {
+        return from_index(index, root, direction, depth, max_nodes)
+            .map_err(|error| index_error(&map_store_error(error).message));
     }
+    from_facts(store, root, direction, depth, max_nodes)
 }
 
 fn from_index(
@@ -303,35 +342,195 @@ fn address_json(address: u64) -> String {
     format!("{address:#x}")
 }
 
-/// `{address, name}` of a function.
-pub(crate) fn function_json(found: &Neighbourhood, address: u64) -> Value {
-    json!({ "address": address_json(address), "name": found.label(address) })
+/// Writes `value` to stdout as one line of compact JSON, in pieces as it is
+/// serialized, so the answer is never held whole: the memory it takes is the
+/// walk and not the text. The bytes are those of the same value built as a
+/// `serde_json::Value` (members in key order), which is how the answers
+/// were written before.
+pub(crate) fn print_json(value: &impl Serialize) -> Result<(), CliRunError> {
+    let failed = |error: &dyn std::fmt::Display| {
+        CliRunError::command("write_failed", format!("cannot write the answer: {error}"))
+    };
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    serde_json::to_writer(&mut out, value).map_err(|error| failed(&error))?;
+    out.write_all(b"\n").map_err(|error| failed(&error))?;
+    out.flush().map_err(|error| failed(&error))
 }
 
-/// The tree of a walk as nested `{address, name, depth, children}`.
-pub(crate) fn tree_json(found: &Neighbourhood) -> Value {
-    let nodes = &found.walk.nodes;
-    let mut built: Vec<Option<Value>> = vec![None; nodes.len()];
-    // Children come after their parents, so the last node is a leaf and
-    // every child is built before its parent.
-    for (index, node) in nodes.iter().enumerate().rev() {
-        let children: Vec<Value> = node
-            .children
-            .iter()
-            .filter_map(|&child| built[child].take())
-            .collect();
-        let mut value = json!({
-            "address": address_json(node.address),
-            "name": found.label(node.address),
-            "depth": node.depth,
-            "children": children,
-        });
-        if node.repeated {
-            value["repeated"] = Value::Bool(true);
-        }
-        built[index] = Some(value);
+/// `{address, name}` of a function.
+struct FunctionJson<'a> {
+    found: &'a Neighbourhood,
+    address: u64,
+}
+
+impl Serialize for FunctionJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("address", &address_json(self.address))?;
+        map.serialize_entry("name", &self.found.label(self.address))?;
+        map.end()
     }
-    built[0].take().unwrap_or(Value::Null)
+}
+
+/// A list of `{address, name}`.
+struct FunctionsJson<'a> {
+    found: &'a Neighbourhood,
+    addresses: &'a [u64],
+}
+
+impl Serialize for FunctionsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.addresses.len()))?;
+        for &address in self.addresses {
+            seq.serialize_element(&FunctionJson {
+                found: self.found,
+                address,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// One node of a tree as `{address, children, depth, name[, repeated]}`;
+/// the children follow. The depth of a tree is at most [`MAX_DEPTH`], so the
+/// recursion is as deep as that and no deeper.
+struct TreeJson<'a> {
+    found: &'a Neighbourhood,
+    node: usize,
+}
+
+impl Serialize for TreeJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let node = &self.found.walk.nodes[self.node];
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("address", &address_json(node.address))?;
+        map.serialize_entry("children", &ChildrenJson(self))?;
+        map.serialize_entry("depth", &node.depth)?;
+        map.serialize_entry("name", &self.found.label(node.address))?;
+        if node.repeated {
+            map.serialize_entry("repeated", &true)?;
+        }
+        map.end()
+    }
+}
+
+struct ChildrenJson<'a, 'b>(&'a TreeJson<'b>);
+
+impl Serialize for ChildrenJson<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let children = &self.0.found.walk.nodes[self.0.node].children;
+        let mut seq = serializer.serialize_seq(Some(children.len()))?;
+        for &node in children {
+            seq.serialize_element(&TreeJson {
+                found: self.0.found,
+                node,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// The answer of `query --callers-of/--callees-of` in JSON.
+pub(crate) struct QueryJson<'a> {
+    pub(crate) found: &'a Neighbourhood,
+    pub(crate) address: u64,
+    pub(crate) direction: Direction,
+    /// The depth of a tree; `None` for the direct list.
+    pub(crate) tree_depth: Option<usize>,
+}
+
+impl Serialize for QueryJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let word = self.direction.word();
+        let direct = self.found.direct();
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("action", word)?;
+        map.serialize_entry("address", &address_json(self.address))?;
+        map.serialize_entry(
+            word,
+            &FunctionsJson {
+                found: self.found,
+                addresses: &direct,
+            },
+        )?;
+        map.serialize_entry("command", "query")?;
+        if let Some(depth) = self.tree_depth {
+            map.serialize_entry("depth", &depth)?;
+        }
+        map.serialize_entry("function", &self.found.label(self.address))?;
+        if self.tree_depth.is_some() {
+            map.serialize_entry(
+                "tree",
+                &TreeJson {
+                    found: self.found,
+                    node: 0,
+                },
+            )?;
+        }
+        if self.found.walk.truncated {
+            map.serialize_entry("truncated", &true)?;
+        }
+        map.end()
+    }
+}
+
+/// The answer of `callgraph` in JSON.
+struct CallgraphJson<'a> {
+    found: &'a Neighbourhood,
+    root: u64,
+    direction: Direction,
+    depth: usize,
+}
+
+impl Serialize for CallgraphJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// `{address, depth, name}` of a node.
+        struct NodeJson<'a>(&'a Neighbourhood, &'a Node);
+        impl Serialize for NodeJson<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("address", &address_json(self.1.address))?;
+                map.serialize_entry("depth", &self.1.depth)?;
+                map.serialize_entry("name", &self.0.label(self.1.address))?;
+                map.end()
+            }
+        }
+        struct Nodes<'a>(&'a Neighbourhood);
+        impl Serialize for Nodes<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(None)?;
+                for node in self.0.walk.nodes.iter().filter(|node| !node.repeated) {
+                    seq.serialize_element(&NodeJson(self.0, node))?;
+                }
+                seq.end()
+            }
+        }
+        struct Edges<'a>(&'a Neighbourhood, Direction);
+        impl Serialize for Edges<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(None)?;
+                for (from, to) in self.0.edges(self.1) {
+                    seq.serialize_element(&serde_json::json!({
+                        "from": address_json(from),
+                        "to": address_json(to),
+                    }))?;
+                }
+                seq.end()
+            }
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("command", "callgraph")?;
+        map.serialize_entry("depth", &self.depth)?;
+        map.serialize_entry("direction", self.direction.word())?;
+        map.serialize_entry("edges", &Edges(self.found, self.direction))?;
+        map.serialize_entry("nodes", &Nodes(self.found))?;
+        map.serialize_entry("root", &address_json(self.root))?;
+        if self.found.walk.truncated {
+            map.serialize_entry("truncated", &true)?;
+        }
+        map.end()
+    }
 }
 
 /// The rows of a tree, one function per line, indented by level.
@@ -465,56 +664,39 @@ pub(crate) fn handle_callgraph(
     )
     .map_err(map_store_error)?;
     guard.arm();
-    let root = resolve_query_target(&store, &args.root)?;
-    let found = neighbourhood(&store, mode, root, args.direction, depth, max_nodes)?;
+    let (root, index) = resolve_with_index(&store, mode, &args.root)?;
+    let found = neighbourhood_on(
+        &store,
+        index.as_ref(),
+        root,
+        args.direction,
+        depth,
+        max_nodes,
+    )?;
     guard.check()?;
-    let edges = found.edges(args.direction);
-
     if args.dot {
         print!("{}", dot_graph(&found, args.direction, max_nodes));
     } else if json_format {
-        let nodes: Vec<Value> = found
-            .walk
-            .nodes
-            .iter()
-            .filter(|node| !node.repeated)
-            .map(|node| {
-                json!({
-                    "address": address_json(node.address),
-                    "name": found.label(node.address),
-                    "depth": node.depth,
-                })
-            })
-            .collect();
-        let edges: Vec<Value> = edges
-            .iter()
-            .map(|(from, to)| json!({ "from": address_json(*from), "to": address_json(*to) }))
-            .collect();
-        let mut value = json!({
-            "command": "callgraph",
-            "root": address_json(root),
-            "direction": args.direction.word(),
-            "depth": depth,
-            "nodes": nodes,
-            "edges": edges,
-        });
-        if found.walk.truncated {
-            value["truncated"] = Value::Bool(true);
-        }
-        println!("{}", project_json(value));
+        print_json(&CallgraphJson {
+            found: &found,
+            root,
+            direction: args.direction,
+            depth,
+        })?;
     } else {
-        if edges.is_empty() {
+        let mut edges = found.edges(args.direction).peekable();
+        if edges.peek().is_none() {
             println!(
                 "no {} of {} ({root:#x})",
                 args.direction.word(),
                 found.shown(root)
             );
         }
-        for (from, to) in &edges {
+        for (from, to) in edges {
             println!(
                 "{from:#010x}  {} -> {to:#010x}  {}",
-                found.shown(*from),
-                found.shown(*to)
+                found.shown(from),
+                found.shown(to)
             );
         }
         if found.walk.truncated {

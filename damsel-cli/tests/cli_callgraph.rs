@@ -1721,3 +1721,173 @@ fn summary_builds_the_index_and_reads_the_facts_only_when_off() {
     let off = project.text(Mode::Off, "summary", &["--function", "_leaf", "--markdown"]);
     assert_eq!(off, markdown);
 }
+
+// ---------------------------------------------------------------------
+// A name target is its address
+// ---------------------------------------------------------------------
+
+/// A function given by name prints the bytes of the same function given by
+/// address, in every command that takes a target, in text and in JSON, with
+/// the index (default and `require`) and without it, after a rename.
+#[test]
+fn a_name_target_prints_the_bytes_of_its_address() {
+    let project = loops();
+    let renamed = project.text(
+        Mode::Default,
+        "annotate",
+        &["--function", "_mid", "--rename", "renamed_mid"],
+    );
+    assert_eq!(renamed.code, Some(0), "{renamed:?}");
+    let targets = [
+        ("_leaf", LEAF),
+        ("renamed_mid", MID),
+        ("_rec", REC),
+        ("_ping", PING),
+        ("_top", TOP),
+        ("_outer", OUTER),
+    ];
+    for (name, at) in targets {
+        let address = format!("{:#x}", address_of(at));
+        let commands: Vec<(Vec<&str>, Vec<&str>)> = vec![
+            (
+                vec!["query", "--callers-of", name],
+                vec!["query", "--callers-of", &address],
+            ),
+            (
+                vec!["query", "--callees-of", name, "--depth", "4"],
+                vec!["query", "--callees-of", &address, "--depth", "4"],
+            ),
+            (
+                vec!["query", "--callers-of", name, "--depth", "3"],
+                vec!["query", "--callers-of", &address, "--depth", "3"],
+            ),
+            (
+                vec!["callgraph", "--root", name, "--depth", "5"],
+                vec!["callgraph", "--root", &address, "--depth", "5"],
+            ),
+            (
+                vec!["callgraph", "--root", name, "--direction", "callers"],
+                vec!["callgraph", "--root", &address, "--direction", "callers"],
+            ),
+            (
+                vec!["summary", "--function", name],
+                vec!["summary", "--function", &address],
+            ),
+        ];
+        for (by_name, by_address) in commands {
+            for json in [false, true] {
+                for mode in Mode::ALL {
+                    let run = |args: &[&str]| {
+                        let (command, rest) = args.split_first().expect("command");
+                        if json {
+                            project.json(mode, command, rest)
+                        } else {
+                            project.text(mode, command, rest)
+                        }
+                    };
+                    let named = run(&by_name);
+                    let addressed = run(&by_address);
+                    named.ok();
+                    assert_eq!(named, addressed, "{by_name:?} json={json} {mode:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An unknown name and an ambiguous one are the same errors, with the same
+/// suggestions and candidates, from the index and from the facts.
+#[test]
+fn a_name_target_fails_the_same_way_with_and_without_the_index() {
+    let project = loops();
+    for function in ["_pong", "_rec"] {
+        let renamed = project.text(
+            Mode::Default,
+            "annotate",
+            &["--function", function, "--rename", "twin"],
+        );
+        assert_eq!(renamed.code, Some(0), "{renamed:?}");
+    }
+    let commands: [&[&str]; 3] = [
+        &["query", "--callers-of"],
+        &["query", "--callees-of"],
+        &["callgraph", "--root"],
+    ];
+    for command in commands {
+        for (target, code) in [
+            ("_pin", "function_not_found"),
+            ("twin", "ambiguous_function"),
+            ("zzzzzz", "function_not_found"),
+        ] {
+            let mut args = command.to_vec();
+            args.push(target);
+            let (name, rest) = args.split_first().expect("command");
+            let mut answers = Vec::new();
+            for mode in Mode::ALL {
+                answers.push(project.json(mode, name, rest));
+            }
+            assert_eq!(answers[0].error()["code"], code, "{args:?}: {:?}", answers[0]);
+            assert_eq!(answers[0], answers[1], "{args:?}");
+            assert_eq!(answers[2], answers[1], "{args:?}");
+        }
+    }
+    let near = project.json(Mode::Default, "query", &["--callers-of", "_pin"]);
+    assert!(
+        near.error()["details"]
+            .as_str()
+            .is_some_and(|details| details.contains("_ping")),
+        "{near:?}"
+    );
+    let summary: Vec<Run> = Mode::ALL
+        .iter()
+        .map(|mode| project.json(*mode, "summary", &["--function", "twin"]))
+        .collect();
+    assert_ne!(summary[0].code, Some(0), "{:?}", summary[0]);
+    assert_eq!(summary[0], summary[1]);
+    assert_eq!(summary[2], summary[1]);
+}
+
+/// A damaged name index is an error for a name target, as it is for every
+/// other reader of the index: it is not read around through the function
+/// summaries. The page of `nav_function_name` is overwritten, so only the
+/// lookup by name can see the damage.
+#[test]
+fn a_damaged_name_index_is_an_error_for_a_name_target() {
+    let project = loops();
+    let built = project.text(Mode::Default, "index", &[]);
+    assert_eq!(built.code, Some(0), "{built:?}");
+    let index = project.dir.join("nav.db");
+    for side in ["nav.db-wal", "nav.db-shm"] {
+        let _ = std::fs::remove_file(project.dir.join(side));
+    }
+    let (page, page_size): (i64, i64) = {
+        let conn = rusqlite::Connection::open(&index).unwrap();
+        let page = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'nav_function_name'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let size = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        (page, size)
+    };
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&index).unwrap();
+        file.seek(SeekFrom::Start(((page - 1) * page_size) as u64))
+            .unwrap();
+        file.write_all(&vec![0xAA; page_size as usize]).unwrap();
+    }
+    for (command, rest) in [
+        ("query", ["--callers-of", "_leaf"]),
+        ("callgraph", ["--root", "_leaf"]),
+    ] {
+        let failed = project.text(Mode::Default, command, &rest);
+        assert_eq!(failed.code, Some(1), "{command}: {failed:?}");
+        assert!(failed.stderr.contains("store_error"), "{command}: {failed:?}");
+        assert!(failed.stdout.is_empty(), "{command}: {failed:?}");
+    }
+}

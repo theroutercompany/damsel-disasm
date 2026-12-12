@@ -829,6 +829,28 @@ pub(crate) fn resolve_query_target(
     store: &damsel_project::StoreHandle,
     target: &str,
 ) -> Result<u64, CliRunError> {
+    resolve_query_target_with(store, None, target)
+}
+
+/// [`resolve_query_target`], where a name that exactly one function has is
+/// looked up in the navigation index `index` (one row read) instead of
+/// loading every function summary. An index that cannot be read is an
+/// error, as for every reader of the index. Every other case (an address,
+/// a name that no function or several functions have) goes on to the
+/// summaries, so the errors, with their suggestions and candidates, are
+/// those of the facts.
+pub(crate) fn resolve_query_target_with(
+    store: &damsel_project::StoreHandle,
+    index: Option<&damsel_project::nav::Nav>,
+    target: &str,
+) -> Result<u64, CliRunError> {
+    if let Some(index) = index
+        && !target.starts_with("0x")
+        && let Some(address) = unique_indexed_name(index, target)
+            .map_err(|error| super::listing_source::index_error(&map_store_error(error).message))?
+    {
+        return Ok(address);
+    }
     if let Some(hex) = target.strip_prefix("0x") {
         return u64::from_str_radix(hex, 16)
             .map_err(|_| CliRunError::invalid_args(format!("bad address: {target}")));
@@ -851,6 +873,31 @@ pub(crate) fn resolve_query_target(
             details: Some(function_candidates(many)),
         }),
     }
+}
+
+/// The address of the one function the index has under `name`; `None` when
+/// it has none or several.
+fn unique_indexed_name(
+    index: &damsel_project::nav::Nav,
+    name: &str,
+) -> Result<Option<u64>, damsel_project::StoreError> {
+    use damsel_project::nav::FunctionCursor;
+    if name.contains('\0') {
+        return Ok(None);
+    }
+    // The rows named `name` follow this position in name order.
+    let before = FunctionCursor {
+        address: 0,
+        source_id: i64::MIN,
+    };
+    let mut named = index
+        .functions_by_name(Some((name, before)), 2)?
+        .into_iter()
+        .filter(|function| function.name.as_deref() == Some(name));
+    Ok(match (named.next(), named.next()) {
+        (Some(function), None) => Some(function.address),
+        _ => None,
+    })
 }
 
 /// The functions that share a name, for the details of an

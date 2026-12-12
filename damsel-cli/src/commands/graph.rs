@@ -1,5 +1,6 @@
 use super::callgraph::{
-    Direction, check_bounds, function_json, neighbourhood, tree_json, tree_lines, truncated_line,
+    Direction, QueryJson, check_bounds, neighbourhood_on, print_json, resolve_with_index,
+    tree_lines, truncated_line,
 };
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
@@ -204,8 +205,15 @@ fn handle_neighbours(
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let mode = IndexMode::from_env()?;
-    let address = resolve_query_target(store, target)?;
-    let found = neighbourhood(store, mode, address, direction, depth, max_nodes)?;
+    let (address, index) = resolve_with_index(store, mode, target)?;
+    let found = neighbourhood_on(
+        store,
+        index.as_ref(),
+        address,
+        direction,
+        depth,
+        max_nodes,
+    )?;
     guard.check()?;
     let json_format = output_settings.format == output::OutputFormat::Json;
     let word = direction.word();
@@ -214,22 +222,12 @@ fn handle_neighbours(
     let tree = depth > 1;
 
     if json_format {
-        let mut value = serde_json::json!({
-            "command": "query",
-            "action": word,
-            "function": found.label(address),
-            "address": format!("{address:#x}"),
-            word: direct.iter().map(|a| function_json(&found, *a)).collect::<Vec<_>>(),
+        return print_json(&QueryJson {
+            found: &found,
+            address,
+            direction,
+            tree_depth: tree.then_some(depth),
         });
-        if tree {
-            value["depth"] = serde_json::json!(depth);
-            value["tree"] = tree_json(&found);
-        }
-        if found.walk.truncated {
-            value["truncated"] = serde_json::Value::Bool(true);
-        }
-        println!("{}", project_json(value));
-        return Ok(());
     }
     if tree {
         println!(
