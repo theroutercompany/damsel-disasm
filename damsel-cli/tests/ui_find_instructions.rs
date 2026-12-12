@@ -726,6 +726,53 @@ fn a_prefixed_x86_instruction_is_found_by_its_bare_mnemonic() {
 }
 
 #[test]
+fn a_query_with_a_prefix_word_keeps_the_words_of_the_mnemonic_apart() {
+    // rep stosq, repne scasb, repe cmpsb, repz ret, xacquire lock add,
+    // lock cmpxchg, ret.
+    let server = UiServer::spawn();
+    let code: [u8; 24] = [
+        0xf3, 0x48, 0xab, // 0x400000 rep stosq
+        0xf2, 0xae, // 0x400003 repne scasb
+        0xf3, 0xa6, // 0x400005 repe cmpsb
+        0xf3, 0xc3, // 0x400007 repz ret
+        0xf2, 0xf0, 0x48, 0x01, 0x07, // 0x400009 xacquire lock add
+        0xf3, 0xf0, 0x48, 0x01, 0x07, // 0x40000e xrelease lock add
+        0xf0, 0x48, 0x0f, 0xb1, 0x0f, // 0x400013 lock cmpxchg
+    ];
+    let image = image_id(&server.upload("words.elf", elf_with_loads(&[(0x400000, &code)])));
+    let all = server.find_ok(&image, "*", "");
+    let texts: Vec<String> = all["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .map(|m| m["text"].as_str().expect("text").to_string())
+        .collect();
+    let rep = vec![0x400000u64];
+    let lock_add = vec![0x400009u64, 0x40000e];
+    for (q, expected) in [
+        ("rep *", &rep),
+        ("rep stosq", &rep),
+        ("rep *sq", &rep),
+        ("rep *sb", &vec![]),
+        ("repne *", &vec![0x400003]),
+        ("repne scasb", &vec![0x400003]),
+        ("repe *", &vec![0x400005]),
+        ("lock add", &lock_add),
+        ("lock add *", &lock_add),
+        ("lock *", &vec![0x400009, 0x40000e, 0x400013]),
+        ("lock", &vec![0x400009, 0x40000e, 0x400013]),
+        ("xacquire lock add", &vec![0x400009]),
+        ("xacquire add", &vec![]),
+        ("xacquire *", &vec![0x400009]),
+        ("add", &lock_add),
+        ("lock add [rdi], rax", &lock_add),
+    ] {
+        let answer = server.find_ok(&image, q, "");
+        assert_eq!(&addresses(&answer), expected, "{q}: {texts:?}");
+    }
+}
+
+#[test]
 fn a_prefixed_instruction_shows_the_text_of_the_listing() {
     let server = UiServer::spawn();
     let code: [u8; 3] = [0xf3, 0x48, 0xab];

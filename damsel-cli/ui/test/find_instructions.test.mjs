@@ -212,13 +212,46 @@ test("find_instructions_progress_says_how_much_code_was_searched", async () => {
   assert.equal(findInstructionsProgress("0x3800", [], ""), null);
 });
 
-test("find_instructions_status_while_searching_names_the_progress_and_the_stop", async () => {
-  const { findInstructionsSearching } = await loadApp();
+test("find_instructions_live_status_is_said_once_and_the_progress_is_a_separate_text", async () => {
+  const { findInstructionsSearching, findInstructionsProgressText } = await loadApp();
+  // The live line does not change with the progress: it is announced at the
+  // start of a search and not at every request.
+  assert.equal(findInstructionsSearching(), "Searching\u2026 Stop ends the search.");
   assert.equal(
     findInstructionsSearching({ searched: 12 * 1048576, total: 64 * 1048576 }),
-    "Searching… 12 MiB of 64 MiB of code searched. Stop ends the search.",
+    findInstructionsSearching({ searched: 13 * 1048576, total: 64 * 1048576 }),
   );
-  assert.equal(findInstructionsSearching(null), "Searching… Stop ends the search.");
+  // The progress is the text of an element that is not live.
+  assert.equal(
+    findInstructionsProgressText({ searched: 12 * 1048576, total: 64 * 1048576 }),
+    "12 MiB of 64 MiB of code searched.",
+  );
+  assert.equal(findInstructionsProgressText(null), "");
+});
+
+test("find_instructions_resting_status_keeps_the_progress", async () => {
+  const { findInstructionsStatus } = await loadApp();
+  const progress = { searched: 16 * 1048576, total: 64 * 1048576 };
+  const cap = findInstructionsStatus({ shown: 3, complete: false, stopped: "budget", progress });
+  assert.match(cap, /3 instructions/);
+  assert.match(cap, /16 MiB of 64 MiB searched/);
+  assert.match(cap, /More may follow/);
+  const none = findInstructionsStatus({ shown: 0, complete: false, stopped: "budget", progress });
+  assert.match(none, /^No instruction found in the part searched/);
+  assert.match(none, /16 MiB of 64 MiB searched/);
+  // A page that ended on the limit has the figure too; a finished search and a
+  // failure do not.
+  assert.match(
+    findInstructionsStatus({ shown: 100, complete: false, stopped: "limit", progress }),
+    /16 MiB of 64 MiB searched/,
+  );
+  assert.equal(findInstructionsStatus({ shown: 2, complete: true, stopped: null, progress }), "2 instructions.");
+  assert.equal(
+    findInstructionsStatus({ shown: 2, complete: false, stopped: "budget", failed: true, progress }),
+    "",
+  );
+  // Without a figure the line is as before.
+  assert.doesNotMatch(findInstructionsStatus({ shown: 3, complete: false, stopped: "budget" }), /MiB/);
 });
 
 test("find_instructions_failure_is_not_next_to_no_instruction_found", async () => {
