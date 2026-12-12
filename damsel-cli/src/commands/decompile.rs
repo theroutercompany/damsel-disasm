@@ -239,7 +239,7 @@ fn steering_facts(
 
 #[derive(Debug, Args)]
 #[group(id = "Decompile")]
-#[command(about = "Decompile a function to provenance-carrying pseudocode (Wave 6 D5)")]
+#[command(about = "Decompile a function to pseudocode; each line keeps the addresses it came from")]
 pub(crate) struct DecompileArgs {
     pub(crate) project: PathBuf,
     #[arg(long, help = "Function name or 0x address")]

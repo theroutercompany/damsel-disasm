@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 #[group(id = "Summary")]
-#[command(about = "D0 function summary: calls, imports, strings, problems (Wave 6)")]
+#[command(about = "Summarize a function: calls, imports, strings, problems")]
 pub(crate) struct SummaryArgs {
     pub(crate) project: PathBuf,
     #[arg(long, help = "Function name or 0x address")]

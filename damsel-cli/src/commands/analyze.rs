@@ -25,7 +25,7 @@ fn map_ingest_error(error: damsel_macho::IngestError) -> CliRunError {
 #[derive(Debug, Args)]
 #[group(id = "Analyze")]
 #[command(
-    about = "Analyze a binary into a persistent project database (RE Power Wave 4)",
+    about = "Analyze a binary into a persistent project database",
     long_about = "Analyze a binary into a persistent project database.\n\nCreates `<target>.damsel/` next to the target with a SQLite store, ingests sections/symbols/imports/ObjC as seed facts, and prints a summary. Existing projects require `--refresh` to rebuild.\n\nWith `--image <selector>`, `path` is a dyld shared cache root and the selected projected image is analyzed instead (`<cache>.<image>.damsel/`)."
 )]
 pub(crate) struct AnalyzeArgs {
@@ -407,7 +407,7 @@ fn dir_is_writable(dir: &Path) -> bool {
 
 #[derive(Debug, Args)]
 #[group(id = "Batch")]
-#[command(about = "Batch-analyze a list of binaries, writing JSONL results (Wave 7)")]
+#[command(about = "Batch-analyze a list of binaries, writing JSONL results")]
 pub(crate) struct BatchArgs {
     #[arg(long, help = "File with one binary path per line")]
     pub(crate) inputs: PathBuf,

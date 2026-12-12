@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
+version = "1.0.0"
 license = "UNLICENSED"
 repository = "https://github.com/theroutercompany/damsel-disasm"
 homepage = "https://github.com/theroutercompany/damsel-disasm"
