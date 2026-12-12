@@ -15,7 +15,7 @@ pub struct ElfImage {
     pub(crate) data: std::sync::Arc<[u8]>,
     /// PT_LOAD mapping for vaddr→file-offset reads; for an object file,
     /// its laid-out sections with file bytes.
-    pub(crate) loads: Vec<(u64, u64, u64)>, // (vaddr, filesz, offset)
+    pub(crate) loads: LoadMap, // (vaddr, filesz, offset)
     /// Object file: the file's bytes with the applied relocations written
     /// in, which `loads` maps. `None` for a linked file, whose mapped
     /// bytes are `data`.
@@ -137,10 +137,7 @@ impl ElfImage {
     /// File offset of `vaddr` and the file bytes left in its PT_LOAD from
     /// there. A segment whose end overflows the address space maps nothing.
     fn load_span(&self, vaddr: u64) -> Option<(u64, u64)> {
-        let &(base, size, offset) = self.loads.iter().find(|(base, size, _)| {
-            base.checked_add(*size)
-                .is_some_and(|end| vaddr >= *base && vaddr < end)
-        })?;
+        let (base, size, offset) = self.loads.find(vaddr)?;
         Some((offset.checked_add(vaddr - base)?, size - (vaddr - base)))
     }
 
@@ -494,6 +491,56 @@ pub struct ElfSymbol {
     pub kind: ElfSymbolType,
     /// `st_shndx` is `SHN_ABS`: the value is a number, not an address.
     pub absolute: bool,
+}
+
+/// The load table of an image: `(vaddr, file size, file offset)` of each
+/// mapped range, answering "which entry maps this address" in logarithmic
+/// time when the ranges do not overlap, as the sections an object file is
+/// laid out in and the `PT_LOAD` segments of a linked file do not. Where
+/// ranges overlap, the first entry in table order that maps the address
+/// answers, as a scan of the table would, and the lookup is a scan.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoadMap {
+    entries: Vec<(u64, u64, u64)>,
+    /// Indices of the entries that map something (a size over 0 whose end
+    /// fits the address space), ascending by address. `None` when two of
+    /// them overlap.
+    by_address: Option<Vec<usize>>,
+}
+
+impl LoadMap {
+    pub(crate) fn new(entries: Vec<(u64, u64, u64)>) -> Self {
+        let mut order: Vec<usize> = (0..entries.len())
+            .filter(|&index| {
+                let (base, size, _) = entries[index];
+                size > 0 && base.checked_add(size).is_some()
+            })
+            .collect();
+        order.sort_by_key(|&index| entries[index].0);
+        let disjoint = order
+            .windows(2)
+            .all(|pair| entries[pair[0]].0 + entries[pair[0]].1 <= entries[pair[1]].0);
+        Self {
+            by_address: disjoint.then_some(order),
+            entries,
+        }
+    }
+
+    /// The entry that maps `vaddr`.
+    pub(crate) fn find(&self, vaddr: u64) -> Option<(u64, u64, u64)> {
+        let contains = |&&(base, size, _): &&(u64, u64, u64)| {
+            base.checked_add(size)
+                .is_some_and(|end| vaddr >= base && vaddr < end)
+        };
+        match &self.by_address {
+            Some(order) => {
+                let after = order.partition_point(|&index| self.entries[index].0 <= vaddr);
+                let entry = &self.entries[*order.get(after.checked_sub(1)?)?];
+                contains(&entry).then_some(*entry)
+            }
+            None => self.entries.iter().find(|entry| contains(entry)).copied(),
+        }
+    }
 }
 
 /// The binding of an ELF symbol (`STB_*`).

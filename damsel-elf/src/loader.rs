@@ -403,7 +403,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     Ok(ElfImage {
         label,
         data: std::sync::Arc::from(bytes.into_boxed_slice()),
-        loads,
+        loads: crate::image::LoadMap::new(loads),
         relocated,
         unapplied,
         unrelocated,
@@ -499,7 +499,7 @@ fn build_segment_only(
     Ok(ElfImage {
         label,
         data: std::sync::Arc::from(bytes.to_vec().into_boxed_slice()),
-        loads,
+        loads: crate::image::LoadMap::new(loads),
         relocated: None,
         unapplied: Vec::new(),
         unrelocated: false,
