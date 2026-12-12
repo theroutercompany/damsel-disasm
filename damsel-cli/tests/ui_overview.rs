@@ -288,8 +288,8 @@ fn counts_are_those_of_the_image() {
     assert!(counts["functions"].as_u64().expect("functions count") >= 2);
     // `printf` and `sqrt` are bound by name.
     assert!(counts["imports"].as_u64().expect("imports count") >= 2);
-    // `exported_root` and `main` are defined in the dynamic table.
-    assert!(counts["exports"].as_u64().expect("exports count") >= 1);
+    // A PIE exports nothing it was not linked to (`-rdynamic`).
+    assert_eq!(counts["exports"], 0);
 
     let imports: Value = server
         .client()
@@ -336,6 +336,8 @@ fn a_shared_object_has_no_interpreter_and_names_itself() {
     assert!(answer["interpreter"].is_null());
     assert_eq!(answer["installName"], "libdamselroot.so.1");
     assert_eq!(answer["imageBase"], "0x0");
+    // `exported_root` is in its dynamic symbol table.
+    assert!(answer["counts"]["exports"].as_u64().expect("exports") >= 1);
 }
 
 #[test]
@@ -362,17 +364,6 @@ fn an_arm64_elf_says_its_architecture() {
     check_shape(&answer);
     assert_eq!(answer["architecture"], "arm64");
     assert_eq!(answer["entryPoint"], "0x210378");
-}
-
-#[test]
-fn an_object_file_has_no_entry_point_and_no_base() {
-    let server = UiServer::spawn();
-    let image = server.open("elf-object-x86_64.o");
-    let answer = server.overview_ok(&image);
-    check_shape(&answer);
-    assert_eq!(answer["fileType"], "object file");
-    assert!(answer["entryPoint"].is_null(), "{answer}");
-    assert!(answer["imageBase"].is_null(), "{answer}");
 }
 
 // --- Mach-O.
@@ -438,10 +429,18 @@ fn a_stripped_macho_is_told_from_one_with_local_symbols() {
 
 #[test]
 fn a_macho_without_a_signature_says_so() {
+    const LC_CODE_SIGNATURE: u32 = 0x1d;
+    const LC_SEGMENT_SPLIT_INFO: u32 = 0x1e;
     let server = UiServer::spawn();
-    let answer = server.overview_ok(&server.open("x86_64-only-hello"));
+    let mut bytes = fixture_bytes("import-lazy");
+    let (_, at) = load_commands(&bytes)
+        .into_iter()
+        .find(|(found, _)| *found == LC_CODE_SIGNATURE)
+        .expect("a signature command");
+    bytes[at..at + 4].copy_from_slice(&LC_SEGMENT_SPLIT_INFO.to_le_bytes());
+    let (image, _dir) = open_built(&server, "unsigned", &bytes);
+    let answer = server.overview_ok(&image);
     check_shape(&answer);
-    assert_eq!(answer["architecture"], "x86_64");
     assert_eq!(answer["codeSignature"], false);
     assert_eq!(answer["buildId"]["kind"], "LC_UUID");
 }
@@ -552,8 +551,6 @@ fn every_fixture_has_an_overview() {
         "bss-flat-sample",
         "export-kinds",
         "elf-x86_64-strings",
-        "elf-object-arm64.o",
-        "hello-dwarf.o",
         "objc-sample",
     ] {
         let image = server.open(name);

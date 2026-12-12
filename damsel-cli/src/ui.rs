@@ -28,6 +28,7 @@ mod functions;
 mod image;
 mod imports;
 mod open_path;
+mod overview;
 #[cfg(test)]
 mod project_image_tests;
 mod project_images;
@@ -152,6 +153,8 @@ struct StoredImage {
     labels: Arc<OnceLock<output::RowLabels>>,
     /// The sections route's answer, measured by the first request.
     sections: Arc<OnceLock<serde_json::Value>>,
+    /// The overview route's answer, built by the first request.
+    overview: Arc<OnceLock<serde_json::Value>>,
     /// The file the image was read from, for an image opened by path: its
     /// requests check that it is still that file. `None` for an upload.
     origin: Option<Arc<open_path::Origin>>,
@@ -165,6 +168,7 @@ struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     sections: Arc<OnceLock<serde_json::Value>>,
+    overview: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
 }
 
@@ -174,6 +178,7 @@ impl StoredImage {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
             sections: Arc::clone(&self.sections),
+            overview: Arc::clone(&self.overview),
             origin: self.origin.clone(),
         }
     }
@@ -571,6 +576,7 @@ impl ImageStore {
             image,
             labels: Arc::new(OnceLock::new()),
             sections: Arc::new(OnceLock::new()),
+            overview: Arc::new(OnceLock::new()),
             origin,
             digest,
             len,
@@ -812,6 +818,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/sections",
             get(sections::image_sections),
+        )
+        .route(
+            "/api/images/{image_id}/overview",
+            get(overview::image_overview),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);
