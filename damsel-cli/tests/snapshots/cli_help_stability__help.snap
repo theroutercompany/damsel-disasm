@@ -1621,7 +1621,7 @@ Resolve an expression to an address and its function, section and segment.
 
 Forms, the first that matches wins: a number (0x1f00, decimal 7936; never a name); a function name, a renamed name or a symbol name, tried as the whole text before any split; import:NAME (an import has no address); sub_1f00 (the printed name of a function without one); SECTION:offset (__TEXT:__text:0x40, __text:0x40, .text:0x40); 1f00h (a leading digit is required); and any of these with + or - one offset (_main+0x10).
 
-Reads the project only, never the binary: the navigation index when it is up to date, the stored facts otherwise, with the same answer. An address in no section of the project is reported as `unmapped`. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it).
+Reads the project only, never the binary: the navigation index, built first when it is missing, stale or damaged. An address in no section of the project is reported as `unmapped`. DAMSEL_NAV_INDEX=auto|off|require picks the source; auto fails with an error when the index cannot be had, off reads the stored facts, and require never builds the index, so it fails without a fresh one (`damsel functions` builds it).
 
 Usage: damsel-cli resolve [OPTIONS] <PROJECT> <EXPR>
 
@@ -1645,7 +1645,7 @@ Options:
 ===== damsel-cli at --help
 Show what is at an address: segment, section, function and offset, and the string that holds it.
 
-Takes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it).
+Takes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it. DAMSEL_NAV_INDEX=auto|off|require picks the source; auto fails with an error when the index cannot be had, off reads the stored facts, and require never builds the index, so it fails without a fresh one (`damsel functions` builds it).
 
 Usage: damsel-cli at [OPTIONS] <PROJECT> <EXPR>
 
@@ -1669,7 +1669,7 @@ Options:
 ===== damsel-cli inspect --help
 Report on one function: name, bound, seeds, callers, callees and the strings it refers to.
 
-The target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it).
+The target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does. DAMSEL_NAV_INDEX=auto|off|require picks the source; auto fails with an error when the index cannot be had, off reads the stored facts, and require never builds the index, so it fails without a fresh one (`damsel functions` builds it).
 
 Usage: damsel-cli inspect [OPTIONS] <PROJECT> <TARGET>
 

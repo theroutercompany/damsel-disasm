@@ -352,27 +352,27 @@ fn a_building_command_rebuilds_an_index_of_another_id() {
     }
 }
 
+/// A command that reads the index brings an index of another renderer up
+/// to the CLI's, like every reader.
 #[test]
-fn a_reading_command_leaves_an_index_of_another_id_alone() {
+fn a_reading_command_rebuilds_an_index_of_another_id() {
     let dir = scratch_dir("reading");
     let project = project_with_all_names(&dir);
-    give_another_id(&project);
-    let built = meta(&project, "built");
+    let id = meta(&project, "display");
     for args in [
         vec!["resolve", &project, "0x100001000"],
         vec!["at", &project, "0x100001000"],
         vec!["inspect", &project, "0x100001000"],
         vec!["hexdump", &project, "0x100001000", "--len", "8"],
     ] {
+        give_another_id(&project);
         let out = damsel().args(&args).output().unwrap();
-        // The answer itself is not the point; an error would be.
         assert!(
             out.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(meta(&project, "display"), "another-renderer", "{args:?}");
-        assert_eq!(meta(&project, "built"), built, "{args:?} rebuilt it");
+        assert_eq!(meta(&project, "display"), id, "{args:?} left it alone");
     }
 }
 
