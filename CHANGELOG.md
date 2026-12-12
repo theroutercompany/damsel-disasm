@@ -470,9 +470,11 @@ GitHub prerelease conventions:
   which one symbol is both called and has its address stored in data, now
   loads without an `indirect_symbols` diagnostic and keeps its stub names.
   The symbol-table readers also agree that ordinal 0xfe names the 254th
-  library when that many are linked (#550).
-- Mach-O: an import of an image with chained fixups from the 128th to
-  253rd linked library is named after the library, not `ordinal(-N)` or
+  library when that many are linked, unless the bind rows of the symbol
+  name dynamic lookup. A flat-namespace image with two slots per symbol
+  now loads too, where it was rejected as ambiguous (#550).
+- Mach-O: an import of an image with chained fixups from linked
+  libraries 128 to 240 is named after the library, not `ordinal(-N)` or
   `weak-lookup`; only the values above 0xf0 are special ordinals, as in
   dyld (#551).
 - Undoing a rename of a C++ function, or renaming a function to a C++
