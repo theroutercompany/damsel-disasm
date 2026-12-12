@@ -959,10 +959,12 @@ fn a_large_image_is_indexed_over_several_requests_and_then_searched() {
         assert_eq!(answer["complete"], false);
         assert!(paths(&answer).is_empty());
         let decoded = answer["index"]["decoded"].as_u64().expect("decoded");
-        assert!(decoded > last_decoded, "no progress: {answer}");
-        last_decoded = decoded;
         let total = answer["index"]["total"].as_u64().expect("total");
         let done = answer["index"]["done"].as_u64().expect("done");
+        // The requests after the last of the decoding make the functions and
+        // the links: they decode nothing.
+        assert!(decoded > last_decoded || done == total, "no progress: {answer}");
+        last_decoded = decoded;
         assert!(total >= 5_000_000 && done <= total, "{answer}");
         steps_taken += 1;
         assert!(steps_taken < 2000, "the index never completed");

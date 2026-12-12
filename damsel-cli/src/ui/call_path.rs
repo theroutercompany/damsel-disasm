@@ -240,9 +240,12 @@ fn main_of(image: &ServedImage) -> Option<u64> {
         .map(|(address, _, _)| address)
 }
 
+/// A range of code `(start, end, section start)`.
+type CodeRange = (u64, u64, u64);
+
 /// The code ranges `(start, end, section start)` of the image, sorted and
 /// disjoint, and the pieces `(address, size)` the decoder reads.
-fn code_ranges(image: &ServedImage) -> (Vec<(u64, u64, u64)>, Vec<(u64, usize)>) {
+fn code_ranges(image: &ServedImage) -> (Vec<CodeRange>, Vec<(u64, usize)>) {
     let listed = code_sections(image);
     let ranges: Vec<(String, u64, usize)> = listed
         .iter()
@@ -406,9 +409,9 @@ impl IndexBuilder {
         }
     }
 
-    /// The graph, from the calls found: the functions, the entry points
-    /// and the links.
-    pub(super) fn finish(self, image: &ServedImage) -> CallIndex {
+    /// The functions and the entry points of the graph, from the calls
+    /// found, and its edges `(caller, callee, site)`, not yet linked.
+    pub(super) fn resolve(self, image: &ServedImage) -> (CallIndex, Vec<(u32, u32, u64)>) {
         let mut index = CallIndex {
             code: self.code,
             decoded: self.decoded,
@@ -456,16 +459,32 @@ impl IndexBuilder {
                 (caller != callee).then_some((caller, callee, site))
             })
             .collect();
+        (index, edges)
+    }
+
+    /// The whole graph at once.
+    #[cfg(test)]
+    pub(super) fn finish(self, image: &ServedImage) -> CallIndex {
+        let (mut index, edges) = self.resolve(image);
         index.link(edges);
         index
     }
 }
 
-/// The graph of an image and the builder of it while it is not complete.
+/// How far the graph of an image is, while it is not complete.
+#[derive(Debug)]
+pub(super) enum Stage {
+    /// Decoding the code, then resolving the functions.
+    Decoding(IndexBuilder),
+    /// The functions are known and the edges are to be linked.
+    Linking(CallIndex, Vec<(u32, u32, u64)>),
+}
+
+/// The graph of an image and the stage it is at while it is not complete.
 #[derive(Debug, Default)]
 pub(super) struct CallState {
     done: OnceLock<CallIndex>,
-    builder: Mutex<Option<IndexBuilder>>,
+    stage: Mutex<Option<Stage>>,
 }
 
 /// What a request finds of the graph.
@@ -856,7 +875,7 @@ pub(super) async fn image_call_path(
             EDGE_BUDGET,
         )
     } else {
-        index.from_entries(target, request.max_paths, EDGE_BUDGET)
+        index.entry_paths(target, request.max_paths, EDGE_BUDGET)
     };
     Ok(Json(answer(
         &stored,
@@ -876,7 +895,7 @@ impl CallIndex {
     /// those reach nothing, from the dynamic exports. The target itself is
     /// a source only when it is the entry point of the image: any other
     /// entry point has no path of no calls.
-    fn from_entries(&self, target: u32, max_paths: usize, budget: u64) -> Found {
+    fn entry_paths(&self, target: u32, max_paths: usize, budget: u64) -> Found {
         let nodes = || 0..self.nodes.len() as u32;
         let first: Vec<u32> = nodes()
             .filter(|node| self.flags[*node as usize] & STARTS != 0)
@@ -1059,30 +1078,42 @@ fn answer(
 impl StoredImageHandle {
     /// The call graph of the image, or how far it is: this request decodes
     /// one more step of the code (at most [`STEP_INSTRUCTIONS`]
-    /// instructions or [`STEP_MILLIS`] milliseconds), and the request after
-    /// the last step builds the links. The graph is kept for as long as the
-    /// image is stored.
+    /// instructions or [`STEP_MILLIS`] milliseconds); the request after the
+    /// last step resolves the functions and the one after that links the
+    /// edges. The graph is kept for as long as the image is stored.
     fn call_index_step(&self) -> Step<'_> {
         let state = &*self.call_index;
         if let Some(index) = state.done.get() {
             return Step::Ready(index);
         }
-        let mut builder = state
-            .builder
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut stage = state.stage.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(index) = state.done.get() {
             return Step::Ready(index);
         }
-        let started =
-            builder.get_or_insert_with(|| IndexBuilder::new(&self.image, MAX_INDEX_INSTRUCTIONS));
-        if !started.decoded_all {
-            let deadline = Instant::now() + Duration::from_millis(STEP_MILLIS);
-            started.advance(&self.image, STEP_INSTRUCTIONS, Some(deadline));
-            return Step::Building(started.progress());
+        let at = stage.take().unwrap_or_else(|| {
+            Stage::Decoding(IndexBuilder::new(&self.image, MAX_INDEX_INSTRUCTIONS))
+        });
+        match at {
+            Stage::Decoding(mut builder) if !builder.decoded_all => {
+                let deadline = Instant::now() + Duration::from_millis(STEP_MILLIS);
+                builder.advance(&self.image, STEP_INSTRUCTIONS, Some(deadline));
+                let progress = builder.progress();
+                *stage = Some(Stage::Decoding(builder));
+                Step::Building(progress)
+            }
+            // The decoding is over: the functions are the next request's.
+            Stage::Decoding(builder) => {
+                let progress = builder.progress();
+                let (index, edges) = builder.resolve(&self.image);
+                *stage = Some(Stage::Linking(index, edges));
+                Step::Building(progress)
+            }
+            // And the links the one after.
+            Stage::Linking(mut index, edges) => {
+                index.link(edges);
+                Step::Ready(state.done.get_or_init(|| index))
+            }
         }
-        let index = builder.take().expect("a builder").finish(&self.image);
-        Step::Ready(state.done.get_or_init(|| index))
     }
 }
 
