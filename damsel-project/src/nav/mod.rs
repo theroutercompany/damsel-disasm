@@ -85,6 +85,34 @@ pub struct NameDisplay<'a> {
     pub render: &'a (dyn Fn(&str) -> Option<String> + Sync),
 }
 
+/// The display function this process uses when an annotation change
+/// patches an index: [`set_patch_display`]. A patch has no caller's
+/// [`NameDisplay`]; with this one it can keep an index that holds readable
+/// names in step instead of leaving it stale.
+#[derive(Clone, Copy)]
+pub struct PatchDisplay {
+    /// The [`NameDisplay::id`] of the builds this function agrees with.
+    pub id: &'static str,
+    /// The readable form of one name, as a build of `id` would store it
+    /// for that name alone. It bounds its own work, as
+    /// [`NameDisplay::render`] must.
+    pub render: fn(&str) -> Option<String>,
+}
+
+static PATCH_DISPLAY: std::sync::OnceLock<PatchDisplay> = std::sync::OnceLock::new();
+
+/// Set the display function of every later patch in this process. Only
+/// the first call counts; false for a later one. A patch of an index that
+/// holds readable names under another id, or without any call, still
+/// leaves the index stale when the new name may need a readable form.
+pub fn set_patch_display(display: PatchDisplay) -> bool {
+    PATCH_DISPLAY.set(display).is_ok()
+}
+
+fn patch_display() -> Option<&'static PatchDisplay> {
+    PATCH_DISPLAY.get()
+}
+
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,

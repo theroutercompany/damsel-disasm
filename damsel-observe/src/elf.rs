@@ -4,7 +4,9 @@
 
 use crate::resolve::{LoadSegment, ModuleLayout};
 use damsel_elf::ElfImage;
-use object::read::elf::{ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader};
+use object::read::elf::{
+    ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader, Sym as _,
+};
 use object::{Endianness, Object, ObjectSection, ObjectSymbol, SectionFlags, elf};
 use serde::Serialize;
 
@@ -72,7 +74,13 @@ const MAX_CODE_SECTIONS: usize = 4096;
 ///
 /// A file without section headers gives its segments and no symbols.
 pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts, String> {
-    let file = ElfFile64::<Endianness>::parse(bytes).map_err(|error| error.to_string())?;
+    // Object 0.41 reads the section names and the symbol tables' names while it
+    // parses, and a dynamic section's names when that section is read. The parser gets
+    // a copy in which a string table past the end of the file keeps its names
+    // unreadable, as it did under object 0.39.
+    let tolerant = damsel_elf::tolerate_string_tables(bytes);
+    let file =
+        ElfFile64::<Endianness>::parse(tolerant.as_ref()).map_err(|error| error.to_string())?;
     let endian = file.endian();
     if endian != Endianness::Little {
         return Err("only little-endian ELF64 is supported".to_string());
@@ -91,7 +99,7 @@ pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts
                 address: segment.p_vaddr(endian),
                 file_offset: segment.p_offset(endian),
                 file_size: segment.p_filesz(endian),
-                executable: segment.p_flags(endian) & elf::PF_X != 0,
+                executable: segment.p_flags(endian).0 & elf::PF_X.0 != 0,
             })
             .collect(),
     };
@@ -165,10 +173,10 @@ fn code_symbols(
 ) -> Result<(SymbolIndex, u64), String> {
     let mut code_ranges = Vec::new();
     for section in file.sections() {
-        let SectionFlags::Elf { sh_flags } = section.flags() else {
+        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
             continue;
         };
-        if sh_flags & u64::from(elf::SHF_EXECINSTR) == 0 {
+        if sh_flags.0 & elf::SHF_EXECINSTR.0 == 0 {
             continue;
         }
         if code_ranges.len() == MAX_CODE_SECTIONS {
@@ -206,7 +214,8 @@ fn code_symbols(
         if scanned > file_size {
             return Err("its symbol names are longer together than the file".to_string());
         }
-        let address = symbol.address();
+        // A linked file's symbol keeps its value, as object 0.39 gave it, even for SHN_COMMON.
+        let address = symbol.elf_symbol().st_value(file.endian());
         if name.is_empty() || symbol.is_undefined() || !in_code(address) {
             continue;
         }
