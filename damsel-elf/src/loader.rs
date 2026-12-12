@@ -233,21 +233,24 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             let exec = exec_ranges
                 .iter()
                 .any(|&(start, end)| start <= address && address < end);
-            let version = if dynamic {
-                version_table.as_ref().and_then(|table| {
-                    let index = table
-                        .version_index(endian, object::SymbolIndex(symbol_index))
-                        .index();
-                    table
-                        .version(index)
-                        .ok()
-                        .flatten()
-                        .and_then(|v| std::str::from_utf8(v.name()).ok())
-                        .filter(|name| budget.take(name.len().saturating_mul(2)))
-                        .map(str::to_string)
-                })
+            // The default version is a defined symbol's, from a version
+            // definition (not a need), with `.gnu.version` bit 15 clear.
+            let (version, version_default) = if dynamic {
+                version_table
+                    .as_ref()
+                    .and_then(|table| {
+                        let index = table
+                            .version_index(endian, object::SymbolIndex(symbol_index));
+                        let version = table.version(index.index()).ok().flatten()?;
+                        let text = std::str::from_utf8(version.name())
+                            .ok()
+                            .filter(|name| budget.take(name.len().saturating_mul(2)))?;
+                        let default = defined && version.file().is_none() && !index.is_hidden();
+                        Some((Some(text.to_string()), default))
+                    })
+                    .unwrap_or((None, false))
             } else {
-                None
+                (None, false)
             };
             if dynamic {
                 dynsym_by_index[symbol_index] = (name.clone(), version.clone());
@@ -277,6 +280,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
                 dynamic,
                 is_import: !defined,
                 version,
+                version_default,
             });
         }
     }
@@ -289,6 +293,14 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         .elf_dynamic_table()
         .map_err(|e| ElfError::Malformed(format!("dynamic table: {e}")))?;
     for entry in dynamic_table.iter() {
+        if entry.tag == object::elf::DT_FLAGS_1 {
+            if let Some(text) = crate::walker::flags_1_text(entry.val)
+                && let Some(text) = dynamic_budget.text(text.as_bytes(), 1)
+            {
+                dynamic.push(ElfDynamicEntry::Flags(text));
+            }
+            continue;
+        }
         let wanted = matches!(
             entry.tag,
             object::elf::DT_NEEDED
@@ -329,16 +341,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // Build-id via the Object trait (sections, PT_NOTE fallback).
     // Dynamic relocations: one raw Rela walker for both paths (DT_JMPREL
     // + DT_RELA; exact r_type values, symbol names by table index).
-    let raw_segments = crate::walker::parse_segments(
-        bytes.as_slice(),
-        header.e_phoff(endian),
-        header.e_phnum(endian),
-    )
-    .unwrap_or_default();
-    // The segment list reads the table through `object`, which resolves
-    // an extended header count (PN_XNUM) and a missing table (e_phoff 0).
-    let bind_now = crate::walker::dynamic_binds_now(bytes.as_slice(), &raw_segments);
-    let table: Vec<crate::walker::RawSegment> = header
+    // One table feeds the segment list, the address map and the dynamic
+    // walks. `object` resolves an extended header count (PN_XNUM, the real
+    // count in `sh_info` of section 0) and a missing table (`e_phoff` 0).
+    let raw_segments: Vec<crate::walker::RawSegment> = header
         .program_headers(endian, bytes.as_slice())
         .map_err(|e| ElfError::Malformed(e.to_string()))?
         .iter()
@@ -351,7 +357,8 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             p_memsz: ph.p_memsz(endian),
         })
         .collect();
-    let segments = segments_from_program_headers(&table);
+    let bind_now = crate::walker::dynamic_binds_now(bytes.as_slice(), &raw_segments);
+    let segments = segments_from_program_headers(&raw_segments);
     let relocations = crate::walker::walk_relocations(
         bytes.as_slice(),
         &raw_segments,

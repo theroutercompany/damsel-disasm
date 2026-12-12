@@ -359,6 +359,57 @@ pub struct SegmentOnlyDynamic {
     pub problems: Vec<String>,
 }
 
+/// The names of the `DT_FLAGS_1` bits that are set, as `readelf -d` writes
+/// them (`NOW PIE`), separated by spaces, lowest bit first. A bit with no
+/// name is its number in hex (`0x40000000`). `None` when no bit is set.
+pub(crate) fn flags_1_text(value: u64) -> Option<String> {
+    const NAMES: [(u64, &str); 31] = [
+        (0x1, "NOW"),
+        (0x2, "GLOBAL"),
+        (0x4, "GROUP"),
+        (0x8, "NODELETE"),
+        (0x10, "LOADFLTR"),
+        (0x20, "INITFIRST"),
+        (0x40, "NOOPEN"),
+        (0x80, "ORIGIN"),
+        (0x100, "DIRECT"),
+        (0x200, "TRANS"),
+        (0x400, "INTERPOSE"),
+        (0x800, "NODEFLIB"),
+        (0x1000, "NODUMP"),
+        (0x2000, "CONFALT"),
+        (0x4000, "ENDFILTEE"),
+        (0x8000, "DISPRELDNE"),
+        (0x10000, "DISPRELPND"),
+        (0x20000, "NODIRECT"),
+        (0x40000, "IGNMULDEF"),
+        (0x80000, "NOKSYMS"),
+        (0x100000, "NOHDR"),
+        (0x200000, "EDITED"),
+        (0x400000, "NORELOC"),
+        (0x800000, "SYMINTPOSE"),
+        (0x1000000, "GLOBAUDIT"),
+        (0x2000000, "SINGLETON"),
+        (0x4000000, "STUB"),
+        (0x8000000, "PIE"),
+        (0x10000000, "KMOD"),
+        (0x20000000, "WEAKFILTER"),
+        (0x40000000, "NOCOMMON"),
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for bit in 0..64 {
+        let mask = 1u64 << bit;
+        if value & mask == 0 {
+            continue;
+        }
+        match NAMES.iter().find(|(m, _)| *m == mask) {
+            Some((_, name)) => parts.push((*name).to_string()),
+            None => parts.push(format!("{mask:#x}")),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// Walk `PT_DYNAMIC` for symbols and entries. Returns `None` when the
 /// table is absent (static binaries) rather than failing.
 pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnlyDynamic> {
@@ -372,6 +423,14 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
     let mut out_entries = Vec::new();
     let mut dynamic_budget = NameBudget::for_file("dynamic_strings", bytes.len());
     for entry in &entries {
+        if entry.tag == object::elf::DT_FLAGS_1.0 as u64 {
+            if let Some(text) = flags_1_text(entry.value)
+                && let Some(text) = dynamic_budget.text(text.as_bytes(), 1)
+            {
+                out_entries.push(ElfDynamicEntry::Flags(text));
+            }
+            continue;
+        }
         let wanted = [
             object::elf::DT_NEEDED,
             object::elf::DT_SONAME,
@@ -488,6 +547,8 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                     dynamic: true,
                     is_import: !defined,
                     version,
+                    // A version definition is not read here.
+                    version_default: false,
                 });
             }
         }

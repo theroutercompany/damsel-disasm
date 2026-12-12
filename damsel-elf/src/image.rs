@@ -483,6 +483,12 @@ pub struct ElfSymbol {
     /// Version string (`memcpy@GLIBC_2.14` → `GLIBC_2.14`) when the
     /// backend resolves `.gnu.version`.
     pub version: Option<String>,
+    /// `version` is the default version of a symbol the file defines
+    /// (`foo@@V2`), against a hidden one kept for old links (`foo@V1`) or
+    /// the version an import needs (`memcpy@GLIBC_2.14`). Read from the
+    /// version definitions, which a file without section headers does not
+    /// give: `false` there.
+    pub version_default: bool,
     /// `st_info >> 4`.
     pub binding: ElfBinding,
     /// `st_other & 3`.
@@ -623,6 +629,10 @@ pub enum ElfDynamicEntry {
     Soname(String),
     Rpath(String),
     Runpath(String),
+    /// The `DT_FLAGS_1` bits that are set, named as `readelf -d` names them
+    /// and separated by spaces (`NOW PIE`); a bit with no name is its hex
+    /// value. `PIE` (`DF_1_PIE`) marks a position-independent executable,
+    /// which a static PIE shares with a shared object in `e_type`.
     Flags(String),
 }
 
