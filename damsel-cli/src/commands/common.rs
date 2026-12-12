@@ -277,7 +277,14 @@ fn foreign_index_file(files: &[(std::ffi::OsString, PathBuf)]) -> Option<String>
         }
         match kind {
             NavFileKind::Index => false,
-            NavFileKind::Empty => name != "nav.db-shm" && len.is_some_and(|len| len > 0),
+            NavFileKind::Empty if name == "nav.db-shm" => {
+                // SQLite's shared memory is whole regions of 32 KiB. A
+                // process stopped while the file is made leaves 3 bytes
+                // (the first connection truncates it) or a multiple of
+                // 4096 (the file is being extended): SQLite's own states.
+                len.is_some_and(|len| len != 3 && len % 4096 != 0)
+            }
+            NavFileKind::Empty => len.is_some_and(|len| len > 0),
             // Reported under `nav.db` itself.
             NavFileKind::Other => false,
         }
@@ -387,19 +394,6 @@ impl<'a> OrphanIndexCleanup<'a> {
         }
     }
 
-    /// A guard that does nothing until [`Self::arm`]: for a command that
-    /// must declare it before the connections it has to outlive.
-    pub(crate) fn idle(project_dir: &'a Path) -> Self {
-        Self {
-            project_dir,
-            committed: true,
-        }
-    }
-
-    pub(crate) fn arm(&mut self) {
-        self.committed = false;
-    }
-
     pub(crate) fn committed(&mut self) {
         self.committed = true;
     }
@@ -411,6 +405,79 @@ impl Drop for OrphanIndexCleanup<'_> {
             remove_orphan_index(self.project_dir);
         }
     }
+}
+
+/// The guard of a command that can build the navigation index of a
+/// project it has open. An `analyze --refresh` or `batch` beside it can
+/// delete the store at any time, and an index built after that sits in a
+/// directory that holds no project, where it has no store to belong to.
+///
+/// Declare it before the store and before anything that holds the index,
+/// so that it is dropped after both have closed. [`Self::arm`] it once the
+/// store has opened: before that, the command has written nothing. After
+/// the index is open, [`Self::check`] fails with `project_not_found` when
+/// the store is gone or empty by then. On every way out of an armed guard
+/// the index files are removed if there is no store, and nothing is done
+/// beside a store.
+pub(crate) struct IndexGuard {
+    project_dir: PathBuf,
+    /// The project as the command was given it, for the message.
+    project: PathBuf,
+    armed: bool,
+}
+
+impl IndexGuard {
+    pub(crate) fn new(project_dir: &Path, project: &Path) -> Self {
+        Self {
+            project_dir: project_dir.to_path_buf(),
+            project: project.to_path_buf(),
+            armed: false,
+        }
+    }
+
+    pub(crate) fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    pub(crate) fn check(&self) -> Result<(), CliRunError> {
+        require_store(&self.project_dir, &self.project)
+    }
+}
+
+impl Drop for IndexGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_orphan_index(&self.project_dir);
+        }
+    }
+}
+
+/// Fails with `project_not_found`, as for a project that was gone at the
+/// start, when `project_dir` holds no store or an empty one.
+fn require_store(project_dir: &Path, project: &Path) -> Result<(), CliRunError> {
+    if holds_no_store(project_dir) {
+        return Err(CliRunError::command(
+            "project_not_found",
+            format!("no project database found for `{}`", project.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// [`super::demangle::open_index`] for a caller that cannot hold an
+/// [`IndexGuard`] across the life of the index: the index is closed and
+/// removed here when the store is gone once it is open.
+pub(crate) fn open_index_unless_orphaned(
+    store: &damsel_project::StoreHandle,
+    project_dir: &Path,
+) -> Result<(damsel_project::nav::Nav, damsel_project::nav::NavStatus), CliRunError> {
+    let opened = super::demangle::open_index(store).map_err(map_store_error)?;
+    if let Err(error) = require_store(project_dir, project_dir) {
+        drop(opened);
+        remove_orphan_index(project_dir);
+        return Err(error);
+    }
+    Ok(opened)
 }
 
 /// Removes a file; one that is already gone counts as removed.
