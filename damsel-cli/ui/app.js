@@ -7584,6 +7584,9 @@ function findBytesStatus({ shown, truncated, stopped }) {
   if (!truncated) {
     return shown === 0 ? "No match." : `${matches}.`;
   }
+  if (stopped === "user") {
+    return shown === 0 ? "Search stopped. More goes on." : `Search stopped. ${matches} so far. More goes on.`;
+  }
   if (stopped === "scan_limit") {
     return shown === 0
       ? "No match in the part searched. The server stops a search after a set amount of work; More goes on."
@@ -7611,6 +7614,24 @@ const findBytesBox = {
   message: "",
   opener: null,
 };
+
+// What a page that arrived does to the panel: `{ box, selectFirst }`, the
+// fields to set and whether the list went from empty to non-empty (the
+// first row is then chosen, on whatever page brought it).
+function findBytesAfterPage(box, page) {
+  const held = new Set(box.rows.map((row) => row.address));
+  const rows = [...box.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  return {
+    box: { rows, next: page.next, truncated: page.truncated, stopped: page.stopped },
+    selectFirst: box.rows.length === 0 && rows.length > 0,
+  };
+}
+
+// What the reader's Esc does to a search on its way: it is not finished,
+// and the line says the reader ended it. None when there is no search.
+function findBytesAfterStop(box) {
+  return box.query === null ? {} : { loading: false, truncated: true, stopped: "user" };
+}
 
 function findBytesOpen() {
   return !elements.findBytesPane.hidden;
@@ -7685,6 +7706,9 @@ function renderFindBytes() {
 // Stops the request in flight, if any. The browser drops it; the server may
 // finish it, but a stale search holds nothing else up.
 function abortFindBytes() {
+  if (findBytesBox.controller !== null) {
+    Object.assign(findBytesBox, findBytesAfterStop(findBytesBox));
+  }
   findBytesBox.controller?.abort();
   findBytesBox.controller = null;
   findBytesBox.loading = false;
@@ -7765,13 +7789,10 @@ async function runFindBytes({ fresh = false } = {}) {
     renderFindBytes();
     return;
   }
-  const held = new Set(findBytesBox.rows.map((row) => row.address));
-  findBytesBox.rows = [...findBytesBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
-  findBytesBox.next = page.next;
-  findBytesBox.truncated = page.truncated;
-  findBytesBox.stopped = page.stopped;
+  const step = findBytesAfterPage(findBytesBox, page);
+  Object.assign(findBytesBox, step.box);
   renderFindBytes();
-  if (fresh && findBytesBox.rows.length > 0) {
+  if (step.selectFirst) {
     selectFind(0, { scroll: false });
   }
 }
@@ -8083,6 +8104,13 @@ function findInstructionsStatus({ shown, complete, stopped, failed = false, prog
     progress === null || progress === undefined
       ? ""
       : ` (${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched)`;
+  if (stopped === "user") {
+    const done =
+      progress === null || progress === undefined
+        ? "Search stopped."
+        : `Search stopped. ${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched.`;
+    return shown === 0 ? `${done} More goes on.` : `${done} ${matches} so far. More goes on.`;
+  }
   if (stopped === "budget") {
     return shown === 0
       ? `No instruction found in the part searched${figure}. The server stops a search after a set amount of work; More goes on.`
@@ -8209,7 +8237,17 @@ function findInstructionsAfterPage(box, page, open) {
   return {
     box: { rows, next: page.next, complete: page.complete, stopped: page.stopped, loading: continues },
     continues,
+    // The list went from empty to non-empty, on whatever page: the first
+    // row is chosen, as when the first page brings it.
+    selectFirst: box.rows.length === 0 && rows.length > 0,
   };
+}
+
+// What the reader's Stop or Esc does to a search on its way: the fields to
+// set, none when there is no search to stop. The server did not cut it, so
+// the line must not say it did.
+function findInstructionsAfterStop(box) {
+  return box.query === null || box.complete ? {} : { loading: false, stopped: "user" };
 }
 
 // The progress of a search on its way, or "" where it is not known.
@@ -8331,6 +8369,9 @@ function renderFindInstructions() {
 // Stops the request in flight, if any. The browser drops it; the server may
 // finish it, but a stale search holds nothing else up.
 function abortFindInstructions() {
+  if (findInsnsBox.controller !== null) {
+    Object.assign(findInsnsBox, findInstructionsAfterStop(findInsnsBox));
+  }
   findInsnsBox.controller?.abort();
   findInsnsBox.controller = null;
   findInsnsBox.loading = false;
@@ -8428,7 +8469,7 @@ async function runFindInstructions({ fresh = false, auto = false } = {}) {
   const step = findInstructionsAfterPage(findInsnsBox, page, findInsnsOpen());
   Object.assign(findInsnsBox, step.box);
   renderFindInstructions();
-  if (fresh && findInsnsBox.rows.length > 0) {
+  if (step.selectFirst) {
     selectInsn(0, { scroll: false });
   }
   if (step.continues) {
@@ -17897,6 +17938,8 @@ export {
   findBytesRequest,
   findBytesPage,
   findBytesStatus,
+  findBytesAfterPage,
+  findBytesAfterStop,
   findBytesWhere,
   FIND_INSTRUCTIONS_PAGE,
   FIND_INSTRUCTIONS_MAX_QUERY,
@@ -17911,6 +17954,7 @@ export {
   findInstructionsContinues,
   findInstructionsLine,
   findInstructionsAfterPage,
+  findInstructionsAfterStop,
   findInstructionsProgress,
   findInstructionsSearching,
   findInstructionsProgressText,
