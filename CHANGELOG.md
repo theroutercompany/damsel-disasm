@@ -495,6 +495,16 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Every command that builds or reads the navigation index now checks, before
+  it returns, that the project store it read is still there. A project that
+  is deleted (or emptied) while a command runs makes the command fail with
+  `project_not_found` and leaves no `nav.db` behind, instead of exiting 0 with
+  an index for a project that no longer exists (#398). The project store is
+  opened without creating it, and a path that is not a plain file (a `file:`
+  name, a trailing slash, a directory) is refused (#399). A refresh also
+  takes the transient `nav.db-shm` sizes SQLite itself leaves (3 bytes, or a
+  multiple of 4096), and `StoreError::ProjectNotFound` now displays its
+  message as it is.
 - Mach-O: an image whose undefined symbols use the special two-level
   library ordinals (`-undefined dynamic_lookup`, a bundle linked with
   `-bundle_loader`, or ordinal 0) now loads. Its imports name the library
