@@ -78,6 +78,39 @@ pub(crate) enum ObserveCommand {
         #[arg(last = true, value_name = "PROGRAM", required_unless_present = "import")]
         program: Vec<std::ffi::OsString>,
     },
+    /// Record a program with perf and show heat and coverage per function
+    #[command(
+        long_about = "Record a program with `perf`, or read saved samples, and show where it spent its time and which of the functions of its files ran, in the terms of the static analysis.\n\nThe program runs as `perf record -q -e cpu-clock -F HZ -g -o DATA -- PROGRAM`: the software clock, sampled at `--frequency` (default 499 Hz, at most 20000), with call chains from frame pointers (`--call-graph off` records the sampled place only). The software clock is used because hardware counters are absent in most virtual machines and containers. The program's standard input, output and error are its own; with `--format json` its output goes to standard error so that standard output stays JSON. perf is the one `--perf` names when it is given, else the one on `PATH` that prints its version, else the newest `/usr/lib/linux-tools/<kernel version>/perf` (Ubuntu's `/usr/bin/perf` is a script that refuses a kernel it has no package for). Its version is in the report; a version outside the tested ones (6.8) runs with a note.\n\nThe data is read with `perf script -F comm,pid,tid,time,event,period,ip,dsoff`: for every sample and every frame of its chain, the address, the path of the file it is in and the offset in that file. Every offset is placed at a static address of its file, which is then placed in a function: of the project beside the file (`<file>.damsel`, when it belongs to this user and no other user can change the directories it is in), of a project given with `--project`, or of the symbol table of the file; the output says which. The files are the ones at the paths perf printed, as they are now: nothing in a profile proves it is the file that ran, and every file read is marked `identity: unverified`. A path that does not start at the root is not opened.\n\nHeat is counted in samples. `self` is the samples whose sampled place is in the function; `total` is the samples with the function anywhere on their chain, counted once for a sample however often the function is on it. Percent is of all samples, so the kernel and the files that could not be read take their share; the samples not placed in a function are listed by reason. Coverage is `functions sampled` against `functions known`: the functions of the file's symbol table, or of its project when one is used. It is a lower bound: a function that ran for less than one sampling interval, or at a place where the frame pointers are lost, can be missing.\n\n`--import PATH` reads an earlier recording instead: a `perf.data` file (read with perf, which must be installed; see the warning below), or the text of `perf script -F comm,pid,tid,time,event,period,ip,dsoff` saved to a file (read without perf, on any machine that has the files). Only the first event of the data is counted.\n\nA `perf.data` file is read by perf itself, which opens the files the data names (the program, libraries, the build-id cache) as the user that runs this command: do not import a `perf.data` from someone you do not trust, least of all as root. Have it converted to text elsewhere (`perf script -F comm,pid,tid,time,event,period,ip,dsoff`) and import the text, which is read without perf. The data of a run made here is written to a directory only this user can enter.\n\nThe exit status of the program is not passed on: this command exits 0 when it made a profile, whatever the program returned; the exit status of perf (the program's, when it ran to its end) is in the report. A program that cannot be started (`-- /nonexistent`) is a `tool_failed` that says it did not start. A program that ignores the termination signal is killed ten seconds after perf was interrupted, and perf is given five more to write the profile of the part that ran.\n\nWhat perf printed and this command did not understand is counted and the first lines are shown, never guessed at.\n\nLimits: 1,000,000 samples, 8,000,000 frames in all and 127 frames for a sample, 4,096 different files named, 512 MiB of text and 64 KiB for a line (what is past a limit is not read and a note says so); 1,024 files opened, 100,000 functions listed, function names cut at 1 KiB; `--max-seconds` (default 60, at most 3600) for the program: past it perf is interrupted and the profile of the part that ran is shown. A signal that reaches this command while the program runs (Ctrl-C) stops the program the same way; one during the analysis ends the command at once and leaves the directory of the data. Module files are read within the limits of `observe snapshot`. With `--keep DIR` the data is `DIR/perf.data` (DIR must not hold one); else it is removed. The text output lists 30 functions (`--top`, 0 for all). Linux only; needs `perf`, and a kernel that lets this user sample: `kernel.perf_event_paranoid` of 2 or less for the user's own programs (`damsel observe check` says what this machine allows).\n\nExit codes:\n  0 => success\n  1 => typed command error (`tool_missing`, `tool_failed`, `perf_data_not_found`, `perf_data_unreadable`, `perf_unwritable`, `timed_out`, `output_failed`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+    )]
+    Perf {
+        /// Project to take function names from, for the file with the project's file name; may be given more than once
+        #[arg(long = "project", value_name = "PROJECT")]
+        projects: Vec<PathBuf>,
+        /// Samples per second of the software clock
+        #[arg(long = "frequency", value_name = "HZ", default_value_t = 499, value_parser = clap::value_parser!(u32).range(1..=20000), conflicts_with = "import")]
+        frequency: u32,
+        /// How the stack is walked: frame_pointers (default) or off
+        #[arg(long = "call-graph", value_name = "MODE", default_value = "frame_pointers", value_parser = ["frame_pointers", "off"], conflicts_with = "import")]
+        call_graph: String,
+        /// Seconds the program may run before perf is stopped
+        #[arg(long = "max-seconds", value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        max_seconds: u64,
+        /// Keep the data in this directory as perf.data (created when missing; must not hold one)
+        #[arg(long = "keep", value_name = "DIR", conflicts_with = "import")]
+        keep: Option<PathBuf>,
+        /// Read saved samples: a perf.data file, or the saved text of `perf script -F comm,pid,tid,time,event,period,ip,dsoff`
+        #[arg(long = "import", value_name = "PATH", conflicts_with = "program")]
+        import: Option<PathBuf>,
+        /// Functions shown in text output; 0 shows all
+        #[arg(long = "top", value_name = "N", default_value_t = super::observe_perf::DEFAULT_TOP)]
+        top: usize,
+        /// The perf to run, when it is not on PATH or in /usr/lib/linux-tools
+        #[arg(long = "perf", value_name = "PATH")]
+        perf: Option<PathBuf>,
+        /// The program to run and its arguments, after `--`
+        #[arg(last = true, value_name = "PROGRAM", required_unless_present = "import")]
+        program: Vec<std::ffi::OsString>,
+    },
 }
 
 pub(crate) fn handle_observe(
@@ -111,6 +144,30 @@ pub(crate) fn handle_observe(
                 page_size: page_size.and_then(|size| size.parse().ok()),
                 unwinder: unwinder.as_deref(),
                 timeline,
+            },
+            output_settings,
+        ),
+        ObserveCommand::Perf {
+            projects,
+            frequency,
+            call_graph,
+            max_seconds,
+            keep,
+            import,
+            top,
+            perf,
+            program,
+        } => super::observe_perf::handle_perf(
+            super::observe_perf::PerfRequest {
+                program: &program,
+                import: import.as_deref(),
+                projects: &projects,
+                frequency,
+                call_graph: if call_graph == "off" { "off" } else { "frame_pointers" },
+                max_seconds,
+                keep: keep.as_deref(),
+                top,
+                perf: perf.as_deref(),
             },
             output_settings,
         ),
@@ -535,7 +592,15 @@ pub(crate) struct OpenedProject<S> {
 
 /// Open the navigation index of the project at `project_dir`. This
 /// builds the index when it is missing or stale.
-pub(crate) fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
+pub(crate) fn open_project(
+    project_dir: &Path,
+) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
+    open_nav(project_dir).map(OpenedProject::new)
+}
+
+/// The navigation index of the project at `project_dir`, built when it
+/// is missing or stale.
+pub(crate) fn open_nav(project_dir: &Path) -> Result<damsel_project::nav::Nav, String> {
     use damsel_project::{Create, open_store};
 
     let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -543,7 +608,7 @@ pub(crate) fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_pr
         .map_err(|error| error.to_string())?;
     let (nav, _) = super::common::open_index_unless_orphaned(&store, project_dir)
         .map_err(|error| error.message)?;
-    Ok(OpenedProject::new(nav))
+    Ok(nav)
 }
 
 /// What is left of the bytes of function names one report may hold.

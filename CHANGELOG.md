@@ -334,6 +334,19 @@ the owner states.
   of its functions and the symbol indexes of its files) and a note says when a bound was met; files are
   taken by the path strace printed and marked `identity: unverified`;
   `--help` lists what raises no alarm.
+- Heat and coverage per function (Linux): `damsel observe perf -- PROGRAM`
+  records a program with `perf record` (the software clock, frame-pointer
+  call graphs) and `--import PATH` reads a `perf.data` file or the saved
+  text of `perf script -F comm,pid,tid,time,event,period,ip,dsoff`. Every
+  sampled address is placed at a static address of its file and in a
+  function of the project beside the file, a project given with
+  `--project`, or the file's ELF symbols; the report lists samples and
+  percent per function (self, and with its callees), and per file the
+  functions sampled against the functions known. Text perf printed that
+  the parser does not understand is counted, never guessed at. Samples,
+  bytes, frames, files, functions and run time are bounded and a note says
+  when a bound was met; files are taken by path and marked
+  `identity: unverified`. Tested with perf 6.8.
 - MCP server-side caches (stores, project images, shared-cache sessions)
   and in-process `damsel_decompile` that resolves project names — renames
   included — to addresses; repeated agent decompiles on a cache project
