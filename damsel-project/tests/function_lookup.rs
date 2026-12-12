@@ -1356,47 +1356,93 @@ fn a_project_without_tag_annotations_reads_no_annotation_facts() {
     }
 }
 
-/// A fresh index that lost one of its tables is an error for the lookups
-/// that need the table, not a reason to read the facts: no lookup reads the
-/// summaries, and the error is the lookup's. `fails` says for each lookup,
-/// in the order of `errors` below, whether it reads the table and so fails;
-/// the others still answer.
-fn damaged_index_is_an_error_not_a_scan(table: &str, fails: [bool; 5]) {
+/// Damage the index so that its key still matches: drop `table`, or
+/// overwrite its root page.
+fn damage_index(index: &Path, table: &str, drop_table: bool) {
+    let conn = rusqlite::Connection::open(index).unwrap();
+    if drop_table {
+        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        return;
+    }
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .unwrap() as u64;
+    let root: u64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+            [table],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as u64;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+    let mut bytes = std::fs::read(index).unwrap();
+    let start = ((root - 1) * page_size) as usize;
+    bytes[start..start + page_size as usize].fill(0xff);
+    std::fs::write(index, bytes).unwrap();
+}
+
+/// What the five lookups below answer.
+#[allow(clippy::type_complexity)]
+fn answers(
+    lookup: &FunctionLookup<'_>,
+) -> (
+    bool,
+    Vec<damsel_project::AnnotationRecord>,
+    Option<damsel_project::FunctionEntry>,
+    Option<u64>,
+    Option<damsel_project::FunctionAt>,
+) {
+    (
+        lookup.exists_at(0x10).unwrap(),
+        lookup.tag_annotations().unwrap(),
+        lookup.entry_at(0x1000).unwrap(),
+        lookup.next_start_after(0x1000).unwrap(),
+        lookup.at_or_before(0x1000).unwrap(),
+    )
+}
+
+/// A fresh index that lost one of its tables, or a page of one, is
+/// rebuilt by the lookup that hits it, which answers as before from the
+/// rebuilt index: no lookup reads the summaries, and the index is fresh
+/// afterwards.
+fn damaged_index_is_rebuilt_not_scanned(table: &str, drop_table: bool) {
     for make in [project as fn(&Path) -> StoreHandle, window_project] {
         let dir = tempfile::tempdir().unwrap();
         let store = make(dir.path());
         drop(nav::rebuild(&store).unwrap());
         let index = dir.path().join("p.damsel").join(nav::NAV_FILE);
-        let conn = rusqlite::Connection::open(&index).unwrap();
-        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
-        drop(conn);
+        let expected = answers(&FunctionLookup::open(&store).unwrap());
+        damage_index(&index, table, drop_table);
 
         // The key still matches, so the index is taken at open.
         let lookup = FunctionLookup::open(&store).unwrap();
-        let errors = [
-            lookup.exists_at(0x10).err(),
-            lookup.tag_annotations().err(),
-            lookup.entry_at(0x1000).err(),
-            lookup.next_start_after(0x1000).err(),
-            lookup.at_or_before(0x1000).err(),
-        ];
-        let failed: Vec<bool> = errors.iter().map(Option::is_some).collect();
-        assert_eq!(failed, fails, "{table}: the lookups that report the damage");
+        assert_eq!(answers(&lookup), expected, "{table}: the answers");
         assert!(!lookup.loaded_summaries(), "{table}: the facts were read");
+        drop(lookup);
+        assert!(
+            matches!(nav::open_fresh(&store), Ok(Ok(_))),
+            "{table}: the index is fresh again"
+        );
     }
 }
 
 #[test]
-fn an_index_without_its_function_table_is_an_error() {
-    damaged_index_is_an_error_not_a_scan("nav_function", [true, false, true, true, true]);
+fn an_index_without_its_function_table_is_rebuilt() {
+    damaged_index_is_rebuilt_not_scanned("nav_function", true);
 }
 
 #[test]
-fn an_index_without_its_annotation_table_is_an_error() {
-    damaged_index_is_an_error_not_a_scan("nav_annotation", [false, true, false, false, false]);
+fn an_index_without_its_annotation_table_is_rebuilt() {
+    damaged_index_is_rebuilt_not_scanned("nav_annotation", true);
 }
 
 #[test]
-fn an_index_without_its_bound_start_table_is_an_error() {
-    damaged_index_is_an_error_not_a_scan("nav_bound_start", [false, false, false, true, false]);
+fn an_index_without_its_bound_start_table_is_rebuilt() {
+    damaged_index_is_rebuilt_not_scanned("nav_bound_start", true);
+}
+
+#[test]
+fn an_index_with_a_corrupt_function_page_is_rebuilt() {
+    damaged_index_is_rebuilt_not_scanned("nav_function", false);
 }
