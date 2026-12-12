@@ -729,3 +729,56 @@ fn n3_arm64_branch_on_the_frame_pointer_keeps_the_frame_pointer_setup() {
     // so the per-line coverage check does not apply to this shape.
     assert_eq!(elided_addresses(&rendered.pseudocode), [0x1000, 0x1010, 0x1018]);
 }
+
+// ---------------------------------------------------------------------------
+// A path that ends at a call that never returns (#515, #495)
+// ---------------------------------------------------------------------------
+
+/// The stack protector's failure path ends in `bl ___stack_chk_fail`, a
+/// block that closes with a trap and has no epilogue. The other exits
+/// restore as usual, and the fold stays exact on them.
+#[test]
+fn a_noreturn_call_path_has_no_epilogue_and_the_return_exit_still_folds() {
+    let words: [[u8; 4]; 9] = [
+        [0xfd, 0x7b, 0xbe, 0xa9], // 1000: stp x29, x30, [sp, #-32]!
+        [0xf4, 0x4f, 0x01, 0xa9], // 1004: stp x20, x19, [sp, #16]
+        [0xfd, 0x03, 0x00, 0x91], // 1008: mov x29, sp
+        [0xf3, 0x03, 0x00, 0xaa], // 100c: mov x19, x0
+        [0x88, 0x00, 0x00, 0xb5], // 1010: cbnz x8, .+16 (1020)
+        [0xf4, 0x4f, 0x41, 0xa9], // 1014: ldp x20, x19, [sp, #16]
+        [0xfd, 0x7b, 0xc2, 0xa8], // 1018: ldp x29, x30, [sp], #32
+        RET,                      // 101c: ret
+        [0x04, 0x00, 0x00, 0x94], // 1020: bl .+16 (___stack_chk_fail)
+    ];
+    let mut instructions = damsel_core::decode_aarch64(&words.concat(), 0x1000, None).unwrap();
+    assert_eq!(instructions.len(), words.len());
+    instructions[8]
+        .references
+        .push(damsel_core::Reference::Stub {
+            stub_address: 0x1030,
+            section: Some("__stubs".to_string()),
+            pointer_section: None,
+            pointer_address: None,
+            helper_address: None,
+            binding_ordinal: None,
+            stub_kind: damsel_core::StubKind::Lazy,
+            dylib: None,
+            name: Some("___stack_chk_fail".to_string()),
+            source: damsel_core::ImportBindingSource::Stub,
+        });
+    let rendered = Rendered {
+        addresses: instructions.iter().map(|i| i.address).collect(),
+        pseudocode: render_pseudocode(&lift_arm64(&instructions), Some("f")),
+    };
+    let lines = body(&rendered.pseudocode);
+    assert!(lines.contains(&"// does not return"), "{lines:#?}");
+    assert_eq!(
+        elided_addresses(&rendered.pseudocode),
+        [0x1000, 0x1004, 0x1008, 0x1014, 0x1018],
+        "{lines:#?}"
+    );
+    assert!(
+        fold_line(&rendered.pseudocode).is_some_and(|line| line.ends_with("(5 instructions)")),
+        "{lines:#?}"
+    );
+}
