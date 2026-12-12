@@ -45,8 +45,19 @@ pub(crate) fn handle_summary(
             "project has no sources",
         ));
     };
-    let report = damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
-        .map_err(|e| CliRunError::command("function_not_found", e.to_string()))?;
+    // `DAMSEL_NAV_INDEX=off` is the explicit way to read the facts; every
+    // other mode answers from the index, built first when it is not fresh.
+    let mode = IndexMode::from_env()?;
+    let summary = if mode == IndexMode::Off {
+        damsel_decomp::summarize_named(&store, source.source_id, selector)
+    } else {
+        damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
+    };
+    let report = summary
+        .map_err(|e| match e {
+            damsel_decomp::SummaryError::Store(error) => map_store_error(error),
+            other => CliRunError::command("function_not_found", other.to_string()),
+        })?;
 
     if markdown {
         print!("{}", damsel_decomp::render_summary_markdown(&report));
@@ -59,7 +70,7 @@ pub(crate) fn handle_summary(
         .strip_prefix("function:0x")
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
     {
-        Some(address) => direct_callers(&store, IndexMode::from_env()?, address)?,
+        Some(address) => direct_callers(&store, mode, address)?,
         None => (Vec::new(), false),
     };
     guard.check()?;
