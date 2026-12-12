@@ -292,6 +292,10 @@ public final class WorkbenchStore: ObservableObject {
     /// the server or for the jump it asked for (MAC-F30). A step asked
     /// for in that time is dropped.
     private var isSteppingFunction = false
+    /// True while a step to the next or the previous unexplored range waits
+    /// for the server or for the jump it asked for (issue 538). A step
+    /// asked for in that time is dropped.
+    private var isSteppingUnexploredRange = false
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
@@ -1091,6 +1095,14 @@ public final class WorkbenchStore: ObservableObject {
             }
             guard functionStepOrigin != nil else {
                 return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
+        case .nextUnexploredRange, .previousUnexploredRange:
+            guard project != nil else {
+                return .disabled(CoverageStep.needsProjectReason)
+            }
+            guard functionStepOrigin != nil else {
+                return .disabled(CoverageStep.noListingReason)
             }
             return .enabled
         case .followSelection:
@@ -5749,6 +5761,73 @@ extension WorkbenchStore {
             }
             coverageDetailLoad = .failed(error.localizedDescription)
         }
+    }
+
+    /// Goes to the start of the next or the previous unexplored range of
+    /// the section that holds the selected instruction (the first row of
+    /// the listing without a selection). Forward goes to the first range
+    /// that starts after the address. Backward goes to the last range
+    /// that starts before it, which from inside a range is the start of
+    /// that range. The sections are asked when they are not loaded, and
+    /// the ranges of the section are asked when the navigator does not
+    /// show them; the section is then opened in the navigator. The jump
+    /// is on the jump path, so Back returns. Returns false when there is
+    /// no such range, no section holds the address, the server refused,
+    /// the selection moved while it waited, or the jump did not happen.
+    /// The banner says why, except when the selection moved.
+    @discardableResult
+    public func stepUnexploredRange(forward: Bool) async -> Bool {
+        guard !isSteppingUnexploredRange, let opened = project, let origin = functionStepOrigin else {
+            return false
+        }
+        isSteppingUnexploredRange = true
+        defer { isSteppingUnexploredRange = false }
+        if projectCoverageLoad != .loaded {
+            await loadProjectCoverage()
+        }
+        guard project?.id == opened.id, functionStepOrigin == origin else {
+            return false
+        }
+        switch projectCoverageLoad {
+        case .loaded:
+            break
+        case .failed(let message):
+            bannerMessage = message
+            return false
+        case .idle, .loading:
+            return false
+        }
+        guard let section = CoverageStep.section(holding: origin, in: projectCoverageSections) else {
+            bannerMessage = CoverageStep.noSectionMessage
+            return false
+        }
+        if !isShowingCoverageDetail(of: section) {
+            await loadCoverageDetail(of: section)
+        }
+        guard project?.id == opened.id, functionStepOrigin == origin else {
+            return false
+        }
+        guard isShowingCoverageDetail(of: section), let detail = coverageDetail else {
+            if expandedCoverageSectionID == section.id, case .failed(let message) = coverageDetailLoad {
+                bannerMessage = message
+            }
+            return false
+        }
+        let target = forward
+            ? CoverageStep.next(after: origin, in: detail.gaps)
+            : CoverageStep.previous(before: origin, in: detail.gaps)
+        guard let target else {
+            bannerMessage = forward ? CoverageStep.noNextMessage : CoverageStep.noPreviousMessage
+            return false
+        }
+        return await jumpReportingResult(to: target.start)
+    }
+
+    /// Whether the ranges of `section` are loaded in the navigator state.
+    private func isShowingCoverageDetail(of section: ProjectCoverageSection) -> Bool {
+        expandedCoverageSectionID == section.id
+            && coverageDetailLoad == .loaded
+            && coverageDetail?.sectionID == section.id
     }
 
     /// Closes the opened section. An answer that is still on its way is

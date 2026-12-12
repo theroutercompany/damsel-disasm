@@ -278,6 +278,10 @@ public struct ContentView: View {
             Task { await store.selectFunction(.next) }
         case .previousFunction:
             Task { await store.selectFunction(.previous) }
+        case .nextUnexploredRange:
+            Task { await store.stepUnexploredRange(forward: true) }
+        case .previousUnexploredRange:
+            Task { await store.stepUnexploredRange(forward: false) }
         case .undoAnnotation:
             Task { await store.undoAnnotation() }
         case .redoAnnotation:

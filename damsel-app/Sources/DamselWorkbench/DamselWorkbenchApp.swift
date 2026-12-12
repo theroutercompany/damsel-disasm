@@ -471,6 +471,22 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         Task { await store.selectFunction(.previous) }
     }
 
+    @objc private func nextUnexploredRange(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextUnexploredRange).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.stepUnexploredRange(forward: true) }
+    }
+
+    @objc private func previousUnexploredRange(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousUnexploredRange).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.stepUnexploredRange(forward: false) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -756,6 +772,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
         menu.addItem(commandMenuItem(.nextFunction, action: #selector(nextFunction(_:))))
         menu.addItem(commandMenuItem(.previousFunction, action: #selector(previousFunction(_:))))
+        menu.addItem(commandMenuItem(.nextUnexploredRange, action: #selector(nextUnexploredRange(_:))))
+        menu.addItem(commandMenuItem(.previousUnexploredRange, action: #selector(previousUnexploredRange(_:))))
         menu.addItem(commandMenuItem(.stringXrefs, action: #selector(showStringXrefs(_:))))
         menu.addItem(commandMenuItem(.showCallers, action: #selector(showCalls(_:))))
         menu.addItem(commandMenuItem(.showCallees, action: #selector(showCalls(_:))))
