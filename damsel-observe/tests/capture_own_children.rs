@@ -14,6 +14,11 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The tests change what is process-wide (the subreaper setting, the
+/// children) and end children of the host that they did not start: one at
+/// a time.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn subreaper() -> libc::c_int {
     let mut value: libc::c_int = -1;
     // SAFETY: `PR_GET_CHILD_SUBREAPER` writes an int through the pointer.
@@ -127,15 +132,21 @@ fn case(already_subreaper: bool, grandchild_sleeps: &str) -> Option<(char, bool)
     unsafe {
         libc::kill(grandchild as i32, libc::SIGKILL);
     }
-    let _ = parent.wait();
+    let status = parent.wait();
     let _ = wait_until(5, || state_of(grandchild).is_none());
     set_subreaper(false);
     ran?;
+    // The host can still wait for its own child, which exits with 0.
+    assert!(
+        status.as_ref().is_ok_and(|status| status.code() == Some(0)),
+        "the host could not wait for its own child: {status:?}"
+    );
     Some((state.unwrap_or('-'), setting_kept))
 }
 
 #[test]
 fn a_descendant_of_the_host_from_before_the_run_is_left_alone_and_nothing_is_left_a_zombie() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // Not a subreaper before; already a subreaper; and each with a
     // grandchild that sleeps on.
     for already in [false, true] {
@@ -158,6 +169,40 @@ fn a_descendant_of_the_host_from_before_the_run_is_left_alone_and_nothing_is_lef
         assert_eq!(
             state, '-',
             "an adopted process that ended during the run is a zombie (already a subreaper: {already})"
+        );
+    }
+}
+
+/// A child of the host that ended before the run and was not waited for yet
+/// (a zombie when the run starts): the host waits for it itself, and the
+/// run leaves it, with its exit status.
+#[test]
+fn a_child_of_the_host_that_ended_before_the_run_can_still_be_waited_for() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for already in [false, true] {
+        set_subreaper(already);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut ended = Command::new("sh")
+            .arg("-c")
+            .arg("exit 7")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        assert!(
+            wait_until(10, || state_of(ended.id()) == Some('Z')),
+            "the child did not end"
+        );
+        let ran = run_with_own_children(&dir.path().join("trigger"), &dir.path().join("out"));
+        let status = ended.wait();
+        set_subreaper(false);
+        if ran.is_none() {
+            return;
+        }
+        assert!(
+            status.as_ref().is_ok_and(|status| status.code() == Some(7)),
+            "the run took a child of the host that had ended before it (already a subreaper: {already}): {status:?}"
         );
     }
 }

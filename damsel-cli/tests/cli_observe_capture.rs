@@ -1552,6 +1552,85 @@ fn history_is_dropped_for_a_segment_that_is_detached() {
     no_flip_of("shmdt");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_detach_that_leaves_the_memory_in_place_does_not_drop_its_write_history() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // The call succeeds, but the page at its address is not what went away.
+    one_capture_of("dtdrop", "mprotect", "r--");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_detach_of_an_attachment_that_mprotect_split_forgets_all_its_parts() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    no_flip_of("dtsplit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_table_of_written_segments_is_noted_and_a_later_executable_attach_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // More segments than the table holds (2,048), each attached writable.
+    let (report, _) = capture("shmcapdt", &[], &["shmcapdt", "2100"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    assert_eq!(
+        notes_of(&report, "writable_history_full").len(),
+        1,
+        "{report:#}"
+    );
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{report:#}");
+    assert_eq!(captures[0]["syscall"], "shmat", "{report:#}");
+    assert_eq!(captures[0]["kind"], "writable_to_executable", "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_made_executable_by_mprotect_beside_a_writable_attachment_is_noted_in_both_orders() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // R made R+X, then RW attached: noted at the second attach.
+    let (report, _) = capture("shmrev2", &[], &["shmrev2"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let notes = notes_of(&report, "shared_writable_and_executable");
+    assert_eq!(notes.len(), 1, "{report:#}");
+    assert_eq!(notes[0]["syscall"], "shmat", "{report:#}");
+    // RW and R attached, the second made R+X: noted at the mprotect.
+    let (report, _) = capture("shmro2late", &[], &["shmro2late"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let notes = notes_of(&report, "shared_writable_and_executable");
+    assert_eq!(notes.len(), 1, "{report:#}");
+    assert_eq!(notes[0]["syscall"], "mprotect", "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_holds_many_attachments_still_gets_the_note_for_a_segment_attached_both_ways() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("shmheld", &[], &["shmheld", "2100"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    assert_eq!(
+        notes_of(&report, "shared_writable_and_executable").len(),
+        1,
+        "{report:#}"
+    );
+}
+
 /// The text of `damsel observe capture --help`, in one line.
 #[cfg(target_os = "linux")]
 fn capture_help() -> String {

@@ -57,6 +57,17 @@
  *                         R+X first and RW after (shmrev); attached RW,
  *                         detached, and a read-only file page mapped at
  *                         its address made RX (shmdt: not a flip)
+ *   dtdrop                an anonymous page over the first page of a two-page
+ *                         attachment, written, R; shmdt of the address leaves
+ *                         the page; made RX (a flip)
+ *   dtsplit               a two-page attachment written in page two, page one
+ *                         made R, all detached, a file page at page two made RX
+ *                         (not a flip)
+ *   shmrev2, shmro2late   attached R and made R+X, then attached RW; attached
+ *                         RW and R, the second made R+X by mprotect
+ *   shmcapdt N, shmheld N N segments attached and detached before one that is
+ *                         written and attached RX; N segments held attached
+ *                         before the shmrev case
  *   execold, execnew     RW page made R at an address, execve of itself; the
  *                         new program maps a read-only file page at the same
  *                         address and makes it RX (not a flip)
@@ -457,6 +468,108 @@ static int read_only_at(void *where) {
     return call(page) == 42 ? 0 : 1;
 }
 
+/* An anonymous page over the first page of a two-page attachment, written
+ * and made R; shmdt of the address succeeds (it detaches the rest of the
+ * attachment) and leaves the page in place; made RX: a flip. */
+static int detach_leaves_page(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, 2 * size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *segment = shmat(id, NULL, 0);
+    if (segment == (void *)-1) return 2;
+    shmctl(id, IPC_RMID, NULL);
+    char *page = mmap(segment, size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (page != segment) return 3;
+    memcpy(page, CODE, sizeof CODE);
+    if (mprotect(page, size, PROT_READ) != 0) return 4;
+    if (shmdt(segment) != 0) return 5;
+    if (mprotect(page, size, PROT_READ | PROT_EXEC) != 0) return 6;
+    return call(page) == 42 ? 0 : 1;
+}
+
+/* A two-page attachment written in its second page, its first page made R
+ * (the attachment is two mappings now), the whole attachment detached, and
+ * a read-only file page at the second page's address made RX: not a flip. */
+static int detach_split(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, 2 * size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *segment = shmat(id, NULL, 0);
+    if (segment == (void *)-1) return 2;
+    shmctl(id, IPC_RMID, NULL);
+    memcpy(segment + size, CODE, sizeof CODE);
+    if (mprotect(segment, size, PROT_READ) != 0) return 3;
+    if (shmdt(segment) != 0) return 4;
+    return read_only_at(segment + size);
+}
+
+/* Attached R, made R+X, a second attachment RW, written: noted when the
+ * second attach is made. */
+static int shared_exec_by_mprotect_then_writable(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *run = shmat(id, NULL, SHM_RDONLY);
+    if (run == (void *)-1) return 2;
+    if (mprotect(run, size, PROT_READ | PROT_EXEC) != 0) return 3;
+    char *writable = shmat(id, NULL, 0);
+    if (writable == (void *)-1) return 4;
+    shmctl(id, IPC_RMID, NULL);
+    memcpy(writable, CODE, sizeof CODE);
+    return call(run);
+}
+
+/* Attached RW, attached R, the second made R+X (noted at the mprotect),
+ * written after, run. */
+static int shared_made_exec_with_writable_other(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *writable = shmat(id, NULL, 0);
+    char *run = shmat(id, NULL, SHM_RDONLY);
+    if (writable == (void *)-1 || run == (void *)-1) return 2;
+    shmctl(id, IPC_RMID, NULL);
+    if (mprotect(run, size, PROT_READ | PROT_EXEC) != 0) return 3;
+    memcpy(writable, CODE, sizeof CODE);
+    return call(run);
+}
+
+/* COUNT segments attached RW and detached again, then one more: attached
+ * RW, written, detached, attached RX. */
+static int many_segments_then_one(int count) {
+    long size = page_size();
+    for (int i = 0; i < count; i++) {
+        int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+        if (id < 0) return 9;
+        char *segment = shmat(id, NULL, 0);
+        shmctl(id, IPC_RMID, NULL);
+        if (segment == (void *)-1 || shmdt(segment) != 0) return 9;
+    }
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 9;
+    char *segment = shmat(id, NULL, 0);
+    if (segment == (void *)-1) return 2;
+    memcpy(segment, CODE, sizeof CODE);
+    shmdt(segment);
+    char *run = shmat(id, NULL, SHM_RDONLY | SHM_EXEC);
+    shmctl(id, IPC_RMID, NULL);
+    if (run == (void *)-1) return 3;
+    return call(run) == 42 ? 0 : 1;
+}
+
+/* COUNT segments kept attached read-only, then the shmrev case. */
+static int many_attached_then_exec_and_writable(int count) {
+    long size = page_size();
+    for (int i = 0; i < count; i++) {
+        int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+        if (id < 0) return 9;
+        if (shmat(id, NULL, SHM_RDONLY) == (void *)-1) return 9;
+        shmctl(id, IPC_RMID, NULL);
+    }
+    return shared_exec_then_writable() == 42 ? 0 : 1;
+}
+
 static int shrink_tail(void) {
     long size = page_size();
     char *page = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -574,6 +687,12 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "shmro2") == 0) return shared_read_only_then_exec() == 42 ? 0 : 1;
     if (strcmp(mode, "shmrev") == 0) return shared_exec_then_writable() == 42 ? 0 : 1;
     if (strcmp(mode, "shmdt") == 0) return shared_detached();
+    if (strcmp(mode, "dtdrop") == 0) return detach_leaves_page();
+    if (strcmp(mode, "dtsplit") == 0) return detach_split();
+    if (strcmp(mode, "shmrev2") == 0) return shared_exec_by_mprotect_then_writable() == 42 ? 0 : 1;
+    if (strcmp(mode, "shmro2late") == 0) return shared_made_exec_with_writable_other() == 42 ? 0 : 1;
+    if (strcmp(mode, "shmcapdt") == 0 && argc > 2) return many_segments_then_one(atoi(argv[2]));
+    if (strcmp(mode, "shmheld") == 0 && argc > 2) return many_attached_then_exec_and_writable(atoi(argv[2]));
     if (strcmp(mode, "execold") == 0) return exec_old();
     if (strcmp(mode, "execnew") == 0) return read_only_at(HINT);
     if (strcmp(mode, "shrinktail") == 0) return shrink_tail();
