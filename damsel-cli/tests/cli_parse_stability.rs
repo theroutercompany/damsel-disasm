@@ -919,6 +919,38 @@ observe trace --unwinder libdw
 observe trace --unwinder libdw -- /bin/true
 observe trace --no-such-flag -- /bin/true
 
+# observe perf
+observe perf -- /bin/true
+observe perf -- /bin/true arg
+observe perf --frequency 1 -- /bin/true
+observe perf --frequency 20000 -- /bin/true
+observe perf --call-graph frame_pointers -- /bin/true
+observe perf --call-graph off -- /bin/true
+observe perf --max-seconds 3600 -- /bin/true
+observe perf --project project --project other -- /bin/true
+observe perf --keep data -- /bin/true
+observe perf --top 0 -- /bin/true
+observe perf --perf /usr/lib/linux-tools/6.8.0-155-generic/perf -- /bin/true
+observe perf --import data/perf.data
+observe perf --import data/perf.data --project project --top 5 --max-seconds 10 --perf perf
+# rejected
+observe perf
+observe perf /bin/true
+observe perf --import data/perf.data -- /bin/true
+observe perf --import data/perf.data --keep data
+observe perf --import data/perf.data --frequency 99
+observe perf --import data/perf.data --call-graph off
+observe perf --frequency 0 -- /bin/true
+observe perf --frequency 20001 -- /bin/true
+observe perf --frequency nope -- /bin/true
+observe perf --call-graph dwarf -- /bin/true
+observe perf --max-seconds 0 -- /bin/true
+observe perf --max-seconds 3601 -- /bin/true
+observe perf --top -1 -- /bin/true
+observe perf --top nope -- /bin/true
+observe perf --keep -- /bin/true
+observe perf --no-such-flag -- /bin/true
+
 # resolve
 resolve project expr
 resolve project -[Speaker-init]

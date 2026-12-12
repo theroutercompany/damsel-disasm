@@ -39,6 +39,17 @@ fn work_dir(name: &str) -> PathBuf {
     dir.canonicalize().expect("real path of the work dir")
 }
 
+/// One test at a time that writes a program and runs it: a program started
+/// by another thread between the write and the close would hold the file
+/// open for writing, and running it would fail with "text file busy".
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn damsel() -> Command {
     Command::cargo_bin("damsel-cli").expect("damsel-cli binary")
 }
@@ -329,7 +340,12 @@ fn a_stripped_file_reports_its_module_and_says_that_no_function_is_known() {
     let script = dir.join("samples.txt");
     std::fs::write(&script, script_text(&program_path, &[(0x1024, 3)])).expect("write");
     let report = perf_json(&script, &[]);
-    assert!(report["functions"].as_array().expect("functions").is_empty());
+    assert!(
+        report["functions"]
+            .as_array()
+            .expect("functions")
+            .is_empty()
+    );
     let module = module(&report, &program_path);
     assert_eq!(module["samples_without_function"], 3);
     assert_eq!(module["functions_known"], 0);
@@ -341,7 +357,11 @@ fn the_project_beside_the_file_names_the_function_the_analyst_renamed() {
     let dir = work_dir("project");
     let program_path = dir.join("burner");
     write_program(&program_path, true);
-    damsel().arg("analyze").arg(&program_path).assert().success();
+    damsel()
+        .arg("analyze")
+        .arg(&program_path)
+        .assert()
+        .success();
     std::fs::set_permissions(
         dir.join("burner.damsel"),
         std::fs::Permissions::from_mode(0o755),
@@ -430,23 +450,71 @@ fn an_import_that_is_not_there_or_not_a_file_is_a_typed_error() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn perf_data_is_read_with_perf_and_a_missing_perf_is_a_typed_error_with_the_way_to_install_it() {
+fn a_perf_that_is_not_there_is_a_typed_error_with_the_way_to_install_it() {
+    let _alone = alone();
     let dir = work_dir("data");
     let data = dir.join("perf.data");
     let mut bytes = b"PERFILE2".to_vec();
     bytes.resize(4096, 0);
     std::fs::write(&data, bytes).expect("write");
-    let empty = dir.join("bin");
-    std::fs::create_dir_all(&empty).expect("create");
     let error = error_of(
         damsel()
-            .env("PATH", &empty)
-            .args(["observe", "perf", "--format", "json", "--import"])
+            .args(["observe", "perf", "--format", "json", "--perf"])
+            .arg(dir.join("no-such-perf"))
+            .arg("--import")
             .arg(&data),
         1,
     );
     assert!(error.contains("tool_missing"), "{error}");
     assert!(error.contains("linux-tools"), "{error}");
+    // A program that is no perf is refused with what it printed.
+    let fake = dir.join("fake-perf");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho 'please install linux-tools-x'\nexit 2\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let error = error_of(
+        damsel()
+            .args(["observe", "perf", "--format", "json", "--perf"])
+            .arg(&fake)
+            .arg("--import")
+            .arg(&data),
+        1,
+    );
+    assert!(error.contains("tool_failed"), "{error}");
+    assert!(error.contains("please install"), "{error}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn perf_data_that_perf_cannot_read_is_a_typed_error() {
+    let _alone = alone();
+    // The stand-in prints a version and then fails as perf does on a
+    // file that is not perf data.
+    let dir = work_dir("bad-data");
+    let data = dir.join("perf.data");
+    let mut bytes = b"PERFILE2".to_vec();
+    bytes.resize(4096, 0);
+    std::fs::write(&data, bytes).expect("write");
+    let fake = dir.join("perf");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'perf version 6.8.12'; exit 0; fi\necho 'incompatible file format' >&2\nexit 255\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let error = error_of(
+        damsel()
+            .args(["observe", "perf", "--format", "json", "--perf"])
+            .arg(&fake)
+            .arg("--import")
+            .arg(&data),
+        1,
+    );
+    assert!(error.contains("perf_data_unreadable"), "{error}");
+    assert!(error.contains("incompatible file format"), "{error}");
 }
 
 #[test]
@@ -458,7 +526,14 @@ fn a_run_needs_a_program_or_an_import_and_a_frequency_has_bounds() {
     );
     let error = error_of(
         damsel().args([
-            "observe", "perf", "--frequency", "0", "--format", "json", "--", "/bin/true",
+            "observe",
+            "perf",
+            "--frequency",
+            "0",
+            "--format",
+            "json",
+            "--",
+            "/bin/true",
         ]),
         2,
     );
@@ -495,6 +570,7 @@ mod live {
 
     #[test]
     fn a_real_run_under_perf_finds_the_hot_function_first_and_the_one_never_called_unsampled() {
+        let _alone = alone();
         if let Err(reason) = perf_here() {
             eprintln!("skipped: perf cannot record here: {reason}");
             return;
@@ -504,12 +580,23 @@ mod live {
         write_program(&program_path, true);
         let report = json_of(
             damsel()
-                .args(["observe", "perf", "--format", "json", "--frequency", "999", "--"])
+                .args([
+                    "observe",
+                    "perf",
+                    "--format",
+                    "json",
+                    "--frequency",
+                    "999",
+                    "--",
+                ])
                 .arg(&program_path),
         );
         assert_eq!(report["run"]["mode"], "run");
         assert_eq!(report["event"], "cpu-clock");
-        assert!(report["samples"].as_u64().expect("samples") > 20, "{report:#}");
+        assert!(
+            report["samples"].as_u64().expect("samples") > 20,
+            "{report:#}"
+        );
         assert_eq!(report["functions"][0]["name"], "hot", "{report:#}");
         assert!(
             report["functions"]
@@ -526,6 +613,7 @@ mod live {
 
     #[test]
     fn the_perf_data_of_a_run_can_be_kept_and_read_again() {
+        let _alone = alone();
         if let Err(reason) = perf_here() {
             eprintln!("skipped: perf cannot record here: {reason}");
             return;

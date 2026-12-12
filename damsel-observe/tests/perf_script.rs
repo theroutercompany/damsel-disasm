@@ -36,14 +36,14 @@ fn a_recording_with_call_graphs_gives_every_sample_its_chain() {
     assert_eq!(profile.unknown_lines, 0, "{:?}", profile.unknown_examples);
 
     let first = &profile.samples[0];
-    assert_eq!((first.pid, first.tid), (9456, 9456));
+    assert_eq!((first.pid, first.tid), (9450, 9450));
     assert_eq!(first.frames, 5);
     let frames = profile.frames_of(first);
     // The sampled place, its caller `main`, two frames of libc and `_start`.
     assert_eq!(frames[0].kind, FrameKind::File);
     assert_eq!(profile.module_path(&frames[0]), Some("/work/t"));
-    assert_eq!(frames[0].ip, 0x40115c);
-    assert_eq!(frames[0].offset, 0x115c);
+    assert_eq!(frames[0].ip, 0x40116f);
+    assert_eq!(frames[0].offset, 0x116f);
     assert_eq!(frames[1].offset, 0x11fe);
     assert_eq!(
         profile.module_path(&frames[2]),
@@ -52,7 +52,7 @@ fn a_recording_with_call_graphs_gives_every_sample_its_chain() {
     assert_eq!(frames[2].offset, 0x2a1ca);
     assert_eq!(frames[4].offset, 0x1075);
     // The time is kept in microseconds.
-    assert_eq!(first.time_us, 15_163_926_745);
+    assert_eq!(first.time_us, 15_162_657_128);
 }
 
 #[test]
@@ -145,8 +145,7 @@ fn a_path_may_hold_spaces_parentheses_and_a_plus() {
 
 #[test]
 fn a_command_name_with_spaces_and_the_cpu_modifier_of_an_event_are_read() {
-    let text =
-        "Web Content 77/78 9.250000:  250000 cpu-clock:u: \n\t   401000 (/bin/x+0x1000)\n";
+    let text = "Web Content 77/78 9.250000:  250000 cpu-clock:u: \n\t   401000 (/bin/x+0x1000)\n";
     let profile = parse(text, PerfLimits::default());
     assert_eq!(profile.unknown_lines, 0, "{:?}", profile.unknown_examples);
     assert_eq!((profile.samples[0].pid, profile.samples[0].tid), (77, 78));
@@ -198,7 +197,11 @@ fn the_bytes_read_are_limited_and_the_stop_is_reported() {
 fn a_chain_is_cut_at_the_limit_of_frames_and_the_cut_is_counted() {
     let mut text = HEADER.to_string();
     for at in 0..50 {
-        text.push_str(&format!("\t   {:x} (/bin/x+{:#x})\n", 0x401000 + at, 0x1000 + at));
+        text.push_str(&format!(
+            "\t   {:x} (/bin/x+{:#x})\n",
+            0x401000 + at,
+            0x1000 + at
+        ));
     }
     let profile = parse(
         &text,

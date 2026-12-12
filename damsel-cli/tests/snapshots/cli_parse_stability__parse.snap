@@ -8069,6 +8069,7 @@ Commands:
   snapshot  One snapshot of a running process: modules, threads, memory
   check     Report the tracing tools installed and what the kernel allows
   trace     Run a program under strace and show what it did, in the terms of the static analysis
+  perf      Record a program with perf and show heat and coverage per function
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -8603,6 +8604,409 @@ error: unexpected argument '--no-such-flag' found
   tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
 
 Usage: damsel-cli observe trace [OPTIONS] [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf -- /bin/true arg
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+                "arg",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --frequency 1 -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 1,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --frequency 20000 -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 20000,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --call-graph frame_pointers -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --call-graph off -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "off",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --max-seconds 3600 -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 3600,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --project project --project other -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [
+                "project",
+                "other",
+            ],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --keep data -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: Some(
+                "data",
+            ),
+            import: None,
+            top: 30,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --top 0 -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 0,
+            perf: None,
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --perf /usr/lib/linux-tools/6.8.0-155-generic/perf -- /bin/true
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: None,
+            top: 30,
+            perf: Some(
+                "/usr/lib/linux-tools/6.8.0-155-generic/perf",
+            ),
+            program: [
+                "/bin/true",
+            ],
+        },
+    },
+}
+
+$ damsel-cli observe perf --import data/perf.data
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 60,
+            keep: None,
+            import: Some(
+                "data/perf.data",
+            ),
+            top: 30,
+            perf: None,
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe perf --import data/perf.data --project project --top 5 --max-seconds 10 --perf perf
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Perf {
+            projects: [
+                "project",
+            ],
+            frequency: 499,
+            call_graph: "frame_pointers",
+            max_seconds: 10,
+            keep: None,
+            import: Some(
+                "data/perf.data",
+            ),
+            top: 5,
+            perf: Some(
+                "perf",
+            ),
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe perf
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  <PROGRAM>...
+
+Usage: damsel-cli observe perf -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '/bin/true' found
+
+Usage: damsel-cli observe perf [OPTIONS] [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --import data/perf.data -- /bin/true
+ArgumentConflict, exit code 2
+error: the argument '--import <PATH>' cannot be used with '[PROGRAM]...'
+
+Usage: damsel-cli observe perf --import <PATH> [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --import data/perf.data --keep data
+ArgumentConflict, exit code 2
+error: the argument '--import <PATH>' cannot be used with '--keep <DIR>'
+
+Usage: damsel-cli observe perf --import <PATH> [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --import data/perf.data --frequency 99
+ArgumentConflict, exit code 2
+error: the argument '--import <PATH>' cannot be used with '--frequency <HZ>'
+
+Usage: damsel-cli observe perf --import <PATH> [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --import data/perf.data --call-graph off
+ArgumentConflict, exit code 2
+error: the argument '--import <PATH>' cannot be used with '--call-graph <MODE>'
+
+Usage: damsel-cli observe perf --import <PATH> [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --frequency 0 -- /bin/true
+ValueValidation, exit code 2
+error: invalid value '0' for '--frequency <HZ>': 0 is not in 1..=20000
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --frequency 20001 -- /bin/true
+ValueValidation, exit code 2
+error: invalid value '20001' for '--frequency <HZ>': 20001 is not in 1..=20000
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --frequency nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--frequency <HZ>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --call-graph dwarf -- /bin/true
+InvalidValue, exit code 2
+error: invalid value 'dwarf' for '--call-graph <MODE>'
+  [possible values: frame_pointers, off]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --max-seconds 0 -- /bin/true
+ValueValidation, exit code 2
+error: invalid value '0' for '--max-seconds <SECONDS>': 0 is not in 1..=3600
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --max-seconds 3601 -- /bin/true
+ValueValidation, exit code 2
+error: invalid value '3601' for '--max-seconds <SECONDS>': 3601 is not in 1..=3600
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --top -1 -- /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '-1' found
+
+  tip: to pass '-1' as a value, use '-- -1'
+
+Usage: damsel-cli observe perf [OPTIONS] [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --top nope -- /bin/true
+ValueValidation, exit code 2
+error: invalid value 'nope' for '--top <N>': invalid digit found in string
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --keep -- /bin/true
+InvalidValue, exit code 2
+error: a value is required for '--keep <DIR>' but none was supplied
+
+For more information, try '--help'.
+
+$ damsel-cli observe perf --no-such-flag -- /bin/true
+UnknownArgument, exit code 2
+error: unexpected argument '--no-such-flag' found
+
+  tip: to pass '--no-such-flag' as a value, use '-- --no-such-flag'
+
+Usage: damsel-cli observe perf [OPTIONS] [-- <PROGRAM>...]
 
 For more information, try '--help'.
 

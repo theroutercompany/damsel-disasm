@@ -186,7 +186,7 @@ const OUTPUT_LIMIT: u64 = 64 * 1024;
 /// The file in a directory of `search_path` that running `name` would
 /// start. An empty entry is skipped: it would mean the current
 /// directory.
-fn find_on_path(search_path: &OsStr, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(search_path: &OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(search_path)
         .filter(|directory| !directory.as_os_str().is_empty())
         .map(|directory| directory.join(name))
@@ -211,7 +211,7 @@ fn is_program(path: &Path) -> bool {
 /// A tool that was started, and the two threads that collect what it
 /// prints. The output comes over channels so that waiting for it can
 /// end: a tool can leave a child behind that keeps the pipe open.
-struct Started {
+pub(crate) struct Started {
     child: Child,
     stdout: Receiver<Vec<u8>>,
     stderr: Receiver<Vec<u8>>,
@@ -234,7 +234,7 @@ fn collect(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
     receiver
 }
 
-fn start(path: &Path, flag: &str) -> std::io::Result<Started> {
+pub(crate) fn start(path: &Path, flag: &str) -> std::io::Result<Started> {
     let mut child = Command::new(path)
         .arg(flag)
         .stdin(Stdio::null())
@@ -249,7 +249,7 @@ fn start(path: &Path, flag: &str) -> std::io::Result<Started> {
 }
 
 /// What the tool printed, or why there is nothing.
-fn answer(mut started: Started, deadline: Instant) -> Result<(String, String), String> {
+pub(crate) fn answer(mut started: Started, deadline: Instant) -> Result<(String, String), String> {
     loop {
         match started.child.try_wait() {
             Ok(Some(_)) => break,

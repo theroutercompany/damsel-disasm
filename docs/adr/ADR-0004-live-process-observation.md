@@ -163,6 +163,23 @@ the target, and the output says so.
 - Tests of the privileged tier need a privileged CI step or skip with a
   stated reason.
 
+## Tested tool versions
+
+Each adapter has one file, a recorded fixture of the tool's output with
+the command that made it, and a check at start. A version outside the
+range runs with a note that names the range. Updated by the pull request
+that adds a fixture.
+
+| Tool | Versions with a fixture | Fixture | Adapter |
+|---|---|---|---|
+| strace | 6.8 | `damsel-observe/tests/fixtures/strace-6.8` | `strace.rs`, `strace_run.rs` |
+| perf | 6.8 (6.8.12) | `damsel-observe/tests/fixtures/perf-6.8` | `perf.rs`, `perf_run.rs`, `heat.rs` |
+
+`perf` is read through `perf script` with one fixed field list
+(`comm,pid,tid,time,event,period,ip,dsoff`). `perf data convert
+--to-json` was tried and gives the base name of a file and no offset in
+it, so a frame in it cannot be placed at a static address.
+
 ## Out of scope
 
 - Modifying a running process: breakpoints, memory writes, code injection.

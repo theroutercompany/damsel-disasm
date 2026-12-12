@@ -3,10 +3,8 @@
 //! it names (`nm` and `readelf` of the programs, see the README), and
 //! on small texts for the rest.
 
+use damsel_observe::heat::{FunctionSource, HeatLimits, HeatReport, ProjectFunction, build_heat};
 use damsel_observe::perf::{PerfLimits, Profile, parse_script};
-use damsel_observe::heat::{
-    FunctionSource, HeatLimits, HeatReport, ProjectFunction, build_heat,
-};
 use damsel_observe::{
     LoadSegment, ModuleImage, ModuleLayout, NameSource, ProjectUse, SymbolIndex, TraceFile,
     TraceFileLoader,
@@ -216,7 +214,11 @@ fn a_stripped_file_has_samples_in_the_module_and_none_in_a_function() {
         .map(|entry| entry.reason.as_str())
         .collect();
     assert!(reasons.contains(&"deleted"), "{reasons:?}");
-    let placed: u64 = report.modules.iter().map(|module| module.self_samples).sum();
+    let placed: u64 = report
+        .modules
+        .iter()
+        .map(|module| module.self_samples)
+        .sum();
     let unplaced: u64 = report.unplaced.iter().map(|entry| entry.samples).sum();
     assert_eq!(placed + unplaced, report.samples);
 }
@@ -251,7 +253,11 @@ impl FunctionSource for Project {
         })
     }
 
-    fn function_at(&mut self, _module: &str, address: u64) -> Result<Option<ProjectFunction>, String> {
+    fn function_at(
+        &mut self,
+        _module: &str,
+        address: u64,
+    ) -> Result<Option<ProjectFunction>, String> {
         self.asked += 1;
         Ok([
             (0x1292, 0x49, Some("worker_loop")),
@@ -414,7 +420,12 @@ fn the_input_that_was_not_understood_and_the_limits_that_were_hit_are_in_the_not
     .expect("parse");
     let report = heat(&profile, &mut files(&[("/work/t", t_image())]));
     assert_eq!(report.unknown_lines, 1);
-    assert!(report.notes.iter().any(|note| note.contains("not understood")));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("not understood"))
+    );
     let text = "prog 1/1 1.000000: 1 cpu-clock: \n\t   401000 (/work/t+0x1000)\nprog 1/1 1.000001: 1 cpu-clock: \n\t   401000 (/work/t+0x1000)\n";
     let profile = parse_script(
         text.as_bytes(),
