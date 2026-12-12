@@ -28,7 +28,11 @@ public struct ContentView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let banner = store.bannerMessage {
-                BannerView(message: banner) {
+                BannerView(
+                    message: banner,
+                    reopen: store.bannerOffersReopen ? reopenFile : nil,
+                    reopenEnabled: !store.isBusy
+                ) {
                     store.clearBanner()
                 }
             }
@@ -172,6 +176,10 @@ public struct ContentView: View {
         symbolSuggestionTask = nil
     }
 
+    private func reopenFile() {
+        Task { await store.reopenFile() }
+    }
+
     private func activateDisassemblyAction() {
         if store.canCancelOperation {
             store.cancelCurrentOperation()
@@ -205,6 +213,8 @@ public struct ContentView: View {
                 return
             }
             copyToPasteboard(url.path)
+        case .reloadFile:
+            Task { await store.reopenFile() }
         case .runDisassembly, .refreshDisassembly:
             Task { try? await store.runDisassembly() }
         case .cancelAnalysis:
@@ -291,6 +301,8 @@ public struct ContentView: View {
             Task { _ = await store.openSelectedGraphBlock() }
         case .showStrings, .stringXrefs:
             performStringsCommand(commandID)
+        case .searchNames:
+            Task { await store.showSearch() }
         case .showCallers, .showCallees:
             if let direction = CallDirection(command: commandID) {
                 Task { await store.showCalls(direction) }
@@ -441,6 +453,10 @@ private struct TitlebarStatusView: View {
 
 private struct BannerView: View {
     let message: String
+    /// Opens the file again; set when the banner says the file changed.
+    let reopen: (() -> Void)?
+    /// False while a Damsel operation runs, as for the Reload File command.
+    let reopenEnabled: Bool
     let dismiss: () -> Void
 
     var body: some View {
@@ -451,6 +467,11 @@ private struct BannerView: View {
                 .font(.system(.callout, design: .monospaced))
                 .lineLimit(3)
             Spacer(minLength: 16)
+            if let reopen {
+                Button("Reopen", action: reopen)
+                    .disabled(!reopenEnabled)
+                    .help("Open the file again")
+            }
             Button(action: dismiss) {
                 Image(systemName: "xmark")
             }

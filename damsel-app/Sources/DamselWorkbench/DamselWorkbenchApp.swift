@@ -479,6 +479,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
+    @objc private func reloadLoadedFile(_ sender: Any?) {
+        guard store.commandAvailability(for: .reloadFile).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.reopenFile() }
+    }
+
     @objc private func copyLoadedBinaryPath(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
@@ -624,6 +632,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.revealBinary, action: #selector(revealLoadedBinary(_:))))
         menu.addItem(commandMenuItem(.copyBinaryPath, action: #selector(copyLoadedBinaryPath(_:))))
+        menu.addItem(commandMenuItem(.reloadFile, action: #selector(reloadLoadedFile(_:))))
         menu.addItem(.separator())
         menu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
             .keyEquivalentModifierMask = [.command]
@@ -710,6 +719,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.followSelection, action: #selector(toggleFollowSelection(_:))))
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.showStrings, action: #selector(showStrings(_:))))
+        menu.addItem(commandMenuItem(.searchNames, action: #selector(searchNames(_:))))
         return menu
     }
 
@@ -969,6 +979,19 @@ extension DamselWorkbenchApplication {
             return
         }
         Task { await store.showReferencesToSelectedString() }
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension DamselWorkbenchApplication {
+    @objc private func searchNames(_ sender: Any?) {
+        guard store.commandAvailability(for: .searchNames).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        Task { await store.showSearch() }
     }
 }
 
