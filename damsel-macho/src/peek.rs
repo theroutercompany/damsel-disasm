@@ -336,6 +336,7 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
             }
         })
         .collect();
+    let index = crate::loader::SegmentIndex::new(&segments);
     let mut table = Vec::new();
     for (_, sections) in &segment_commands {
         for section in *sections {
@@ -343,8 +344,7 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
                 .unwrap_or_default()
                 .to_string();
             let address = section.addr(endian);
-            let in_empty_segment =
-                crate::loader::segment_without_file_bytes(&segment_name, address, &segments);
+            let in_empty_segment = index.without_file_bytes(&segment_name, address);
             let file_range = section
                 .file_range(endian, u64::from(section.offset(endian)))
                 .filter(|_| !in_empty_segment);
@@ -365,7 +365,7 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
                     .to_string(),
                 address,
                 size: if zerofill {
-                    crate::loader::zerofill_size(address, section.size(endian), &segments)
+                    index.zerofill_size(address, section.size(endian))
                 } else {
                     section.size(endian).min(file_size)
                 },

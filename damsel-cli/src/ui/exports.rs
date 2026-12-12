@@ -395,6 +395,7 @@ mod tests {
             dynamic: false,
             is_import: false,
             version: None,
+            version_default: false,
             binding,
             visibility,
             kind,

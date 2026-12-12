@@ -48,6 +48,8 @@ pub use kernelcache::{
     is_kernelcache_bytes, project_entry, resolve_entry,
 };
 pub use loader::{load, load_bytes};
+#[doc(hidden)]
+pub use loader::segment_index_probes;
 pub use peek::{
     MAX_HEADER_PREFIX, MachoStringReader, has_macho_magic, looks_like_macho,
     looks_like_shared_cache,

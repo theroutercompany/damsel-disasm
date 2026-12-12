@@ -551,6 +551,19 @@ the owner states.
   2 (#407).
 
 ### Fixed
+- Loader gaps (#564, #590). The ELF loader looks an address up in its load table
+  by search, not by scan: reading every section of an object file with
+  65,000 sections by address took 19 s in a debug build. A file whose
+  `e_phnum` is `PN_XNUM` (0xffff, the count in `sh_info` of section 0) has
+  an address map from the same program header table as its segment list; it
+  was empty. `DT_FLAGS_1` is read into `ElfDynamicEntry::Flags` (`NOW PIE`),
+  and `ElfSymbol::version_default` tells `foo@@V2` from `foo@V1`. The Mach-O
+  loader places each section against an index of the segments: opening a
+  file with 60,000 segments took 78 s in a debug build and now takes under
+  a second. The web panels do not use the new ELF facts yet. An ELF file
+  without section headers is now refused as malformed when its `e_phentsize`
+  is not 56; it used to load with a 56-byte stride (the same file with
+  section headers was already refused).
 - Commands and web UI routes no longer answer from a scan of the project
   facts when the navigation index (`nav.db`) is missing, stale or damaged.
   They build the index first and answer from it, or fail with an error

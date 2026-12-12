@@ -27,6 +27,10 @@ Fixture inventory (checked in under `fixtures/bin`):
 - `elf-plt-x86_64`, `elf-plt-x86_64-ibt`, `elf-plt-aarch64`: dynamically
   linked ELF64 PIE executables whose calls go through a PLT (lazy `.plt`;
   `.plt` plus `.plt.sec` with IBT), used for PLT import names.
+- `elf-x86_64-versioned`: x86_64 ELF64 shared object (`src/elf-versioned.c`,
+  `src/elf-versioned.map`) that defines `foo` as `foo@V1` (hidden) and
+  `foo@@V2` (default) and `plain@@V1`, used for default symbol versions.
+  Built by `fixtures/build-fixtures.sh --elf` with the pinned toolchain.
 - `dynamic-lookup-classic`, `dynamic-lookup-chained`: arm64 Mach-O linked
   with `-undefined dynamic_lookup`, so their undefined symbols carry the
   two-level library ordinal 0xfe (`DYNAMIC_LOOKUP_ORDINAL`); the first

@@ -1,0 +1,7 @@
+V1 {
+  global: foo; plain;
+  local: *;
+};
+V2 {
+  global: foo;
+} V1;
