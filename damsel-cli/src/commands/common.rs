@@ -834,10 +834,11 @@ pub(crate) fn resolve_query_target(
 
 /// [`resolve_query_target`], where a name that exactly one function has is
 /// looked up in the navigation index `index` (one row read) instead of
-/// loading every function summary. Every other case (an address, a name
-/// that no function or several functions have, an index that cannot be
-/// read) goes on to the summaries, so the errors, with their suggestions
-/// and candidates, are those of the facts.
+/// loading every function summary. An index that cannot be read is an
+/// error, as for every reader of the index. Every other case (an address,
+/// a name that no function or several functions have) goes on to the
+/// summaries, so the errors, with their suggestions and candidates, are
+/// those of the facts.
 pub(crate) fn resolve_query_target_with(
     store: &damsel_project::StoreHandle,
     index: Option<&damsel_project::nav::Nav>,
@@ -845,7 +846,8 @@ pub(crate) fn resolve_query_target_with(
 ) -> Result<u64, CliRunError> {
     if let Some(index) = index
         && !target.starts_with("0x")
-        && let Ok(Some(address)) = unique_indexed_name(index, target)
+        && let Some(address) = unique_indexed_name(index, target)
+            .map_err(|error| super::listing_source::index_error(&map_store_error(error).message))?
     {
         return Ok(address);
     }

@@ -357,11 +357,12 @@ GitHub prerelease conventions:
   given by name through the navigation index when it answers, as fast as by
   address (0.3 s to 4 ms on a project with 100,000 functions); the errors
   (unknown, ambiguous, with their suggestions) are unchanged. `summary` already
-  did this and is not changed. Two effects on the index: with
-  `DAMSEL_NAV_INDEX=require`, a busy or unopenable index is now reported
+  did this and is not changed. Effects on the index: with `auto` or
+  `require`, a busy, unopenable or damaged index is now reported
   (`store_error`) before an unknown or ambiguous name (`function_not_found`,
-  `ambiguous_function`), because the index is opened first; with `auto`, an
-  unknown name now builds a missing index, as any successful query does.
+  `ambiguous_function`), because the index is opened and read first; with
+  `auto`, an unknown name now builds a missing index, as any successful
+  query does.
   The JSON of `query` trees and `callgraph` is written as it is produced with
   the same bytes: a 1,000,000-node answer peaks at 80 MB, not 1.8 GB.
   The MCP tool `damsel_query` takes `callees_of`, `depth` (1 to 32) and
