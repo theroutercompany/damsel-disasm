@@ -19,6 +19,12 @@ const MAX_ROW_LIMIT: usize = 1000;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 /// Smallest `max_bytes` a call may give.
 const MIN_MAX_BYTES: usize = 1024;
+/// Fewest bytes one function takes in a `query` answer, a lower bound
+/// (`{"address":"0x401000","name":"f"}` is 35); the walk of a `query` stops
+/// at the nodes that many bytes allow.
+const MIN_NODE_BYTES: usize = 24;
+/// Most nodes the CLI walks (`--max-nodes`).
+const QUERY_MAX_NODES: usize = 1_000_000;
 /// Appended to a plain-text result that was cut to `max_bytes`.
 const TEXT_TRUNCATION_MARK: &str = "\n[truncated by max_bytes]";
 
@@ -458,7 +464,7 @@ fn handle_list_tools() -> Value {
             entry["inputSchema"]["properties"]["max_bytes"] = json!({
                 "type": "integer",
                 "minimum": MIN_MAX_BYTES,
-                "description": "Largest result text in bytes (default 65536); the reply holds the same document once more as structuredContent. A larger result loses rows from the end of its largest list, then the end of its longest text, and carries `truncated: true` with `omitted_rows` or `omitted_bytes`."
+                "description": "Largest result text in bytes (default 65536); the reply holds the same document once more as structuredContent. A larger result loses rows from the end of its largest list (a call tree loses its last nodes, level by level, `omitted_rows` counting them under `/tree`), then the end of its longest text, and carries `truncated: true` with `omitted_rows` or `omitted_bytes`."
             });
         }
     }
@@ -636,10 +642,17 @@ fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<Stri
                     options.push(format!("{flag}={value}"));
                 }
             }
-            for (key, flag) in [("depth", "--depth"), ("max_nodes", "--max-nodes")] {
-                if let Some(value) = get_usize(arguments, key) {
-                    options.push(format!("{flag}={value}"));
-                }
+            if let Some(depth) = get_usize(arguments, "depth") {
+                options.push(format!("--depth={depth}"));
+            }
+            // The answer is read whole, so the walk stops at the nodes
+            // the byte bound can show: a bigger answer would be cut anyway.
+            let max_bytes = get_usize(arguments, "max_bytes").unwrap_or(DEFAULT_MAX_BYTES);
+            let byte_bound = (max_bytes / MIN_NODE_BYTES + 1).min(QUERY_MAX_NODES);
+            if arguments.get("callers_of").is_some() || arguments.get("callees_of").is_some() {
+                let max_nodes =
+                    get_usize(arguments, "max_nodes").map_or(byte_bound, |n| n.min(byte_bound));
+                options.push(format!("--max-nodes={max_nodes}"));
             }
             run_cli("query", &options, &[get_str(arguments, "project")])
         }
@@ -700,6 +713,25 @@ fn shrink_to_fit(document: &mut Value, max_bytes: usize, original_len: usize) {
 
         let mut largest: Option<(String, usize)> = None;
         find_largest_array(document, &mut String::new(), &mut largest);
+        // A tree loses its last nodes, level by level, not whole subtrees.
+        if largest
+            .as_ref()
+            .is_some_and(|(pointer, _)| pointer.starts_with("/tree/children"))
+        {
+            let tree_size = document["tree"].to_string().len();
+            let nodes = tree_nodes(&document["tree"]);
+            if nodes > 1 {
+                // The last nodes are the smallest, so the average
+                // under-drops and the next round drops the rest.
+                let average = (tree_size / nodes).max(1);
+                let drop = (excess.div_ceil(average)).clamp(1, nodes - 1);
+                keep_first_nodes(&mut document["tree"], nodes - drop);
+                *omitted_rows.entry("/tree".to_string()).or_insert(0) += drop as u64;
+                document["truncated"] = json!(true);
+                document["omitted_rows"] = json!(omitted_rows);
+                continue;
+            }
+        }
         let rows = largest
             .as_ref()
             .and_then(|(pointer, _)| document.pointer_mut(pointer))
@@ -752,6 +784,65 @@ fn shrink_to_fit(document: &mut Value, max_bytes: usize, original_len: usize) {
         }
         *document = short;
         return;
+    }
+}
+
+/// Nodes of a tree of `{children: [...]}` objects, the root included.
+fn tree_nodes(node: &Value) -> usize {
+    1 + node
+        .get("children")
+        .and_then(Value::as_array)
+        .map_or(0, |children| children.iter().map(tree_nodes).sum())
+}
+
+/// Keep the first `keep` (at least 1) nodes of a tree in breadth-first
+/// order: every level above a cut level, and the first nodes of the cut
+/// level. A node's parent is always kept.
+fn keep_first_nodes(tree: &mut Value, keep: usize) {
+    fn count(node: &Value, level: usize, per_level: &mut Vec<usize>) {
+        if per_level.len() <= level {
+            per_level.resize(level + 1, 0);
+        }
+        per_level[level] += 1;
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                count(child, level + 1, per_level);
+            }
+        }
+    }
+    /// `node` is on `level`; the children of the level before `cut_level`
+    /// are cut to the `quota`, and the kept ones lose their own.
+    fn cut(node: &mut Value, level: usize, cut_level: usize, quota: &mut usize) {
+        let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if level + 1 == cut_level {
+            let allowed = (*quota).min(children.len());
+            children.truncate(allowed);
+            *quota -= allowed;
+            for child in children.iter_mut() {
+                child["children"] = json!([]);
+            }
+        } else {
+            for child in children.iter_mut() {
+                cut(child, level + 1, cut_level, quota);
+            }
+        }
+    }
+    let mut per_level = Vec::new();
+    count(tree, 0, &mut per_level);
+    let mut left = keep.max(1);
+    let mut cut_level = per_level.len();
+    for (level, &width) in per_level.iter().enumerate() {
+        if width > left {
+            cut_level = level;
+            break;
+        }
+        left -= width;
+    }
+    if cut_level < per_level.len() {
+        let mut quota = left;
+        cut(tree, 0, cut_level, &mut quota);
     }
 }
 
