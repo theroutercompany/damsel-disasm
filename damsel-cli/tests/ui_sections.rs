@@ -423,11 +423,96 @@ fn many_sections_over_one_large_range_cost_one_pass() {
     let sections = answer["sections"].as_array().expect("sections");
     assert!(sections.len() >= 2000, "{}", sections.len());
     for entry in sections {
-        assert!(
-            entry["entropy"].is_number() || entry["sampled"] == true,
-            "a row with neither entropy nor a sample flag: {entry}"
+        // One whole read of 4 MiB is affordable, so no row is sampled.
+        assert!(entry["entropy"].is_number(), "no entropy: {entry}");
+        assert_eq!(
+            entry["sampled"], false,
+            "sampled though affordable: {entry}"
         );
     }
+}
+
+#[test]
+fn many_sections_in_many_segments_are_answered_in_linear_time() {
+    // 20,000 PT_LOADs with a section in each: a scan of the program headers
+    // per section is 4 * 10^8 header tests and more.
+    const COUNT: usize = 20_000;
+    let base = 64 + 56 * COUNT;
+    let data = vec![0x5au8; 4096];
+    let programs: Vec<Program> = (0..COUNT)
+        .map(|index| {
+            let address = 0x10_0000 + index as u64 * 0x1000;
+            (LOAD, 5, base as u64, address, 16, 0x1000)
+        })
+        .collect();
+    let headers: Vec<Header> = (0..COUNT)
+        .map(|index| {
+            let address = 0x10_0000 + index as u64 * 0x1000;
+            (SHT_PROGBITS, SHF_ALLOC, address, base as u64, 8)
+        })
+        .collect();
+    let bytes = elf64(&data, &programs, &headers);
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "manyloads", &bytes);
+
+    let started = Instant::now();
+    let answer = server.sections_ok(&image);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(2),
+        "{COUNT} sections in {COUNT} segments took {took:?}"
+    );
+    let sections = answer["sections"].as_array().expect("sections");
+    assert_eq!(sections.len(), COUNT);
+    for entry in sections {
+        assert_eq!(entry["fileBacked"], "file", "{entry}");
+        assert_eq!(entry["read"], true, "{entry}");
+    }
+}
+
+#[test]
+fn a_section_inside_the_segment_but_past_the_end_of_the_file_is_unreadable() {
+    // The program header says 1 MiB of file bytes; the file is a few KiB
+    // (truncated). Bytes the segment holds but the file does not are not
+    // zero-fill; only what is past the segment's file size is.
+    let data = vec![0x41u8; 4096];
+    let base = 64 + 56;
+    let load_address = 0x10000u64;
+    let bytes = elf64(
+        &data,
+        &[(
+            LOAD,
+            6,
+            0,
+            load_address - base as u64,
+            1 << 20,
+            (1 << 20) + 0x1000,
+        )],
+        &[
+            (SHT_PROGBITS, SHF_ALLOC, load_address + 0x80000, 0, 256),
+            (
+                SHT_NOBITS,
+                SHF_ALLOC | SHF_WRITE,
+                load_address + (1 << 20) + 0x100,
+                0,
+                256,
+            ),
+        ],
+    );
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "truncated", &bytes);
+    let answer = server.sections_ok(&image);
+    let rows = answer["sections"].as_array().expect("sections");
+    let at = |address: &str| {
+        rows.iter()
+            .find(|entry| entry["address"] == address)
+            .unwrap_or_else(|| panic!("no section at {address} in {answer}"))
+    };
+    let truncated = at("0x90000");
+    assert_eq!(truncated["fileBacked"], "unreadable", "{truncated}");
+    assert!(truncated["entropy"].is_null());
+    let tail = at("0x110100");
+    assert_eq!(tail["fileBacked"], "zero-fill", "{tail}");
 }
 
 #[test]
@@ -537,6 +622,11 @@ fn what_the_file_does_not_hold_is_told_apart() {
     assert_eq!(outside["fileBacked"], "unreadable");
     assert!(outside["entropy"].is_null());
     assert_eq!(outside["fileSize"], "0x0");
+    // Not mapped: no permission to report, and the note says why.
+    assert!(outside["read"].is_null(), "{outside}");
+    assert!(outside["write"].is_null(), "{outside}");
+    assert!(outside["execute"].is_null(), "{outside}");
+    assert!(outside["note"].as_str().is_some(), "{outside}");
 }
 
 #[test]
