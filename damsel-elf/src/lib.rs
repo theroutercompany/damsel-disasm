@@ -16,12 +16,13 @@ mod ingest;
 mod loader;
 mod object_file;
 mod peek;
+mod plt;
 mod string_tables;
 mod strings;
 mod walker;
 
 pub use image::{
-    ElfDynamicEntry, ElfExternal, ElfImage, ElfSection, ElfSegment, ElfSymbol, ElfTargetNames,
+    ElfBinding, ElfDynamicEntry, ElfExternal, ElfImage, ElfSection, ElfSegment, ElfSymbol, ElfSymbolType, ElfTargetNames, ElfVisibility,
 };
 pub use analysis::{ElfAnalysisError, ElfXrefOutcome, harvest_elf_xrefs};
 pub use ingest::{ElfIngestError, ElfIngestOutcome, elf_content_identity, ingest_elf_image};

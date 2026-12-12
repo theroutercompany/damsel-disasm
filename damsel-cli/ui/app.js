@@ -255,6 +255,8 @@ const elements = !inPage ? {} : {
   importsButton: document.getElementById("imports-button"),
   importsPane: document.getElementById("imports-pane"),
   importsClose: document.getElementById("imports-close"),
+  importsTitle: document.getElementById("imports-title"),
+  importsModeButtons: [...document.querySelectorAll("[data-imports-mode]")],
   importsFilter: document.getElementById("imports-filter"),
   importsStatus: document.getElementById("imports-status"),
   importsMessage: document.getElementById("imports-message"),
@@ -269,6 +271,13 @@ const elements = !inPage ? {} : {
   sectionsRetry: document.getElementById("sections-retry"),
   sectionsList: document.getElementById("sections-list"),
   sectionsRows: document.getElementById("sections-rows"),
+  overviewButton: document.getElementById("overview-button"),
+  overviewPane: document.getElementById("overview-pane"),
+  overviewClose: document.getElementById("overview-close"),
+  overviewStatus: document.getElementById("overview-status"),
+  overviewMessage: document.getElementById("overview-message"),
+  overviewRetry: document.getElementById("overview-retry"),
+  overviewList: document.getElementById("overview-list"),
   callsButton: document.getElementById("calls-button"),
   callsSection: document.getElementById("calls-section"),
   callsClose: document.getElementById("calls-close"),
@@ -497,6 +506,7 @@ function updateFileSummary() {
   elements.callsButton.hidden = state.project === null;
   elements.importsButton.hidden = !state.imageId;
   elements.sectionsButton.hidden = !state.imageId;
+  elements.overviewButton.hidden = !state.imageId;
   syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
@@ -868,6 +878,7 @@ function forgetImage() {
   forgetFunctions();
   forgetImports();
   forgetSections();
+  forgetOverview();
   forgetCalls();
   forgetFindBytes();
   forgetGraph();
@@ -912,6 +923,7 @@ function adoptImage(image) {
   forgetFunctions();
   forgetImports();
   forgetSections();
+  forgetOverview();
   forgetCalls();
   forgetFindBytes();
   forgetGraph();
@@ -5176,6 +5188,15 @@ const SHORTCUTS = [
     available: needsImage,
     run: () => toggleSections(),
   },
+  {
+    action: "overview",
+    match: [{ key: "o" }],
+    title: "Show or hide the image overview",
+    description:
+      "Show or hide the facts about the image: format, architecture, file type, entry point, build id, libraries, run paths, interpreter, whether it is stripped, counts, signature and minimum OS; Enter or a click on the entry point goes there",
+    available: needsImage,
+    run: () => toggleOverview(),
+  },
 ];
 
 const KEY_NAMES = { ArrowLeft: "←", ArrowRight: "→", Escape: "Esc", " ": "Space" };
@@ -5797,6 +5818,7 @@ function installEventHandlers() {
   installFunctionsHandlers();
   installImportsHandlers();
   installSectionsHandlers();
+  installOverviewHandlers();
   installCallsHandlers();
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
@@ -7197,6 +7219,7 @@ function toggleStrings() {
   closeFindBytes();
   closeImports();
   closeSections();
+  closeOverview();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -7735,6 +7758,7 @@ function toggleFindBytes() {
   closeFunctions();
   closeImports();
   closeSections();
+  closeOverview();
   findBytesBox.opener = document.activeElement;
   elements.findBytesPane.hidden = false;
   elements.findBytesButton.setAttribute("aria-pressed", "true");
@@ -8784,6 +8808,7 @@ function toggleFunctions() {
   closeFindBytes();
   closeImports();
   closeSections();
+  closeOverview();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
   elements.functionsButton.setAttribute("aria-pressed", "true");
@@ -9057,10 +9082,96 @@ function importOpenAction({ address = null, project = false, shift = false } = {
   return project && !shift ? "references" : "goto";
 }
 
+// --- The exports of the image (#526), the other half of the imports panel.
+
+// The two lists of the panel; the first is the one `i` opens.
+const IMPORTS_MODES = Object.freeze(["imports", "exports"]);
+
+function importsModeLabel(mode) {
+  return mode === "exports" ? "Exports" : "Imports";
+}
+
+// The URL of one page of the exports route; the paging is the imports
+// route's, and so are the values that are not sent.
+function exportsRequest(imageId, options = {}) {
+  return importsRequest(imageId, options).replace("/imports?", "/exports?");
+}
+
+// A page of the exports route as the list holds it: `{ rows, next, total,
+// sort }`, each row `{ name, address, kind, section, version }` with what the image
+// does not say as null; a kind other than "code" and "data" is none. Null for
+// an answer of another form.
+function exportsPage(answer) {
+  if (
+    answer === null ||
+    typeof answer !== "object" ||
+    !Array.isArray(answer.exports) ||
+    !Number.isSafeInteger(answer.total) ||
+    answer.total < 0
+  ) {
+    return null;
+  }
+  const rows = [];
+  for (const entry of answer.exports) {
+    if (entry === null || typeof entry !== "object" || typeof entry.name !== "string" || entry.name === "") {
+      continue;
+    }
+    rows.push({
+      name: entry.name,
+      address:
+        typeof entry.address === "string" && /^0x[0-9a-f]+$/i.test(entry.address)
+          ? normalAddress(entry.address)
+          : null,
+      kind: entry.kind === "code" || entry.kind === "data" ? entry.kind : null,
+      section: typeof entry.section === "string" && entry.section !== "" ? entry.section : null,
+      version: typeof entry.version === "string" && entry.version !== "" ? entry.version : null,
+    });
+  }
+  return { rows, next: null, total: answer.total, sort: null };
+}
+
+// What an export row shows, as text: the address, the name and the section
+// with what would hide or reorder text escaped (both are the binary's own),
+// and the detail "code · __text" with what the image says. A versioned
+// symbol shows its version after the name, "foo@VERS_1".
+function exportRowParts(row) {
+  const version = typeof row.version === "string" ? (stringDisplay(row.version) ?? "") : "";
+  const name = (stringDisplay(row.name) ?? "") + (version === "" ? "" : `@${version}`);
+  const section = typeof row.section === "string" ? (stringDisplay(row.section) ?? "") : "";
+  const detail = [row.kind ?? "", section].filter(Boolean).join(" · ");
+  return {
+    address: row.address ?? "",
+    name,
+    detail,
+    title: [row.address ?? "", name, detail].filter(Boolean).join(" "),
+  };
+}
+
+function exportsCountText({ total = null, filter = "", loading = false } = {}) {
+  if (!Number.isSafeInteger(total) || total < 0) {
+    return loading ? "Reading the exports…" : "";
+  }
+  const count = String(total).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (filter !== "") {
+    return total === 0 ? "No export matches" : `${count} match`;
+  }
+  if (total === 0) {
+    return "The image has no exports.";
+  }
+  return `${count} ${total === 1 ? "export" : "exports"}`;
+}
+
+// What Enter or a click on an export does: it is a place of the image, not a
+// slot that others use, so it goes there ("none" without an address).
+function exportOpenAction({ address = null } = {}) {
+  return address === null || address === undefined || address === "" ? "none" : "goto";
+}
+
 // The list as the page has it, of the image `image`.
 const importsBox = {
   list: createFunctionList(),
   image: null,
+  mode: "imports",
   active: null,
   timer: null,
   frame: 0,
@@ -9120,6 +9231,12 @@ function importRowNode(index, row, top, rowState = row === null ? "loading" : "l
     node.classList.add("is-pending");
     node.setAttribute("aria-busy", "true");
     name.textContent = "…";
+  } else if (importsBox.mode === "exports") {
+    const parts = exportRowParts(row);
+    address.textContent = parts.address;
+    name.textContent = parts.name;
+    library.textContent = parts.detail;
+    node.title = parts.title;
   } else {
     const parts = importRowParts(row);
     address.textContent = parts.address;
@@ -9158,13 +9275,15 @@ function renderImports({ immediate = false } = {}) {
   }
   setTextIfChanged(
     elements.importsStatus,
-    importsCountText({
+    (importsBox.mode === "exports" ? exportsCountText : importsCountText)({
       total: list.total,
       filter: list.filter,
       loading: importsBox.image !== null && !list.failed,
     }),
   );
-  const message = list.failed ? `The imports could not be read. ${list.failure}`.trim() : "";
+  const message = list.failed
+    ? `The ${importsBox.mode} could not be read. ${list.failure}`.trim()
+    : "";
   setTextIfChanged(elements.importsMessage, message);
   if (elements.importsMessage.hidden !== (message === "")) {
     elements.importsMessage.hidden = message === "";
@@ -9205,7 +9324,7 @@ function loadImports(first, last, immediate = false) {
     importsBox.requests.delete(ticket);
   }
   for (const ticket of seen.send) {
-    readImportPage(ticket, image, filter);
+    readImportPage(ticket, image, filter, importsBox.mode);
   }
   if (seen.wait !== null) {
     importsBox.settleTimer = window.setTimeout(() => {
@@ -9217,7 +9336,7 @@ function loadImports(first, last, immediate = false) {
   }
 }
 
-async function readImportPage(ticket, image, filter) {
+async function readImportPage(ticket, image, filter, mode = "imports") {
   const list = importsBox.list;
   const controller = typeof AbortController === "undefined" ? null : new AbortController();
   importsBox.requests.set(ticket, controller);
@@ -9225,12 +9344,16 @@ async function readImportPage(ticket, image, filter) {
   let failure = "The server could not be reached.";
   try {
     const response = await apiFetch(
-      importsRequest(image, { filter, offset: ticket.page * list.size, limit: list.size }),
+      (mode === "exports" ? exportsRequest : importsRequest)(image, {
+        filter,
+        offset: ticket.page * list.size,
+        limit: list.size,
+      }),
       controller ? { signal: controller.signal } : {},
     );
     if (response.ok) {
-      failure = "The server did not answer with imports.";
-      page = importsPage(await response.json());
+      failure = `The server did not answer with ${mode}.`;
+      page = (mode === "exports" ? exportsPage : importsPage)(await response.json());
     } else {
       failure = await refusal(response);
     }
@@ -9282,7 +9405,10 @@ function openImport(index, { shift = false } = {}) {
     return;
   }
   selectImport(index);
-  const action = importOpenAction({ address: row.address, project: projectShown(), shift });
+  const action =
+    importsBox.mode === "exports"
+      ? exportOpenAction({ address: row.address })
+      : importOpenAction({ address: row.address, project: projectShown(), shift });
   if (action === "none") {
     setBanner(`The image gives ${stringDisplay(row.name)} no address to go to.`, "info");
   } else if (action === "goto") {
@@ -9308,6 +9434,38 @@ function placeImports() {
   placeOverInspector(elements.importsPane);
 }
 
+// Shows the list `mode` of the panel ("imports" or "exports"): what is on its
+// way for the other is given up and the list starts again with the filter of
+// the box. The filter box, the title and the control say which list it is.
+function setImportsMode(mode, { focus = true } = {}) {
+  if (!IMPORTS_MODES.includes(mode) || mode === importsBox.mode) {
+    return;
+  }
+  importsBox.mode = mode;
+  syncImportsMode();
+  if (importsOpen() && state.imageId) {
+    restartImports();
+    if (focus) {
+      elements.importsList.focus({ preventScroll: true });
+    }
+  }
+}
+
+function syncImportsMode() {
+  const mode = importsBox.mode;
+  const label = importsModeLabel(mode);
+  elements.importsTitle.textContent = label;
+  elements.importsButton.title = "The imports and exports of the image (i)";
+  elements.importsClose.title = `Close the ${mode} (Esc)`;
+  elements.importsClose.setAttribute("aria-label", `Close the ${mode}`);
+  elements.importsFilter.placeholder = "Filter by name";
+  elements.importsFilter.title = `The ${mode} whose name contains this text, in any case. The server filters all the ${mode} of the image.`;
+  elements.importsFilter.setAttribute("aria-label", `Filter the ${mode} by name; the server is asked again`);
+  for (const button of elements.importsModeButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.importsMode === mode));
+  }
+}
+
 // `i` or the Imports button: shows the panel, or hides it.
 function toggleImports() {
   if (importsOpen()) {
@@ -9323,6 +9481,7 @@ function toggleImports() {
   closeFunctions();
   closeFindBytes();
   closeSections();
+  closeOverview();
   importsBox.opener = document.activeElement;
   elements.importsPane.hidden = false;
   elements.importsButton.setAttribute("aria-pressed", "true");
@@ -9381,7 +9540,8 @@ function forgetImports() {
   clearTimeout(importsBox.timer);
   importsBox.timer = null;
   importsBox.list.reset();
-  Object.assign(importsBox, { image: null, active: null });
+  Object.assign(importsBox, { image: null, active: null, mode: "imports" });
+  syncImportsMode();
   elements.importsFilter.value = "";
   elements.importsSpace.replaceChildren();
   elements.importsSpace.style.height = "0px";
@@ -9396,6 +9556,9 @@ function forgetImports() {
 function installImportsHandlers() {
   elements.importsButton.addEventListener("click", toggleImports);
   elements.importsClose.addEventListener("click", closeImports);
+  for (const button of elements.importsModeButtons) {
+    button.addEventListener("click", () => setImportsMode(button.dataset.importsMode));
+  }
   elements.importsRetry.addEventListener("click", () => {
     importsBox.list.retry();
     renderImports({ immediate: true });
@@ -9843,6 +10006,7 @@ function toggleSections() {
   closeFunctions();
   closeFindBytes();
   closeImports();
+  closeOverview();
   sectionsBox.opener = document.activeElement;
   elements.sectionsPane.hidden = false;
   elements.sectionsButton.setAttribute("aria-pressed", "true");
@@ -9952,6 +10116,462 @@ function installSectionsHandlers() {
     (event) => {
       if (event.target !== elements.sectionsList) {
         placeSections();
+      }
+    },
+    { capture: true, passive: true },
+  );
+}
+
+// --- The image overview (WEB-F37).
+
+// The URL of the overview route of image `imageId`.
+function overviewRequest(imageId) {
+  return `/api/images/${encodeURIComponent(imageId)}/overview`;
+}
+
+function overviewText(value) {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+function overviewCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function overviewAddress(value) {
+  return typeof value === "string" && /^0x[0-9a-f]{1,16}$/i.test(value) ? normalAddress(value) : null;
+}
+
+// The answer of the route as the panel holds it, or null when it is not one.
+// A field of the wrong kind is unknown (null): nothing is made up for it.
+function overviewAnswer(answer) {
+  if (answer === null || typeof answer !== "object" || Array.isArray(answer)) {
+    return null;
+  }
+  const format = overviewText(answer.format);
+  if (format === null) {
+    return null;
+  }
+  const list = (value, keep) => (Array.isArray(value) ? value.map(keep).filter((entry) => entry !== null) : []);
+  const counts = answer.counts !== null && typeof answer.counts === "object" ? answer.counts : {};
+  const build = answer.buildId;
+  const minimum = answer.minimumOs;
+  return {
+    format,
+    architecture: overviewText(answer.architecture),
+    fileType: overviewText(answer.fileType),
+    entryPoint: overviewAddress(answer.entryPoint),
+    imageBase: overviewAddress(answer.imageBase),
+    buildId:
+      build && typeof build === "object" && overviewText(build.value) !== null
+        ? { kind: overviewText(build.kind) ?? "", value: build.value }
+        : null,
+    installName: overviewText(answer.installName),
+    libraries: list(answer.libraries, (entry) =>
+      overviewText(entry?.name) === null
+        ? null
+        : { name: entry.name, kind: overviewText(entry.kind) ?? "load", weak: entry.weak === true },
+    ),
+    librariesTruncated: answer.librariesTruncated === true,
+    rpaths: list(answer.rpaths, (entry) =>
+      overviewText(entry?.path) === null
+        ? null
+        : { path: entry.path, kind: overviewText(entry.kind) ?? "rpath" },
+    ),
+    rpathsTruncated: answer.rpathsTruncated === true,
+    // "" is a PT_INTERP whose text the file does not hold.
+    interpreter: typeof answer.interpreter === "string" ? answer.interpreter : null,
+    stripped: typeof answer.stripped === "boolean" ? answer.stripped : null,
+    symbols: overviewCount(answer.symbols),
+    counts: Object.fromEntries(
+      ["sections", "segments", "functions", "imports", "exports"].map((name) => [
+        name,
+        overviewCount(counts[name]),
+      ]),
+    ),
+    codeSignature: typeof answer.codeSignature === "boolean" ? answer.codeSignature : null,
+    minimumOs:
+      minimum && typeof minimum === "object" && overviewText(minimum.version) !== null
+        ? { platform: overviewText(minimum.platform) ?? "", version: minimum.version }
+        : null,
+    sdk: overviewText(answer.sdk),
+  };
+}
+
+// A library kind is the server's text: it is looked up as an own key only
+// (`constructor` and `__proto__` are no kinds).
+const OVERVIEW_LIBRARY_MARKS = new Map([
+  ["weak", " (weak)"],
+  ["reexport", " (re-exported)"],
+  ["upward", " (upward)"],
+]);
+// A name or path shown in the panel is cut at this many characters, and a
+// list shows this many items and counts the rest: a crafted file can hold a
+// thousand names of kilobytes each.
+const OVERVIEW_ITEM_CHARACTERS = 256;
+const OVERVIEW_ITEMS_SHOWN = 200;
+
+// `text` as the panel shows it: cut first (so that the hidden characters of
+// a long name are not all written out), then escaped by `stringDisplay`.
+function overviewShown(text) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  if (text.length <= OVERVIEW_ITEM_CHARACTERS) {
+    return stringDisplay(text);
+  }
+  let end = OVERVIEW_ITEM_CHARACTERS;
+  // Not between the two halves of a surrogate pair.
+  if (/[\ud800-\udbff]/.test(text[end - 1])) {
+    end -= 1;
+  }
+  return stringDisplay(text.slice(0, end), true);
+}
+
+// The facts of an answer, in the order the panel lists them: `{ id, label,
+// text, unknown, address, items }`. `text` is "unknown" where the image did
+// not say; `address` is where the row goes to (the entry point); `items` is
+// the list of a list row. The rows that belong to the other format (the
+// interpreter of an ELF, the signature of a Mach-O) are left out. Every text
+// that came from the binary goes through `stringDisplay`.
+function overviewFacts(answer) {
+  const elf = answer.format === "ELF";
+  const macho = answer.format === "Mach-O";
+  const shown = (text) => (text === null ? null : overviewShown(text));
+  const row = (id, label, text, extra = {}) => ({
+    id,
+    label,
+    text: text ?? "unknown",
+    unknown: text === null,
+    address: null,
+    items: null,
+    more: 0,
+    ...extra,
+  });
+  const count = (value) => (value === null ? null : String(value));
+  const yesNo = (value, yes, no) => (value === null ? null : value ? yes : no);
+  // `items` are the names as the answer holds them; the row shows the first
+  // OVERVIEW_ITEMS_SHOWN of them (each cut) and counts the rest in `more`.
+  const listRow = (id, label, names, cut) =>
+    row(id, label, names.length === 0 ? "none" : `${names.length}${cut ? "+ (list cut)" : ""}`, {
+      items: names.slice(0, OVERVIEW_ITEMS_SHOWN).map((name) => name()),
+      more: Math.max(0, names.length - OVERVIEW_ITEMS_SHOWN),
+    });
+  const facts = [
+    row("format", "Format", shown(answer.format)),
+    row("architecture", "Architecture", shown(answer.architecture)),
+    row("fileType", "File type", shown(answer.fileType)),
+    row("entryPoint", "Entry point", answer.entryPoint, { address: answer.entryPoint }),
+    row("imageBase", "Image base", answer.imageBase),
+    row(
+      "buildId",
+      macho || answer.buildId?.kind === "LC_UUID" ? "UUID" : "Build ID",
+      answer.buildId === null ? null : shown(answer.buildId.value),
+    ),
+  ];
+  if (answer.installName !== null) {
+    facts.push(row("installName", elf ? "SONAME" : "Install name", shown(answer.installName)));
+  }
+  if (elf) {
+    // No PT_INTERP is "none"; one whose text could not be read is unknown.
+    facts.push(
+      row(
+        "interpreter",
+        "Interpreter",
+        answer.interpreter === null ? "none" : answer.interpreter === "" ? null : shown(answer.interpreter),
+      ),
+    );
+  }
+  facts.push(
+    listRow(
+      "libraries",
+      "Libraries",
+      answer.libraries.map(
+        (library) => () =>
+          `${overviewShown(library.name)}${library.weak ? OVERVIEW_LIBRARY_MARKS.get("weak") : (OVERVIEW_LIBRARY_MARKS.get(library.kind) ?? "")}`,
+      ),
+      answer.librariesTruncated,
+    ),
+    listRow(
+      "rpaths",
+      "Run paths",
+      answer.rpaths.map(
+        (entry) => () => `${overviewShown(entry.path)}${entry.kind === "runpath" ? " (runpath)" : ""}`,
+      ),
+      answer.rpathsTruncated,
+    ),
+    row("stripped", "Stripped", yesNo(answer.stripped, "yes", "no")),
+    row("symbols", "Symbols kept", count(answer.symbols)),
+    row("sections", "Sections", count(answer.counts.sections)),
+    row("segments", "Segments", count(answer.counts.segments)),
+    row("functions", "Functions known", count(answer.counts.functions)),
+    row("imports", "Imports", count(answer.counts.imports)),
+    row("exports", "Exports", count(answer.counts.exports)),
+  );
+  if (macho) {
+    facts.push(
+      row("codeSignature", "Code signature", yesNo(answer.codeSignature, "present", "absent")),
+      row(
+        "minimumOs",
+        "Minimum OS",
+        answer.minimumOs === null
+          ? null
+          : shown(`${answer.minimumOs.platform} ${answer.minimumOs.version}`.trim()),
+      ),
+      row("sdk", "SDK", shown(answer.sdk)),
+    );
+  }
+  return facts;
+}
+
+// The panel as the page has it: the answer of the image `image`.
+const overviewBox = {
+  image: null,
+  answer: null,
+  failure: "",
+  loading: false,
+  controller: null,
+  opener: null,
+  // What the list was last built from: `{ answer, failure, loading }`.
+  built: null,
+};
+
+// Whether the list has to be built again: not when it was built from the
+// very answer (and the same state) the box holds now.
+function overviewNeedsRender(built, box) {
+  return (
+    built === null ||
+    built.answer !== box.answer ||
+    built.failure !== box.failure ||
+    built.loading !== box.loading
+  );
+}
+
+function overviewOpen() {
+  return !elements.overviewPane.hidden;
+}
+
+function placeOverview() {
+  placeOverInspector(elements.overviewPane);
+}
+
+// One fact as a row: the label, then the text (a button for the entry point,
+// which goes there), then the list of a list row. All of it is set as text:
+// names and paths are the file's own.
+function overviewRow(fact) {
+  const row = document.createElement("div");
+  row.className = "overview-row";
+  row.dataset.fact = fact.id;
+  const label = document.createElement("dt");
+  label.className = "overview-label";
+  label.textContent = fact.label;
+  const value = document.createElement("dd");
+  value.className = "overview-value";
+  if (fact.unknown) {
+    value.classList.add("is-unknown");
+  }
+  if (fact.address !== null) {
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "overview-go";
+    go.dataset.address = fact.address;
+    go.title = "Go to the entry point";
+    go.textContent = fact.text;
+    value.append(go);
+  } else {
+    value.textContent = fact.text;
+  }
+  if (fact.items !== null && fact.items.length > 0) {
+    const list = document.createElement("ul");
+    list.className = "overview-items";
+    for (const item of fact.items) {
+      const entry = document.createElement("li");
+      entry.textContent = item;
+      list.append(entry);
+    }
+    if (fact.more > 0) {
+      const rest = document.createElement("li");
+      rest.className = "overview-more";
+      rest.textContent = `${fact.more} more not shown`;
+      list.append(rest);
+    }
+    value.append(list);
+  }
+  row.append(label, value);
+  return row;
+}
+
+function overviewStatusText(answer) {
+  if (answer === null) {
+    return "";
+  }
+  return [answer.format, answer.architecture]
+    .filter((part) => part !== null)
+    .map((part) => overviewShown(part))
+    .join(" · ");
+}
+
+function renderOverview() {
+  const box = overviewBox;
+  if (!overviewNeedsRender(box.built, box)) {
+    return;
+  }
+  box.built = { answer: box.answer, failure: box.failure, loading: box.loading };
+  const hasFailure = box.failure !== "";
+  elements.overviewMessage.hidden = !hasFailure;
+  elements.overviewMessage.textContent = box.failure;
+  elements.overviewRetry.hidden = !hasFailure;
+  elements.overviewStatus.textContent = box.loading
+    ? "Reading the image overview…"
+    : overviewStatusText(box.answer);
+  const list = document.createElement("dl");
+  list.className = "overview-facts";
+  if (box.answer) {
+    list.append(...overviewFacts(box.answer).map((fact) => overviewRow(fact)));
+  }
+  elements.overviewList.replaceChildren(list);
+  elements.overviewList.hidden = box.answer === null;
+}
+
+function abortOverviewRequest() {
+  overviewBox.controller?.abort();
+  overviewBox.controller = null;
+}
+
+// Asks the route for the image on the page; an answer for another image,
+// or for a request given up, is dropped.
+async function readOverview() {
+  abortOverviewRequest();
+  const image = state.imageId;
+  if (!image) {
+    return;
+  }
+  const controller = new AbortController();
+  overviewBox.controller = controller;
+  Object.assign(overviewBox, { image, answer: null, failure: "", loading: true });
+  renderOverview();
+  let answer = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(overviewRequest(image), { signal: controller.signal });
+    if (response.ok) {
+      failure = "The server did not answer with an overview.";
+      answer = overviewAnswer(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (overviewBox.controller !== controller || overviewBox.image !== image) {
+    return;
+  }
+  overviewBox.controller = null;
+  Object.assign(overviewBox, { answer, loading: false, failure: answer ? "" : failure });
+  if (overviewOpen()) {
+    renderOverview();
+  }
+}
+
+// `o` or the Overview button: shows the panel, or hides it.
+function toggleOverview() {
+  if (overviewOpen()) {
+    closeOverview();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary first.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeFindBytes();
+  closeImports();
+  closeSections();
+  overviewBox.opener = document.activeElement;
+  elements.overviewPane.hidden = false;
+  elements.overviewButton.setAttribute("aria-pressed", "true");
+  placeOverview();
+  if (overviewBox.image !== state.imageId || (overviewBox.answer === null && !overviewBox.loading)) {
+    readOverview();
+  } else {
+    renderOverview();
+  }
+  (elements.overviewList.querySelector(".overview-go") ?? elements.overviewClose).focus({
+    preventScroll: true,
+  });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    elements.overviewPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeOverview() {
+  if (!overviewOpen()) {
+    return;
+  }
+  const inside = elements.overviewPane.contains(document.activeElement);
+  elements.overviewPane.hidden = true;
+  elements.overviewButton.setAttribute("aria-pressed", "false");
+  const opener = overviewBox.opener;
+  overviewBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. False when the
+// focus is elsewhere.
+function escapeInOverview() {
+  if (!overviewOpen() || !elements.overviewPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeOverview();
+  return true;
+}
+
+// The file of the page changed: what the panel holds is of another. The
+// panel closes, what is on its way is given up and the facts go.
+function forgetOverview() {
+  closeOverview();
+  abortOverviewRequest();
+  Object.assign(overviewBox, { image: null, answer: null, failure: "", loading: false, built: null });
+  elements.overviewList.replaceChildren();
+  elements.overviewList.hidden = true;
+  elements.overviewList.scrollTop = 0;
+  elements.overviewStatus.textContent = "";
+  elements.overviewMessage.textContent = "";
+  elements.overviewMessage.hidden = true;
+  elements.overviewRetry.hidden = true;
+}
+
+// A click on the entry point: the listing at that address.
+function openOverviewAddress(address) {
+  if (address) {
+    showAddress(address);
+  }
+}
+
+function installOverviewHandlers() {
+  elements.overviewButton.addEventListener("click", toggleOverview);
+  elements.overviewClose.addEventListener("click", closeOverview);
+  elements.overviewRetry.addEventListener("click", readOverview);
+  elements.overviewList.addEventListener("click", (event) => {
+    const node = event.target instanceof Element ? event.target.closest(".overview-go") : null;
+    if (node instanceof HTMLElement) {
+      openOverviewAddress(node.dataset.address);
+    }
+  });
+  window.addEventListener("resize", placeOverview);
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (event.target !== elements.overviewList) {
+        placeOverview();
       }
     },
     { capture: true, passive: true },
@@ -13523,12 +14143,21 @@ function cancelLayers() {
     !imports &&
     escapeClosesReferences(busy) &&
     escapeInSections();
+  const overview =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    !sections &&
+    escapeClosesReferences(busy) &&
+    escapeInOverview();
   const calls =
     !strings &&
     !found &&
     !functions &&
     !imports &&
     !sections &&
+    !overview &&
     escapeClosesReferences(busy) &&
     escapeInCalls();
   const alone =
@@ -13537,6 +14166,7 @@ function cancelLayers() {
     !functions &&
     !imports &&
     !sections &&
+    !overview &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
   elements.shortcutOverlay.hidden = true;
@@ -13874,6 +14504,7 @@ async function restorePlace() {
       forgetFindBytes();
       forgetImports();
       forgetSections();
+      forgetOverview();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -13885,6 +14516,7 @@ async function restorePlace() {
   forgetFindBytes();
   forgetImports();
   forgetSections();
+  forgetOverview();
   forgetData();
   resetPalette();
   state.notes = new Map();
@@ -15524,7 +16156,14 @@ export {
   functionRowParts,
   functionsCountText,
   IMPORTS_PAGE,
+  exportOpenAction,
+  exportRowParts,
+  exportsCountText,
+  exportsPage,
+  exportsRequest,
   importOpenAction,
+  IMPORTS_MODES,
+  importsModeLabel,
   importRowParts,
   importsCountText,
   importsPage,
@@ -15540,6 +16179,11 @@ export {
   sectionsAnswer,
   sectionsRequest,
   sectionsStatusText,
+  overviewAnswer,
+  overviewFacts,
+  overviewNeedsRender,
+  overviewStatusText,
+  overviewRequest,
   functionsPage,
   functionsRequest,
   functionsScrollFor,
