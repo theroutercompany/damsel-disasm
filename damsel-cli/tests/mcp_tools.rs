@@ -1323,3 +1323,102 @@ fn analyze_over_byte_bound_still_succeeds() {
     assert_eq!(structured(&analyzed)["truncated"], true);
     assert!(structured(&analyzed)["facts"].as_u64().unwrap_or(0) > 0);
 }
+
+/// What `damsel query --format json <project> <args>` prints, parsed.
+fn cli_query(project: &Path, args: &[&str]) -> Value {
+    let output = std::process::Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .args(["query", "--format", "json"])
+        .args(args)
+        .arg("--")
+        .arg(project)
+        .output()
+        .expect("run query");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("query JSON")
+}
+
+#[test]
+fn damsel_query_lists_callees_depth_and_node_bound_with_the_cli_bounds() {
+    let dir = smoke_dir("query-callees");
+    let (_target, project) = analyze_fixture(&dir, "elf-x86_64-sample", "chain");
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // The schema names the three fields and the bounds of the CLI.
+    let schemas = session.tool_schemas();
+    let (_, schema) = schemas
+        .iter()
+        .find(|(name, _)| name == "damsel_query")
+        .expect("damsel_query");
+    let properties = &schema["properties"];
+    assert_eq!(properties["callees_of"]["type"], "string", "{schema:#}");
+    assert_eq!(properties["depth"]["type"], "integer", "{schema:#}");
+    assert_eq!(properties["depth"]["minimum"], 1, "{schema:#}");
+    assert_eq!(properties["depth"]["maximum"], 32, "{schema:#}");
+    assert_eq!(properties["max_nodes"]["type"], "integer", "{schema:#}");
+    assert_eq!(properties["max_nodes"]["minimum"], 1, "{schema:#}");
+    assert_eq!(properties["max_nodes"]["maximum"], 1_000_000, "{schema:#}");
+    for field in ["callees_of", "depth", "max_nodes"] {
+        assert!(
+            properties[field]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{field} is described: {schema:#}"
+        );
+    }
+
+    // A call with each returns the answer of the CLI.
+    let path = project.display().to_string();
+    let cases: Vec<(Value, Vec<&str>)> = vec![
+        (
+            serde_json::json!({ "project": path, "callees_of": "sample_main" }),
+            vec!["--callees-of", "sample_main"],
+        ),
+        (
+            serde_json::json!({ "project": path, "callees_of": "_start", "depth": 3 }),
+            vec!["--callees-of", "_start", "--depth", "3"],
+        ),
+        (
+            serde_json::json!({ "project": path, "callers_of": "add_bias", "depth": 3 }),
+            vec!["--callers-of", "add_bias", "--depth", "3"],
+        ),
+        (
+            serde_json::json!({
+                "project": path, "callees_of": "_start", "depth": 3, "max_nodes": 2
+            }),
+            vec!["--callees-of", "_start", "--depth", "3", "--max-nodes", "2"],
+        ),
+    ];
+    for (arguments, args) in cases {
+        let response = session.call_tool("damsel_query", arguments.clone());
+        assert!(!tool_failed(&response), "{arguments}: {response:#}");
+        assert_eq!(
+            structured(&response),
+            &cli_query(&project, &args),
+            "{arguments}"
+        );
+    }
+    let cut = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": 3, "max_nodes": 2 }),
+    );
+    assert_eq!(structured(&cut)["truncated"], true, "{cut:#}");
+
+    // The bounds of the CLI are the bounds of the tool.
+    for arguments in [
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": 0 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": 33 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "max_nodes": 0 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "max_nodes": 1_000_001 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": "2" }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "callers_of": "_start" }),
+        serde_json::json!({ "project": path, "from": "_start", "depth": 2 }),
+    ] {
+        let response = session.call_tool("damsel_query", arguments.clone());
+        assert!(tool_failed(&response), "{arguments}: {response:#}");
+    }
+}

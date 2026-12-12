@@ -1714,3 +1714,128 @@ fn summary_markdown_does_not_touch_the_index() {
     let plain = project.json(Mode::Bogus, "summary", &["--function", "_leaf"]);
     assert_eq!(plain.error()["code"], "invalid_args", "{plain:?}");
 }
+
+// ---------------------------------------------------------------------
+// A name target is its address
+// ---------------------------------------------------------------------
+
+/// A function given by name prints the bytes of the same function given by
+/// address, in every command that takes a target, in text and in JSON, with
+/// the index (default and `require`) and without it, after a rename.
+#[test]
+fn a_name_target_prints_the_bytes_of_its_address() {
+    let project = loops();
+    let renamed = project.text(
+        Mode::Default,
+        "annotate",
+        &["--function", "_mid", "--rename", "renamed_mid"],
+    );
+    assert_eq!(renamed.code, Some(0), "{renamed:?}");
+    let targets = [
+        ("_leaf", LEAF),
+        ("renamed_mid", MID),
+        ("_rec", REC),
+        ("_ping", PING),
+        ("_top", TOP),
+        ("_outer", OUTER),
+    ];
+    for (name, at) in targets {
+        let address = format!("{:#x}", address_of(at));
+        let commands: Vec<(Vec<&str>, Vec<&str>)> = vec![
+            (
+                vec!["query", "--callers-of", name],
+                vec!["query", "--callers-of", &address],
+            ),
+            (
+                vec!["query", "--callees-of", name, "--depth", "4"],
+                vec!["query", "--callees-of", &address, "--depth", "4"],
+            ),
+            (
+                vec!["query", "--callers-of", name, "--depth", "3"],
+                vec!["query", "--callers-of", &address, "--depth", "3"],
+            ),
+            (
+                vec!["callgraph", "--root", name, "--depth", "5"],
+                vec!["callgraph", "--root", &address, "--depth", "5"],
+            ),
+            (
+                vec!["callgraph", "--root", name, "--direction", "callers"],
+                vec!["callgraph", "--root", &address, "--direction", "callers"],
+            ),
+            (
+                vec!["summary", "--function", name],
+                vec!["summary", "--function", &address],
+            ),
+        ];
+        for (by_name, by_address) in commands {
+            for json in [false, true] {
+                for mode in Mode::ALL {
+                    let run = |args: &[&str]| {
+                        let (command, rest) = args.split_first().expect("command");
+                        if json {
+                            project.json(mode, command, rest)
+                        } else {
+                            project.text(mode, command, rest)
+                        }
+                    };
+                    let named = run(&by_name);
+                    let addressed = run(&by_address);
+                    named.ok();
+                    assert_eq!(named, addressed, "{by_name:?} json={json} {mode:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An unknown name and an ambiguous one are the same errors, with the same
+/// suggestions and candidates, from the index and from the facts.
+#[test]
+fn a_name_target_fails_the_same_way_with_and_without_the_index() {
+    let project = loops();
+    for function in ["_pong", "_rec"] {
+        let renamed = project.text(
+            Mode::Default,
+            "annotate",
+            &["--function", function, "--rename", "twin"],
+        );
+        assert_eq!(renamed.code, Some(0), "{renamed:?}");
+    }
+    let commands: [&[&str]; 3] = [
+        &["query", "--callers-of"],
+        &["query", "--callees-of"],
+        &["callgraph", "--root"],
+    ];
+    for command in commands {
+        for (target, code) in [
+            ("_pin", "function_not_found"),
+            ("twin", "ambiguous_function"),
+            ("zzzzzz", "function_not_found"),
+        ] {
+            let mut args = command.to_vec();
+            args.push(target);
+            let (name, rest) = args.split_first().expect("command");
+            let mut answers = Vec::new();
+            for mode in Mode::ALL {
+                answers.push(project.json(mode, name, rest));
+            }
+            assert_eq!(answers[0].error()["code"], code, "{args:?}: {:?}", answers[0]);
+            assert_eq!(answers[0], answers[1], "{args:?}");
+            assert_eq!(answers[2], answers[1], "{args:?}");
+        }
+    }
+    let near = project.json(Mode::Default, "query", &["--callers-of", "_pin"]);
+    assert!(
+        near.error()["details"]
+            .as_str()
+            .is_some_and(|details| details.contains("_ping")),
+        "{near:?}"
+    );
+    let summary: Vec<Run> = Mode::ALL
+        .iter()
+        .map(|mode| project.json(*mode, "summary", &["--function", "twin"]))
+        .collect();
+    assert_ne!(summary[0].code, Some(0), "{:?}", summary[0]);
+    assert_eq!(summary[0], summary[1]);
+    assert_eq!(summary[2], summary[1]);
+}
