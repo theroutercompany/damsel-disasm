@@ -98,6 +98,17 @@ pub struct Sample {
     pub frames: u16,
 }
 
+/// Different events kept apart; the samples of the rest are counted
+/// together under [`OTHER_EVENTS`].
+pub const EVENTS_KEPT: usize = 64;
+
+/// Bytes of an event name kept. A name is cut at a character boundary.
+pub const EVENT_NAME_BYTES: usize = 128;
+
+/// The name of the entry that counts the samples of every event past
+/// [`EVENTS_KEPT`].
+pub const OTHER_EVENTS: &str = "(other events)";
+
 /// How many samples an event has in the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventCount {
@@ -111,6 +122,11 @@ pub struct Profile {
     /// Events in order of first appearance; only the first has samples
     /// in [`Profile::samples`].
     pub events: Vec<EventCount>,
+    /// More than [`EVENTS_KEPT`] different events were named: the last
+    /// entry of [`Profile::events`] counts the samples of the rest.
+    pub events_limited: bool,
+    /// Event names cut to [`EVENT_NAME_BYTES`].
+    pub event_names_cut: u64,
     /// Paths of the files frames are in.
     pub modules: Vec<String>,
     pub samples: Vec<Sample>,
@@ -218,11 +234,13 @@ struct Header<'a> {
 }
 
 /// `comm pid/tid time: period event:` and what follows. The command
-/// name can hold spaces and digits, so the first place where the four
-/// fields that follow it fit is the one.
+/// name can hold spaces, digits and anything that looks like the four
+/// fields, so the place taken is the last one where they fit and what
+/// follows is nothing or a frame: a name cannot come after the event.
+/// A line where no place qualifies is not a header.
 fn header(line: &str) -> Option<Header<'_>> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    for at in 0..tokens.len().saturating_sub(3) {
+    for at in (0..tokens.len().saturating_sub(3)).rev() {
         let Some((pid, tid)) = tokens[at].split_once('/') else {
             continue;
         };
@@ -239,12 +257,19 @@ fn header(line: &str) -> Option<Header<'_>> {
             continue;
         };
         let end = tokens[at + 3].as_ptr() as usize - line.as_ptr() as usize + tokens[at + 3].len();
+        let rest = line[end..].trim();
+        if !rest.is_empty() && parse_frame(rest).is_none() {
+            continue;
+        }
+        let (Ok(pid), Ok(tid)) = (u32::try_from(pid), u32::try_from(tid)) else {
+            continue;
+        };
         return Some(Header {
-            pid: u32::try_from(pid).ok()?,
-            tid: u32::try_from(tid).ok()?,
+            pid,
+            tid,
             time_us: time,
             event,
-            rest: line[end..].trim(),
+            rest,
         });
     }
     None
@@ -325,6 +350,42 @@ impl Reader {
                 .unknown_examples
                 .push(line.chars().take(EXAMPLE_CHARS).collect());
         }
+    }
+
+    /// The place of `name` in [`Profile::events`]: its own entry, or the
+    /// last one when [`EVENTS_KEPT`] others are there already.
+    fn event_place(&mut self, name: &str) -> usize {
+        let mut end = name.len().min(EVENT_NAME_BYTES);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let name_cut = end < name.len();
+        let name = &name[..end];
+        let events = &mut self.profile.events;
+        if let Some(at) = events
+            .iter()
+            .take(EVENTS_KEPT)
+            .position(|event| event.name == name)
+        {
+            return at;
+        }
+        if events.len() < EVENTS_KEPT {
+            self.profile.event_names_cut += u64::from(name_cut);
+            events.push(EventCount {
+                name: name.to_string(),
+                samples: 0,
+            });
+            return events.len() - 1;
+        }
+        // Past the limit: one entry for all the rest.
+        self.profile.events_limited = true;
+        if events.len() == EVENTS_KEPT {
+            events.push(EventCount {
+                name: OTHER_EVENTS.to_string(),
+                samples: 0,
+            });
+        }
+        events.len() - 1
     }
 
     fn add_frame(&mut self, text: &str) -> bool {
@@ -421,21 +482,7 @@ pub fn parse_script(mut input: impl BufRead, limits: PerfLimits) -> std::io::Res
         match header(line) {
             Some(header) => {
                 reader.chain_cut = false;
-                let at = match reader
-                    .profile
-                    .events
-                    .iter()
-                    .position(|event| event.name == header.event)
-                {
-                    Some(at) => at,
-                    None => {
-                        reader.profile.events.push(EventCount {
-                            name: header.event.to_string(),
-                            samples: 0,
-                        });
-                        reader.profile.events.len() - 1
-                    }
-                };
+                let at = reader.event_place(header.event);
                 reader.profile.events[at].samples += 1;
                 if at != 0 {
                     reader.open = false;
@@ -465,7 +512,13 @@ pub fn parse_script(mut input: impl BufRead, limits: PerfLimits) -> std::io::Res
                     }
                 }
             }
-            None => reader.unknown(line),
+            None => {
+                // Whatever follows a line that is not a frame is not the
+                // rest of the sample before it.
+                reader.open = false;
+                reader.skipping_other_event = false;
+                reader.unknown(line);
+            }
         }
     }
     let profile = &mut reader.profile;

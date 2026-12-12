@@ -483,7 +483,9 @@ fn a_caller_is_looked_up_at_its_call_not_at_the_return_address() {
     let report = heat(&profile, &mut files(&[("/work/noret", noret_image())]));
     assert!(report.samples > 50, "{}", report.samples);
     let spin = function(&report, "spin");
-    assert_eq!(spin.self_samples, report.samples);
+    // One sample of the run was in the kernel, called from `spin`.
+    assert_eq!(spin.total_samples, report.samples);
+    assert!(spin.self_samples + 1 >= report.samples, "{spin:?}");
     let caller = function(&report, "caller");
     assert_eq!(caller.total_samples, report.samples);
     assert_eq!(caller.self_samples, 0);

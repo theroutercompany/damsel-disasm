@@ -220,7 +220,8 @@ struct Builder<'p, 'l, 's> {
     cache: HashMap<(u32, u64), PlacedKey>,
     names_cut: u64,
     function_limit_hit: bool,
-    project_failures: Vec<String>,
+    /// How many times the project failed, and the first message.
+    project_failures: (u64, Option<String>),
 }
 
 #[derive(Clone, Copy)]
@@ -348,7 +349,10 @@ impl Builder<'_, '_, '_> {
                     }
                     Ok(None) => return PlacedKey::NoFunction,
                     Err(error) => {
-                        self.project_failures.push(error);
+                        self.project_failures.0 += 1;
+                        self.project_failures
+                            .1
+                            .get_or_insert_with(|| cut(&error, 300).0);
                         return PlacedKey::NoFunction;
                     }
                 }
@@ -419,7 +423,7 @@ pub fn build_heat(
         cache: HashMap::new(),
         names_cut: 0,
         function_limit_hit: false,
-        project_failures: Vec::new(),
+        project_failures: (0, None),
     };
     let mut unplaced: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut threads: HashMap<u32, u64> = HashMap::new();
@@ -431,10 +435,25 @@ pub fn build_heat(
         first_time = first_time.min(sample.time_us);
         last_time = last_time.max(sample.time_us);
         chain.clear();
+        // The first frame of user space is where the thread was; the
+        // ones after it are return addresses (kernel frames before it are
+        // not a call chain of the program).
+        let mut in_user_space = false;
         for (position, frame) in profile.frames_of(sample).iter().enumerate() {
+            // A return address is the byte after the call, which is the
+            // first byte of the next function when the call is the last
+            // instruction of its function (a call that does not return).
+            // The call is in the byte before, as perf, gdb and libunwind
+            // look it up. The function is reported at its own start.
+            let lookup = if in_user_space && frame.kind == FrameKind::File && frame.offset > 0 {
+                frame.offset - 1
+            } else {
+                frame.offset
+            };
+            in_user_space |= frame.kind != FrameKind::Kernel;
             let placed = match kind_reason(frame.kind) {
                 Some(reason) => PlacedKey::Unplaced(reason),
-                None => builder.place(frame.module as usize, frame.offset),
+                None => builder.place(frame.module as usize, lookup),
             };
             if position == 0 {
                 match placed {
@@ -626,11 +645,23 @@ pub fn build_heat(
             limits.name_bytes
         ));
     }
-    if !project_failures.is_empty() {
+    if let (count, Some(first)) = &project_failures {
         notes.push(format!(
-            "a project failed {} times when asked for a function; the samples are counted without one (first: {})",
-            project_failures.len(),
-            project_failures[0]
+            "a project failed {count} times when asked for a function; the samples are counted without one (first: {first})"
+        ));
+    }
+    if profile.events_limited {
+        notes.push(format!(
+            "more than {} different events were named: the samples of the others are counted together as `{}`",
+            crate::perf::EVENTS_KEPT,
+            crate::perf::OTHER_EVENTS
+        ));
+    }
+    if profile.event_names_cut > 0 {
+        notes.push(format!(
+            "{} event names were cut to {} bytes",
+            profile.event_names_cut,
+            crate::perf::EVENT_NAME_BYTES
         ));
     }
 

@@ -5,7 +5,7 @@
 //! `perf script`), and the runs themselves with their limits. The text
 //! `perf script` prints is read by [`crate::perf`].
 //!
-//! The run is `perf record -q -e cpu-clock -F HZ [-g] -o DATA -- PROGRAM
+//! The run is `perf record -q -N -e cpu-clock -F HZ [-g] -o DATA -- PROGRAM
 //! ARGS`. The software clock (`cpu-clock`) is used because hardware
 //! counters are absent in most virtual machines and in many containers;
 //! it samples in user space and in the kernel for a program of this
@@ -171,7 +171,9 @@ pub fn record_arguments(
     call_graph: CallGraph,
     program: &[OsString],
 ) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = ["record", "-q", "-e", "cpu-clock", "-F"]
+    // `-N`: perf copies every binary it profiles into `~/.debug` unless
+    // told not to; a profile of a program must not fill that cache.
+    let mut arguments: Vec<OsString> = ["record", "-q", "-N", "-e", "cpu-clock", "-F"]
         .iter()
         .map(Into::into)
         .collect();
@@ -209,11 +211,81 @@ pub struct Recorded {
     pub stopped_by_time: bool,
 }
 
+/// How long the program has, after perf was interrupted, to end on the
+/// signal perf sends it, and how long perf then has to write its file
+/// once the program is gone.
+const TERM_GRACE: Duration = Duration::from_secs(10);
+const FINISH_GRACE: Duration = Duration::from_secs(5);
+
+/// A process as it was when it was looked at: a process number is
+/// reused, the start time is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Process {
+    pid: u32,
+    started: u64,
+}
+
+/// `(parent, start time)` of `pid` from `/proc/<pid>/stat`.
+fn stat_of(pid: u32) -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name is in parentheses and can hold anything; what follows the
+    // last `)` is state, parent, ... start time (the 20th of them).
+    let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+}
+
+/// The children of `parent`, every thread's list in `/proc`.
+fn children_of(parent: u32) -> Vec<Process> {
+    let mut found = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
+        return found;
+    };
+    for task in tasks.flatten() {
+        let Ok(list) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for pid in list.split_whitespace().filter_map(|pid| pid.parse().ok()) {
+            if let Some((_, started)) = stat_of(pid) {
+                let process = Process { pid, started };
+                if !found.contains(&process) {
+                    found.push(process);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Kill the children of `parent` seen so far or now, each one only if it
+/// is still the process that was seen and still a child of `parent`. The
+/// check and the signal are two steps: a process that ended and whose
+/// number was reused in between is the risk, and the start time and the
+/// parent make it a matter of microseconds rather than of a whole
+/// grace period.
+fn kill_children(parent: u32, seen: &mut Vec<Process>) {
+    for process in children_of(parent) {
+        if !seen.contains(&process) {
+            seen.push(process);
+        }
+    }
+    for process in seen.iter() {
+        if stat_of(process.pid) == Some((parent, process.started)) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &process.pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// Run `perf record` with `arguments`. The program it starts keeps the
 /// standard input and error of this process, and `stdout` for its
 /// output. After `seconds`, or when `stop` says so, perf is sent an
-/// interrupt, which makes it write what it has (and stop the program);
-/// ten seconds later it is killed.
+/// interrupt, which makes it send the program a termination signal and
+/// write what it has. A program that does not end on that signal is
+/// killed ten seconds later, perf's other children with it, and perf
+/// is given five seconds to finish its file before it is killed too.
 pub fn run_record(
     tool: &PerfTool,
     arguments: &[OsString],
@@ -231,6 +303,8 @@ pub fn run_record(
         .map_err(|error| PerfError::ToolFailed(format!("`perf` could not run: {error}")))?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut interrupted_at: Option<Instant> = None;
+    let mut children_killed_at: Option<Instant> = None;
+    let mut seen: Vec<Process> = Vec::new();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -247,8 +321,9 @@ pub fn run_record(
             }
         }
         let now = Instant::now();
-        match interrupted_at {
-            None if now >= deadline || stop() => {
+        match (interrupted_at, children_killed_at) {
+            (None, _) if now >= deadline || stop() => {
+                seen = children_of(child.id());
                 // `kill` is the tool for a signal that is not a kill: this
                 // crate has no unsafe code and no libc.
                 let sent = Command::new("kill")
@@ -262,7 +337,11 @@ pub fn run_record(
                 }
                 interrupted_at = Some(now);
             }
-            Some(at) if now.duration_since(at) > Duration::from_secs(10) => {
+            (Some(at), None) if now.duration_since(at) > TERM_GRACE => {
+                kill_children(child.id(), &mut seen);
+                children_killed_at = Some(now);
+            }
+            (Some(_), Some(at)) if now.duration_since(at) > FINISH_GRACE => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(Recorded {
@@ -297,9 +376,46 @@ pub fn read_profile(
     limits: PerfLimits,
     seconds: u64,
 ) -> Result<ScriptRun, PerfError> {
+    read_profile_from(tool, data, data, Stdio::null(), limits, seconds)
+}
+
+/// How a file given as standard input is named to `perf script -i`.
+const STDIN_PATH: &str = "/proc/self/fd/0";
+
+/// Like [`read_profile`] for a file that is already open: perf is given
+/// the file as its standard input and reads it through
+/// `/proc/self/fd/0`, so that the file perf reads is the one that was
+/// checked and not whatever the path names a moment later. `shown` is
+/// the path in messages.
+pub fn read_profile_file(
+    tool: &PerfTool,
+    file: std::fs::File,
+    shown: &Path,
+    limits: PerfLimits,
+    seconds: u64,
+) -> Result<ScriptRun, PerfError> {
+    read_profile_from(
+        tool,
+        Path::new(STDIN_PATH),
+        shown,
+        Stdio::from(file),
+        limits,
+        seconds,
+    )
+}
+
+/// `data` is what perf is told to read, `shown` what messages call it.
+fn read_profile_from(
+    tool: &PerfTool,
+    data: &Path,
+    shown: &Path,
+    stdin: Stdio,
+    limits: PerfLimits,
+    seconds: u64,
+) -> Result<ScriptRun, PerfError> {
     let mut child = Command::new(&tool.path)
         .args(script_arguments(data, limits.frames_per_sample))
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -344,7 +460,7 @@ pub fn read_profile(
         Ok(Ok(profile)) => profile,
         Ok(Err(error)) => {
             return Err(PerfError::Unreadable {
-                path: data.display().to_string(),
+                path: shown.display().to_string(),
                 detail: format!("`perf script` output could not be read: {error}"),
             });
         }
@@ -362,13 +478,18 @@ pub fn read_profile(
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .take(5)
-        .map(|line| line.chars().take(300).collect())
+        .map(|line| {
+            line.replace(STDIN_PATH, &shown.display().to_string())
+                .chars()
+                .take(300)
+                .collect()
+        })
         .collect();
     // A reading that stopped at a limit killed perf on purpose.
     let failed = profile.stopped.is_none() && status.is_ok_and(|status| !status.success());
     if failed && profile.samples.is_empty() {
         return Err(PerfError::NoData {
-            path: data.display().to_string(),
+            path: shown.display().to_string(),
             detail: messages
                 .first()
                 .cloned()

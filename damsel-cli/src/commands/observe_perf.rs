@@ -17,7 +17,7 @@ use damsel_observe::heat::{
 use damsel_observe::perf::{PerfLimits, Profile};
 use damsel_observe::perf_run::{
     CallGraph, PerfError, PerfTool, TESTED_VERSIONS, find_perf, is_perf_data, open_input,
-    read_profile, record_arguments, run_record, tool_at,
+    read_profile, read_profile_file, record_arguments, run_record, tool_at,
 };
 use damsel_observe::{KernelSettings, ProjectUse};
 use serde::Serialize;
@@ -104,7 +104,9 @@ fn data_dir(keep: Option<&Path>) -> Result<DataDir, CliRunError> {
             .create(keep)
             .map_err(|error| unwritable(keep, error))?;
         // Data of an earlier run would be read as this one's.
-        if keep.join("perf.data").exists() {
+        // `symlink_metadata`: a dangling link is not "not there", perf
+        // would write through it.
+        if std::fs::symlink_metadata(keep.join("perf.data")).is_ok() {
             return Err(CliRunError::command(
                 "perf_unwritable",
                 format!(
@@ -137,9 +139,20 @@ static SIGNALLED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 mod signals {
     use super::SIGNALLED;
+    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
     const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+    /// The actions that were in place before `take`, for the signals it
+    /// changed.
+    struct Earlier(Vec<(libc::c_int, libc::sigaction)>);
+
+    // SAFETY: a `sigaction` is plain data (a handler address, a mask and
+    // flags); it is only passed back to `sigaction`.
+    unsafe impl Send for Earlier {}
+
+    static EARLIER: Mutex<Earlier> = Mutex::new(Earlier(Vec::new()));
 
     extern "C" fn on_signal(_: libc::c_int) {
         SIGNALLED.store(true, Ordering::SeqCst);
@@ -147,27 +160,46 @@ mod signals {
 
     /// Take the signals that end a run: the program is stopped and the
     /// profile of what ran is shown. Handlers, not `SIG_IGN`: an ignored
-    /// signal stays ignored in the programs started from here.
+    /// signal stays ignored in the programs started from here. A signal
+    /// that was ignored when the command started (`nohup`, a shell's
+    /// background job) is left ignored, and the others get their earlier
+    /// action back in `release`.
     pub(super) fn take() {
         SIGNALLED.store(false, Ordering::SeqCst);
+        let mut earlier = EARLIER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        earlier.0.clear();
         for signal in SIGNALS {
-            // SAFETY: a zeroed `sigaction` with a handler that stores
-            // into an atomic, and no flags.
+            // SAFETY: `sigaction` with a null new action reads the action
+            // in place; the zeroed one has a handler that stores into an
+            // atomic, and no flags.
             unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                    || old.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = on_signal as *const () as usize;
                 libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(signal, &action, std::ptr::null_mut());
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) == 0 {
+                    earlier.0.push((signal, old));
+                }
             }
         }
     }
 
-    /// Give the signals back their default action.
+    /// Give the signals taken their earlier action back.
     pub(super) fn release() {
-        for signal in SIGNALS {
-            // SAFETY: restores the default action of a signal.
+        let mut earlier = EARLIER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (signal, old) in earlier.0.drain(..) {
+            // SAFETY: restores an action that `sigaction` returned.
             unsafe {
-                libc::signal(signal, libc::SIG_DFL);
+                libc::sigaction(signal, &old, std::ptr::null_mut());
             }
         }
     }
@@ -177,6 +209,48 @@ mod signals {
 mod signals {
     pub(super) fn take() {}
     pub(super) fn release() {}
+}
+
+/// Why `program` cannot have been started, when it cannot: a path that
+/// is not there or is not an executable file, or a name that no
+/// directory of `PATH` has. Used only to say so after perf failed; it
+/// decides nothing.
+#[cfg(not(unix))]
+fn why_not_started(_program: &std::ffi::OsStr) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn why_not_started(program: &std::ffi::OsStr) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if program.as_bytes().contains(&b'/') {
+        let path = Path::new(program);
+        return match std::fs::metadata(path) {
+            Err(error) => Some(error.to_string()),
+            Ok(_) if !executable(path) => Some("it is not an executable file".to_string()),
+            Ok(_) => None,
+        };
+    }
+    let found = std::env::var_os("PATH")
+        .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| executable(&dir.join(program))));
+    (!found).then(|| "no directory of PATH has it".to_string())
+}
+
+fn not_started(program: &[OsString], why: &str) -> CliRunError {
+    CliRunError::command(
+        "tool_failed",
+        format!(
+            "the program `{}` did not start: {why}",
+            program
+                .first()
+                .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+        ),
+    )
 }
 
 /// The perf to use: the one named, or the one this machine has.
@@ -364,7 +438,9 @@ fn import(
     if is_data {
         let tool = perf_tool(request.perf)?;
         (info.tool_path, info.tool_version, info.tool_tested) = tool_info(&tool);
-        let run = read_profile(&tool, path, limits, request.max_seconds.max(60))
+        // Perf reads the file that was opened and checked, not the path
+        // again.
+        let run = read_profile_file(&tool, file, path, limits, request.max_seconds.max(60))
             .map_err(map_perf_error)?;
         return Ok((run.profile, run.messages, info));
     }
@@ -431,6 +507,9 @@ fn run(
     signals::release();
     let recorded = recorded.map_err(map_perf_error)?;
     if !data.is_file() {
+        if let Some(why) = request.program.first().and_then(|p| why_not_started(p)) {
+            return Err(not_started(request.program, &why));
+        }
         let paranoid = KernelSettings::read().perf_event_paranoid;
         return Err(CliRunError::command(
             "tool_failed",
@@ -448,8 +527,16 @@ fn run(
             ),
         ));
     }
-    let run =
-        read_profile(&tool, &data, limits, request.max_seconds.max(60)).map_err(map_perf_error)?;
+    let run = match read_profile(&tool, &data, limits, request.max_seconds.max(60)) {
+        Ok(run) => run,
+        Err(error) => {
+            // perf writes an empty file for a program it could not start.
+            if let Some(why) = request.program.first().and_then(|p| why_not_started(p)) {
+                return Err(not_started(request.program, &why));
+            }
+            return Err(map_perf_error(error));
+        }
+    };
     let (tool_path, tool_version, tool_tested) = tool_info(&tool);
     let info = RunInfo {
         mode: "run",
@@ -641,6 +728,7 @@ fn function_line(report: &HeatReport, function: &HeatFunction) -> String {
 fn module_line(module: &HeatModule) -> String {
     let mut line = format!("{}  {}", module.path, module.state);
     match (module.functions_known, module.known_from) {
+        (Some(0), Some("symbols")) => line.push_str("  no symbols to know functions from"),
         (Some(known), Some(from)) => {
             line.push_str(&format!(
                 "  {} of {known} functions sampled",
