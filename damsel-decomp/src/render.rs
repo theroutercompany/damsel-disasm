@@ -1118,6 +1118,9 @@ fn render_terminator(
             ),
             Vec::new(),
         ),
+        IrTerminator::Trap if ends_at_noreturn_call(function, block_id) => {
+            ("// does not return".to_string(), Vec::new())
+        }
         IrTerminator::Trap => ("trap;".to_string(), Vec::new()),
         IrTerminator::WindowEnd => (String::new(), Vec::new()),
         IrTerminator::Unknown { mnemonic } => (
@@ -1125,6 +1128,22 @@ fn render_terminator(
             vec!["unresolved terminator".to_string()],
         ),
     }
+}
+
+/// Whether the block's `Trap` is the end of the path at a call to a
+/// function that never returns, not a trap instruction: the last
+/// statement is a call at the site the terminator was made at.
+fn ends_at_noreturn_call(function: &IrFunction, block_id: usize) -> bool {
+    function
+        .blocks
+        .iter()
+        .find(|block| block.id == block_id)
+        .is_some_and(|block| {
+            matches!(
+                (block.statements.last(), block.terminator_site),
+                (Some(IrStatement::Call { site, .. }), Some(end)) if *site == end
+            )
+        })
 }
 
 /// SAILR-style condition recovery: a conditional branch renders the

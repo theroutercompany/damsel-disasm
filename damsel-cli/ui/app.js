@@ -184,6 +184,7 @@ const elements = !inPage ? {} : {
   paletteStatus: document.getElementById("palette-status"),
   paletteButton: document.getElementById("palette-button"),
   copyMenu: document.getElementById("copy-menu"),
+  exportMenu: document.getElementById("export-menu"),
   filterInput: document.getElementById("filter-input"),
   filterCount: document.getElementById("filter-count"),
   filterName: document.getElementById("filter-name"),
@@ -834,6 +835,7 @@ async function showLoadedImage(payload, file) {
 
 // Drops the loaded image, after the server behind the page changed.
 function forgetImage() {
+  abortExport();
   state.file = null;
   state.openedPath = null;
   showOpenError("");
@@ -876,6 +878,7 @@ function forgetImage() {
 // Takes an upload answer, or the same data restored after a reload, as the
 // loaded image.
 function adoptImage(image) {
+  abortExport();
   // A file that came by path keeps its path; the field shows it, and an
   // error told for the file before is gone.
   state.openedPath = typeof image.path === "string" && image.path !== "" ? image.path : null;
@@ -5111,6 +5114,22 @@ const SHORTCUTS = [
     run: () => copySelected("permalink"),
   },
   {
+    action: "copy-function-listing",
+    match: [{ key: "c" }, { key: "f" }],
+    title: "Copy the function as text",
+    description: "Copy the listing of the function of the selected row as text",
+    available: needsRow,
+    run: () => exportListing("copy-text"),
+  },
+  {
+    action: "export-function-listing",
+    match: [{ key: "c" }, { key: "e" }],
+    title: "Export function listing...",
+    description: "Export the listing of the function: copy as text, copy as Markdown or download",
+    available: needsRow,
+    run: () => showExportMenu(),
+  },
+  {
     action: "graph",
     match: [{ key: "f" }],
     title: "Show the graph of the function",
@@ -5271,6 +5290,190 @@ function copyText(kind, instruction, { bytes = null, permalink = "", architectur
     default:
       return null;
   }
+}
+
+// --- Export of a function's listing (#510).
+
+// The most instructions an export holds. A function above it is refused: the
+// text would be a very large string in the page.
+const LISTING_LIMIT = 20000;
+// How many instructions one request of the export asks for (the server's
+// own bound for one answer).
+const LISTING_PAGE = 4096;
+
+// Text as a line of the export shows it: the page's escapes for control and
+// invisible characters, so that a name or comment of the binary or of the
+// user never writes a raw control byte.
+function listingText(value) {
+  return stringDisplay(String(value ?? "")) ?? "";
+}
+
+// The name of the downloaded file: `<file>-<function>.s`, anything outside
+// letters, digits, dot, dash and underscore written as an underscore.
+function listingFileName(file, name) {
+  const safe = (value) =>
+    String(value ?? "")
+      .replace(/[^A-Za-z0-9._-]/g, "_")
+      .replace(/^\.+/, "")
+      .slice(0, 50);
+  const parts = [safe(file), safe(name)].filter((part) => part !== "");
+  return `${parts.length === 0 ? "listing" : parts.join("-")}.s`;
+}
+
+// The lines the listing shows above a row: its names with a colon, the
+// names a rename replaced, the comments (one line each) and the tags.
+function listingLabelLines(row, notes, functionStarts) {
+  const address = formatAddress(row?.address);
+  const lines = labelLines(
+    row?.labels,
+    notes instanceof Map ? notes.get(address) : undefined,
+    functionStarts instanceof Set && functionStarts.has(address),
+    address,
+  );
+  if (lines === null) {
+    return [];
+  }
+  const out = lines.names.map((name) => `${listingText(name)}:`);
+  for (const name of lines.replaced) {
+    out.push(`; was: ${listingText(name)}`);
+  }
+  for (const comment of lines.comments) {
+    for (const line of String(comment).split(/\r\n|\n|\r/)) {
+      out.push(`; ${listingText(line)}`.trimEnd());
+    }
+  }
+  for (const tag of lines.tags) {
+    out.push(`; tag: ${listingText(tag)}`);
+  }
+  return out;
+}
+
+function listingTooLarge(name) {
+  return `${name} has more than ${LISTING_LIMIT.toLocaleString("en-US")} instructions: too many to export as text. Nothing was built.`;
+}
+
+// The text of a function's listing: a header, then for each row the names
+// and comments above it and one line of address, bytes and instruction text,
+// the columns aligned. `rows` are the rows of the disassembly route;
+// `notes` (a Map by address) and `functionStarts` (a Set of addresses) are
+// the project's, or null. `format` "markdown" wraps the text in a fenced
+// block that no backtick inside can close. Answers `{ ok: true, text, count }`
+// or `{ ok: false, message }`, the latter when there is nothing to export or
+// more than LISTING_LIMIT instructions.
+function formatListing({
+  file = "",
+  architecture = "",
+  name = "",
+  rows = null,
+  notes = null,
+  functionStarts = null,
+  format = "text",
+} = {}) {
+  const shownName = listingText(name) || "the selected range";
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { ok: false, message: `There are no instructions to export for ${shownName}.` };
+  }
+  if (rows.length > LISTING_LIMIT) {
+    return { ok: false, message: listingTooLarge(shownName) };
+  }
+  const bytesOf = (row) =>
+    typeof row?.bytes === "string" && /^[0-9a-fA-F]+$/.test(row.bytes) ? row.bytes.toLowerCase() : "";
+  const addresses = rows.map((row) => formatAddress(row?.address));
+  const addressWidth = Math.max(...addresses.map((address) => address.length));
+  const anyBytes = rows.some((row) => bytesOf(row) !== "");
+  const bytesWidth = Math.max(2, ...rows.map((row) => bytesOf(row).length));
+  const lines = [
+    `; file: ${listingText(file)}`,
+    `; architecture: ${listingText(architecture)}`,
+    `; function: ${listingText(name || shownName)} (${rows.length} instruction${rows.length === 1 ? "" : "s"})`,
+    "",
+  ];
+  rows.forEach((row, at) => {
+    lines.push(...listingLabelLines(row, notes, functionStarts));
+    const columns = [addresses[at].padEnd(addressWidth)];
+    if (anyBytes) {
+      columns.push((bytesOf(row) || "--").padEnd(bytesWidth));
+    }
+    columns.push(listingText(row?.rendered));
+    lines.push(columns.join("  ").trimEnd());
+  });
+  if (format === "markdown") {
+    const longest = Math.max(0, ...(lines.join("\n").match(/`+/g) ?? []).map((run) => run.length));
+    const fence = "`".repeat(Math.max(3, longest + 1));
+    return { ok: true, count: rows.length, text: [`${fence}asm`, ...lines, fence].join("\n") };
+  }
+  return { ok: true, count: rows.length, text: `${lines.join("\n")}\n` };
+}
+
+// Where the function that holds row `index` starts and, as far as the page
+// knows, ends: `{ name, start, end }` with `end` null when nothing the page
+// has marks it. In a project the next function ends it; else the next row
+// that has a label; the end of the section ends it in any case. Null when the row is in no function.
+function listingExtent(instructions, index, sections, functions, notes) {
+  const where = whereAmI(instructions, index, sections, functions, notes);
+  if (where === null || where.start === null) {
+    return null;
+  }
+  const start = BigInt(where.start);
+  let end = null;
+  // Set when `end` is only the end of the section, a bound, not a place the
+  // page knows the function to end: a label further on still ends it.
+  let capOnly = false;
+  if (Array.isArray(functions)) {
+    const next = functions.find((entry) => BigInt(entry.address) > start);
+    end = next === undefined ? null : next.address;
+  } else {
+    const next = instructions.find((row, at) => {
+      const address = addressBigInt(formatAddress(row?.address));
+      return at > index && address !== null && address > start && rowHasLabel(row);
+    });
+    end = next === undefined ? null : formatAddress(next.address);
+  }
+  // The section ends it, if nothing earlier does: after it come stubs or data.
+  const holder = (Array.isArray(sections) ? sections : []).find((section) => {
+    const from = addressBigInt(formatAddress(section?.address));
+    const size = addressBigInt(formatAddress(section?.size));
+    return from !== null && size !== null && start >= from && start < from + size;
+  });
+  if (holder) {
+    const sectionEnd =
+      addressBigInt(formatAddress(holder.address)) + addressBigInt(formatAddress(holder.size));
+    if (end === null || sectionEnd < BigInt(end)) {
+      end = `0x${sectionEnd.toString(16)}`;
+      capOnly = !Array.isArray(functions);
+    }
+  }
+  return { name: where.name, start: where.start, end, capOnly };
+}
+
+function rowHasLabel(row) {
+  return Array.isArray(row?.labels) && row.labels.some((label) => typeof label === "string" && label !== "");
+}
+
+// The rows of `rows` from the one at `start` up to, not including, `end`;
+// with no end, or an end that is only a cap (`capOnly`), up to the next row
+// that has a label after the first.
+function trimListing(rows, start, end, capOnly = false) {
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  const from = addressBigInt(start);
+  const to = end === null || end === undefined ? null : addressBigInt(end);
+  const out = [];
+  for (const row of rows) {
+    const address = addressBigInt(formatAddress(row?.address));
+    if (address === null || (from !== null && address < from)) {
+      continue;
+    }
+    if (to !== null && address >= to) {
+      break;
+    }
+    if ((to === null || capOnly) && out.length > 0 && rowHasLabel(row)) {
+      break;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 // A hex route answer with its `rows` of 16 bytes: {address, hex, ascii}.
@@ -5537,6 +5740,23 @@ function installEventHandlers() {
   document.addEventListener("click", (event) => {
     if (!elements.copyMenu.hidden && !elements.copyMenu.contains(event.target)) {
       elements.copyMenu.hidden = true;
+    }
+  });
+  for (const [mode, label] of EXPORT_MODES) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "copy-menu-item";
+    item.setAttribute("role", "menuitem");
+    item.textContent = label;
+    item.addEventListener("click", () => {
+      elements.exportMenu.hidden = true;
+      exportListing(mode);
+    });
+    elements.exportMenu.append(item);
+  }
+  document.addEventListener("click", (event) => {
+    if (!elements.exportMenu.hidden && !elements.exportMenu.contains(event.target)) {
+      elements.exportMenu.hidden = true;
     }
   });
   suggest.symbol = createSuggestBox({
@@ -12785,7 +13005,7 @@ function cancelLayers() {
     help: !elements.shortcutOverlay.hidden,
     goto: !elements.gotoOverlay.hidden,
     note: !elements.noteOverlay.hidden,
-    copy: !elements.copyMenu.hidden,
+    copy: !elements.copyMenu.hidden || !elements.exportMenu.hidden || exportBox.request !== null,
     settings: !elements.settingsPopover.hidden,
     preview: preview.anchor !== null,
     highlight: state.highlight !== null,
@@ -12825,6 +13045,8 @@ function cancelLayers() {
   closeGoto();
   closeNote();
   elements.copyMenu.hidden = true;
+  elements.exportMenu.hidden = true;
+  abortExport();
   closeSettings();
   hidePreview();
   minimapEndDrag();
@@ -12880,6 +13102,194 @@ async function copySelected(kind) {
   try {
     await window.navigator.clipboard.writeText(text);
     setBanner(`Copied the ${COPY_LABELS[kind]}.`, "info");
+  } catch (error) {
+    setBanner("The browser did not allow writing to the clipboard.");
+  }
+}
+
+// What the export menu offers, in order.
+const EXPORT_MODES = [
+  ["copy-text", "Copy as text"],
+  ["copy-markdown", "Copy as Markdown"],
+  ["download", "Download as .s"],
+];
+
+// The export in flight, if any: one at a time, a new one aborts the old.
+const exportBox = { request: null };
+
+// Stops the export in flight and clears the "Reading…" banner it left.
+function abortExport() {
+  const request = exportBox.request;
+  if (request !== null) {
+    exportBox.request = null;
+    request.abort();
+    setBanner("");
+  }
+}
+
+// Whether an export that started on `started` still belongs to the loaded
+// image: a file opened in between makes its rows another file's.
+function exportIsCurrent(started, now) {
+  return (
+    typeof started?.imageId === "string" && started.imageId !== "" && now?.imageId === started.imageId
+  );
+}
+
+function showExportMenu() {
+  hidePreview();
+  elements.copyMenu.hidden = true;
+  elements.exportMenu.hidden = false;
+  const { width, height } = elements.exportMenu.getBoundingClientRect();
+  elements.exportMenu.style.left = `${Math.max(0, (window.innerWidth - width) / 2)}px`;
+  elements.exportMenu.style.top = `${Math.max(0, window.innerHeight / 3 - height / 2)}px`;
+  elements.exportMenu.querySelector("button")?.focus();
+}
+
+// The rows of a function from the disassembly route, `to` its end when the
+// page knows it, else until a label ends it. The server answers a page at a
+// time; the next starts where the last ended. Null if the server does not
+// answer or the request was aborted; `{ rows, over }` otherwise, `over` set
+// when there are more than LISTING_LIMIT of them.
+async function fetchListingRows(extent, signal) {
+  let from = extent.start;
+  let rows = [];
+  for (let page = 0; page < Math.ceil(LISTING_LIMIT / LISTING_PAGE) + 2; page += 1) {
+    const window =
+      extent.end === null ? { limit: String(LISTING_PAGE) } : { to: extent.end };
+    const response = await apiFetch(`/api/images/${state.imageId}/disasm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target: { kind: "address", value: from },
+        window,
+        options: { includeAnnotations: true, includeValueFlow: false, includeAnalysis: false },
+      }),
+      signal,
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json();
+    const got = Array.isArray(payload?.instructions) ? payload.instructions : [];
+    rows = rows.concat(got);
+    const trimmed = trimListing(rows, extent.start, extent.end, extent.capOnly === true);
+    const next = normalAddress(payload?.end_address);
+    const finished =
+      got.length === 0 ||
+      next === null ||
+      next === from ||
+      trimmed.length < rows.length ||
+      (extent.end !== null && BigInt(next) >= BigInt(extent.end));
+    if (trimmed.length > LISTING_LIMIT) {
+      return { rows: trimmed, over: true };
+    }
+    if (finished) {
+      return { rows: trimmed, over: false };
+    }
+    from = next;
+  }
+  return { rows: trimListing(rows, extent.start, extent.end, extent.capOnly === true), over: true };
+}
+
+// Saves `text` as a file through a temporary link; the page is not left.
+function downloadText(fileName, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  link.hidden = true;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+// `c f`, and the export menu: the listing of the function of the selected
+// row as text or Markdown, copied or downloaded. With no function known, the
+// rows the page shows are the listing.
+async function exportListing(mode) {
+  const instructions = state.disasm?.instructions;
+  if (!state.imageId || !Array.isArray(instructions) || instructions.length === 0) {
+    setBanner("Select a row to export from.", "info");
+    return;
+  }
+  const extent = listingExtent(
+    instructions,
+    state.selectedInstructionIndex,
+    state.sections,
+    projectShown() ? state.functions : null,
+    state.notes,
+  );
+  const first = formatAddress(instructions[0]?.address);
+  const last = formatAddress(instructions[instructions.length - 1]?.address);
+  const name = extent?.name ?? `${first}-${last}`;
+  abortExport();
+  const started = {
+    imageId: state.imageId,
+    fileName: state.fileName,
+    architecture: state.architecture,
+  };
+  const controller = new AbortController();
+  exportBox.request = controller;
+  setBanner(`Reading the listing of ${stringDisplay(name)}…`, "info");
+  let rows = instructions;
+  try {
+    if (extent !== null) {
+      const answer = await fetchListingRows(extent, controller.signal);
+      if (controller.signal.aborted || !exportIsCurrent(started, state)) {
+        return;
+      }
+      if (answer === null) {
+        setBanner("The server did not return the function's listing.");
+        return;
+      }
+      rows = answer.rows;
+      if (answer.over) {
+        setBanner(listingTooLarge(listingText(name)));
+        return;
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted && exportIsCurrent(started, state)) {
+      setBanner("The server did not return the function's listing.");
+    }
+    return;
+  } finally {
+    if (exportBox.request === controller) {
+      exportBox.request = null;
+    }
+  }
+  if (controller.signal.aborted || !exportIsCurrent(started, state)) {
+    return;
+  }
+  const inProject = projectShown();
+  const result = formatListing({
+    file: started.fileName ?? "",
+    architecture: started.architecture ?? "",
+    name,
+    rows,
+    notes: inProject ? state.notes : null,
+    functionStarts: inProject ? new Set(state.functions.map((entry) => entry.address)) : null,
+    format: mode === "copy-markdown" ? "markdown" : "text",
+  });
+  if (!result.ok) {
+    setBanner(result.message, "info");
+    return;
+  }
+  if (mode === "download") {
+    downloadText(listingFileName(started.fileName, name), result.text);
+    setBanner(`Downloaded ${result.count} instructions of ${stringDisplay(name)}.`, "info");
+    return;
+  }
+  try {
+    await window.navigator.clipboard.writeText(result.text);
+    if (!exportIsCurrent(started, state)) {
+      return;
+    }
+    setBanner(
+      `Copied ${result.count} instructions of ${stringDisplay(name)} as ${mode === "copy-markdown" ? "Markdown" : "text"}.`,
+      "info",
+    );
   } catch (error) {
     setBanner("The browser did not allow writing to the clipboard.");
   }
@@ -14486,6 +14896,12 @@ export {
   parseGoto,
   ADDRESS_MODES,
   COPY_KINDS,
+  LISTING_LIMIT,
+  formatListing,
+  exportIsCurrent,
+  listingExtent,
+  listingFileName,
+  trimListing,
   DEFAULT_SETTINGS,
   FILTER_LIMIT,
   FONT_SIZES,
