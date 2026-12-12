@@ -40,6 +40,7 @@ public final class WorkbenchStore: ObservableObject {
             refreshFindMatches()
             scheduleFollowSelection()
             scheduleCallsSync()
+            scheduleFunctionSummarySync()
         }
     }
     @Published public private(set) var pseudocode: PseudocodeResponse?
@@ -54,7 +55,17 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var statusText = "Awaiting local binary"
     /// Progress of the running upload or decode, nil when idle (MAC-F23).
     @Published public private(set) var operationProgress: OperationProgress?
-    @Published public private(set) var bannerMessage: String?
+    @Published public private(set) var bannerMessage: String? {
+        didSet {
+            // The offer belongs to the message that was set with it.
+            if bannerOffersReopen {
+                bannerOffersReopen = false
+            }
+        }
+    }
+    /// True while the banner says that the file changed on disk and
+    /// offers `reopenFile` (#519).
+    @Published public private(set) var bannerOffersReopen = false
 
     @Published public var targetKind: TargetKind = .section {
         didSet {
@@ -144,6 +155,7 @@ public final class WorkbenchStore: ObservableObject {
             if selectedInstructionAddress != oldValue {
                 scheduleFollowSelection()
                 scheduleCallsSync()
+                scheduleFunctionSummarySync()
             }
         }
     }
@@ -163,6 +175,7 @@ public final class WorkbenchStore: ObservableObject {
         didSet {
             // The list can tell the function of the selection.
             scheduleCallsSync()
+            scheduleFunctionSummarySync()
         }
     }
     /// True when the server may have more functions than the list shows.
@@ -197,6 +210,23 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var projectStringClass: String?
     /// The string that was gone to or listed the references of last.
     @Published public private(set) var selectedProjectStringAddress: UInt64?
+    // MARK: Project search state (issue 489)
+    /// The text of the field of the Search list. A pause after the last
+    /// key, the server is asked for the text, see `ProjectSearchList`.
+    @Published public var projectSearchText = "" {
+        didSet {
+            if projectSearchText != oldValue {
+                scheduleProjectSearch()
+            }
+        }
+    }
+    /// The hits of the last answer, best first.
+    @Published public private(set) var projectSearchHits: [ProjectSearchHit] = []
+    /// How many names the last answer matched, nil before an answer.
+    @Published public private(set) var projectSearchTotal: Int?
+    /// True when the project has more names than one search reads.
+    @Published public private(set) var projectSearchTruncated = false
+    @Published public private(set) var projectSearchLoad: ProjectSearchLoad = .idle
     // MARK: Calls panel state (issue 402)
     /// True while the Calls panel shows in the inspector.
     @Published public private(set) var showsCallsPanel = false
@@ -209,6 +239,9 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var callers = ProjectCalls()
     /// The functions the function calls.
     @Published public private(set) var callees = ProjectCalls()
+    /// What the Function section of the inspector shows (issue 518): the
+    /// summary of the function that holds the selected instruction.
+    @Published public private(set) var functionSummary = ProjectFunctionSummaryState()
     /// The renames and the comments of the open project, by the start
     /// address of their function (MAC-F14). They are read with the
     /// project and again after each edit.
@@ -235,10 +268,25 @@ public final class WorkbenchStore: ObservableObject {
     /// Counts the requests for the first page of the Functions list. An
     /// answer for an older request is dropped.
     private var projectFunctionsGeneration = 0
+    /// True while a step to the next or the previous function waits for
+    /// the server or for the jump it asked for (MAC-F30). A step asked
+    /// for in that time is dropped.
+    private var isSteppingFunction = false
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
     private var projectStringsRequestID = 0
+    /// Counts the texts of the Search list, and the images and projects
+    /// that were shown. An answer for an older count is dropped
+    /// (issue 489).
+    private var projectSearchRequestID = 0
+    /// The pause and the request of the newest text of the Search list.
+    private(set) var projectSearchTask: Task<Void, Never>?
+    /// Waits for the typing to rest before the text is asked for. A test
+    /// puts a wait in its place that it ends itself.
+    var projectSearchDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: ProjectSearchList.delayNanoseconds)
+    }
     /// Counts the requests for the first page of each direction of the
     /// Calls panel, and the functions, images and projects that were
     /// shown. An answer for an older count is dropped (issue 402).
@@ -253,6 +301,22 @@ public final class WorkbenchStore: ObservableObject {
     /// Calls panel. A test puts a wait in its place that it ends itself.
     var callsSyncDelay: @MainActor @Sendable () async -> Void = {
         _ = try? await Task.sleep(nanoseconds: ProjectCallList.syncDelayNanoseconds)
+    }
+    /// Counts the requests for a summary, and the functions, images and
+    /// projects that were shown. An answer for an older count is dropped
+    /// (issue 518).
+    private var functionSummaryRequestID = 0
+    /// The selected instruction that the Function section was last
+    /// checked for. Nil while no function is shown.
+    private var functionSummarySelection: UInt64?
+    /// The check of the Function section against the selection, after
+    /// the newest change of the selection.
+    private(set) var functionSummarySyncTask: Task<Void, Never>?
+    /// Waits for the selection to rest before the scheduled check of the
+    /// Function section. A test puts a wait in its place that it ends
+    /// itself.
+    var functionSummarySyncDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: FunctionSummaryList.syncDelayNanoseconds)
     }
     /// Counts the project opens. A newer open ends an older one that
     /// still waits for its server.
@@ -843,6 +907,14 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled("Load a local binary first.")
             }
             return .enabled
+        case .reloadFile:
+            guard selectedFileURL != nil else {
+                return .disabled("Load a local binary first.")
+            }
+            guard !isBusy else {
+                return .disabled("Wait for the current Damsel operation to finish.")
+            }
+            return .enabled
         case .runDisassembly, .refreshDisassembly:
             guard loadedImage != nil else {
                 return .disabled("Load a Mach-O or ELF binary before disassembling.")
@@ -983,6 +1055,14 @@ public final class WorkbenchStore: ObservableObject {
             return referenceStepAvailability(.next)
         case .previousReference:
             return referenceStepAvailability(.previous)
+        case .nextFunction, .previousFunction:
+            guard project != nil else {
+                return .disabled(FunctionStep.needsProjectReason)
+            }
+            guard functionStepOrigin != nil else {
+                return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
         case .followSelection:
             return .enabled
         case .graphSuccessorBlock, .graphPredecessorBlock, .graphNextBlockInLayer, .graphPreviousBlockInLayer,
@@ -992,6 +1072,8 @@ public final class WorkbenchStore: ObservableObject {
             return stringsCommandAvailability(commandID)
         case .showCallers, .showCallees:
             return callsCommandAvailability()
+        case .searchNames:
+            return project == nil ? .disabled(ProjectSearchList.needsProjectReason) : .enabled
         }
     }
 
@@ -2173,6 +2255,8 @@ public final class WorkbenchStore: ObservableObject {
             await refreshProjectFunctionRow(at: address, in: context)
             // The Calls panel lists functions by name.
             await reloadCallsAfterRename()
+            // The summary names the function.
+            await reloadFunctionSummaryAfterRename(of: address)
         }
     }
 
@@ -2243,6 +2327,69 @@ public final class WorkbenchStore: ObservableObject {
             return nil
         }
         return await projectFunction(holding: instruction.address)
+    }
+
+    // MARK: - Next and previous function (MAC-F30)
+
+    /// The address a step to a neighbouring function starts from: the
+    /// selected instruction, else the first row of the listing.
+    private var functionStepOrigin: UInt64? {
+        selectedInstruction?.address ?? disassembly?.instructions.first?.address
+    }
+
+    /// Goes to the next or the previous function of the open project.
+    /// Next goes to the function that starts after the selected
+    /// instruction (the first row of the listing without a selection).
+    /// Previous goes to the last function that starts before it, which
+    /// from inside a function is the start of that function. The server
+    /// is asked, because the Functions list holds only the pages and the
+    /// filter it shows. A row of the listing is selected in place and any
+    /// other address takes the jump path, which decodes it and records
+    /// the place it left. Returns false when there is no such function,
+    /// the request failed, the selection moved while it waited, or the
+    /// jump did not happen. Without such a function the banner says so.
+    @discardableResult
+    public func selectFunction(_ direction: FindDirection) async -> Bool {
+        guard !isSteppingFunction, let origin = functionStepOrigin else {
+            return false
+        }
+        isSteppingFunction = true
+        defer { isSteppingFunction = false }
+        guard let context = await annotationContextStartingServer() else {
+            return false
+        }
+        let target: ProjectFunction?
+        do {
+            target = try await FunctionStep.find(direction, from: origin) { query in
+                try await context.client.projectFunctions(projectId: context.projectId, query: query)
+            }
+        } catch {
+            return annotationRequestFailed(error, in: context)
+        }
+        guard isCurrent(context), functionStepOrigin == origin else {
+            return false
+        }
+        guard let target else {
+            bannerMessage = direction == .next ? FunctionStep.noNextMessage : FunctionStep.noPreviousMessage
+            return false
+        }
+        return await jumpReportingResult(to: target.address)
+    }
+
+    /// The name of the function that holds the selected instruction, for
+    /// the subtitle of the window. The Functions list gives the current
+    /// name, a rename included, else the listing gives its symbol. A
+    /// function without either is `sub_` and its start. Nil when the
+    /// listing, its analysis and the Functions list tell no function.
+    public var currentFunctionName: String? {
+        guard let function = selectionFunction else {
+            return nil
+        }
+        return FunctionStep.displayName(
+            start: function.start,
+            listedName: projectFunctions.first { $0.address == function.start }?.name,
+            symbol: function.symbol
+        )
     }
 
     /// The text Edit Comment starts with: the comments of the function
@@ -3097,7 +3244,7 @@ public final class WorkbenchStore: ObservableObject {
             guard latestSurfaceRequests[surface] == requestID, loadedImage?.imageId == imageId else {
                 return
             }
-            bannerMessage = error.localizedDescription
+            showImageRequestFailure(error)
         }
     }
 
@@ -3160,10 +3307,72 @@ public final class WorkbenchStore: ObservableObject {
             guard requestID == disassemblyRequestID, loadedImage?.imageId == imageId else {
                 return false
             }
-            bannerMessage = error.localizedDescription
+            showImageRequestFailure(error)
             statusText = "Decode failed"
             return false
         }
+    }
+
+    /// Shows why a request for the loaded image failed. When the answer
+    /// is `409 file_changed` and the image is a file opened by its path,
+    /// the banner says so and offers Reopen.
+    private func showImageRequestFailure(_ error: Error) {
+        guard (error as? DamselClientError)?.isFileChanged == true, selectedFileURL != nil else {
+            bannerMessage = error.localizedDescription
+            return
+        }
+        bannerMessage = Self.fileChangedMessage
+        bannerOffersReopen = true
+    }
+
+    private static let fileChangedMessage = "The file changed on disk."
+
+    /// Opens the file of the loaded image again, through the open path
+    /// of Open Binary, for a file that changed on disk (#519). The
+    /// address or section that the listing showed is decoded again in
+    /// the new image; when it does not map there, the first listing of
+    /// the open stays and nothing is said about it. A file that is gone
+    /// shows the error of the open. Returns true when the file is open
+    /// again and nothing newer replaced it.
+    @discardableResult
+    public func reopenFile() async -> Bool {
+        guard let url = selectedFileURL, project == nil else {
+            return false
+        }
+        let route = lastDisassemblyRequest
+        let loads = loadRequestID
+        await loadFile(url)
+        guard loadRequestID == loads + 1,
+              selectedFileURL == url,
+              bannerMessage == nil,
+              disassembly != nil
+        else {
+            return false
+        }
+        guard let route else {
+            return true
+        }
+        let shown = lastDisassemblyRequest
+        if shown?.target == route.target, shown?.window == route.window {
+            // The first listing of the open is that place.
+            return true
+        }
+        let limit = route.window.limit.flatMap(AddressValue.init(text:)).map { String($0.rawValue) } ?? ""
+        let decodesBefore = disassemblyRequestID
+        let decoded = await decodeRoute(
+            route.target,
+            limitText: limit,
+            fromText: route.window.from ?? "",
+            toText: route.window.to ?? "",
+            bytesText: route.window.bytes ?? ""
+        )
+        if !decoded, disassemblyRequestID == decodesBefore + 1, !bannerOffersReopen {
+            // The place is not in the new file: its first listing stays.
+            // A file_changed answer keeps its banner and offer.
+            bannerMessage = nil
+            statusText = resultSubtitle
+        }
+        return loadRequestID == loads + 1
     }
 
     public func fetchSymbolSuggestions() async {
@@ -4361,6 +4570,10 @@ public final class WorkbenchStore: ObservableObject {
         resetProjectStrings()
         // The calls belong to the project that was shown.
         resetProjectCalls()
+        // So does the summary of the function.
+        resetFunctionSummary()
+        // So does the search.
+        resetProjectSearch()
         targetKind = .section
         selectedSection = upload.defaultSection ?? upload.sections.first?.name ?? ""
         symbolText = ""
@@ -5389,5 +5602,248 @@ extension WorkbenchStore {
         callsFunctionStart = function
         callsSelectionAddress = selection
         await loadCalls(callsDirection)
+    }
+}
+
+// MARK: - Function section (issue 518)
+
+@MainActor
+extension WorkbenchStore {
+    /// Starts the check of the section against the selection, after a
+    /// short wait. A newer call ends a check that still waits, so a burst
+    /// of changes asks once. A check that loads is not ended: it runs on,
+    /// and an answer for a function that the selection has left is
+    /// dropped. Nothing runs without an open project.
+    fileprivate func scheduleFunctionSummarySync() {
+        guard project != nil else {
+            return
+        }
+        functionSummarySyncTask?.cancel()
+        let delay = functionSummarySyncDelay
+        functionSummarySyncTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            let check = Task { @MainActor in
+                await self.syncFunctionSummary()
+            }
+            await check.value
+        }
+    }
+
+    /// Makes the section belong to the function of the selection. Another
+    /// function empties it and asks for that function. The same function
+    /// is asked for once: a refusal stays until Try Again. Nothing is
+    /// asked without an open project or a function.
+    public func syncFunctionSummary() async {
+        guard project != nil, let start = selectionFunction?.start else {
+            // A name filter hides the Functions list from the selection.
+            // The summary stays only when that is all that changed: the
+            // same instruction is selected and a filter is listed.
+            let onlyTheFilterHides = project != nil
+                && listedFunctionsNameFilter != nil
+                && selectedInstructionAddress != nil
+                && selectedInstructionAddress == functionSummarySelection
+            if functionSummary.function != nil && !onlyTheFilterHides {
+                resetFunctionSummary()
+            }
+            return
+        }
+        if start != functionSummary.function {
+            resetFunctionSummary()
+            functionSummary.function = start
+        }
+        functionSummarySelection = selectedInstructionAddress
+        guard functionSummary.load == .idle else {
+            return
+        }
+        await loadFunctionSummary()
+    }
+
+    /// Asks again for the function of the section after a refusal.
+    public func retryFunctionSummary() async {
+        guard functionSummary.function != nil else {
+            return
+        }
+        await loadFunctionSummary()
+    }
+
+    /// True while an answer of `requestID` for `function` of the project
+    /// `projectID` still belongs to the section.
+    private func functionSummaryAnswerIsCurrent(
+        requestID: Int,
+        project projectID: String,
+        function: UInt64
+    ) -> Bool {
+        functionSummaryRequestID == requestID
+            && project?.id == projectID
+            && functionSummary.function == function
+    }
+
+    /// Asks the server for the summary of the function of the section.
+    /// An answer that arrives after a newer request, or after another
+    /// function, project or binary was shown, is dropped. A refusal shows
+    /// the message of the server in the section.
+    private func loadFunctionSummary() async {
+        guard let opened = project, let function = functionSummary.function else {
+            return
+        }
+        functionSummaryRequestID += 1
+        let requestID = functionSummaryRequestID
+        var fresh = ProjectFunctionSummaryState()
+        fresh.function = function
+        fresh.load = .loading
+        functionSummary = fresh
+        guard let client else {
+            functionSummary.load = .failed(FunctionSummaryList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectSummary(projectId: opened.id, function: function)
+            guard functionSummaryAnswerIsCurrent(requestID: requestID, project: opened.id, function: function) else {
+                return
+            }
+            functionSummary.summary = answer
+            functionSummary.load = .loaded
+        } catch {
+            guard functionSummaryAnswerIsCurrent(requestID: requestID, project: opened.id, function: function) else {
+                return
+            }
+            functionSummary.load = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Empties the section for another function, image or project. An
+    /// answer that is still on its way is dropped.
+    fileprivate func resetFunctionSummary() {
+        functionSummaryRequestID += 1
+        functionSummary = ProjectFunctionSummaryState()
+        functionSummarySelection = nil
+    }
+
+    /// Asks again after a rename of the function of the section, its undo
+    /// or its redo: the summary holds the name.
+    fileprivate func reloadFunctionSummaryAfterRename(of address: UInt64) async {
+        guard functionSummary.function == address else {
+            return
+        }
+        await loadFunctionSummary()
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+@MainActor
+extension WorkbenchStore {
+    /// Shows the Search list and asks its field to take the focus, also
+    /// when the list already shows. The server is asked when a text is
+    /// typed.
+    public func showSearch() async {
+        projectNavigator = .search
+        NotificationCenter.default.post(name: .damselFocusProjectSearchCommand, object: nil)
+    }
+
+    /// Starts the request for the typed text, after a short wait. A newer
+    /// text ends the wait and drops the answer of an older one. A text
+    /// without a character, or no open project, empties the list and asks
+    /// nothing.
+    fileprivate func scheduleProjectSearch() {
+        projectSearchTask?.cancel()
+        projectSearchTask = nil
+        projectSearchRequestID += 1
+        let requestID = projectSearchRequestID
+        guard let text = ProjectSearchList.searchText(projectSearchText), project != nil else {
+            clearProjectSearchAnswer()
+            return
+        }
+        projectSearchLoad = .loading
+        let delay = projectSearchDelay
+        projectSearchTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            await self.loadProjectSearch(text, requestID: requestID)
+        }
+    }
+
+    /// Asks the server for `text` and lists the answer in place of the
+    /// rows of the last one. An answer that arrives after a newer text, or
+    /// after another project or binary was shown, is dropped. A refusal
+    /// shows the message of the server in the list.
+    private func loadProjectSearch(_ text: String, requestID: Int) async {
+        guard let opened = project else {
+            return
+        }
+        await bootstrap()
+        guard requestID == projectSearchRequestID, project?.id == opened.id else {
+            return
+        }
+        guard let client else {
+            clearProjectSearchAnswer()
+            projectSearchLoad = .failed(ProjectSearchList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectSearch(
+                projectId: opened.id,
+                query: ProjectSearchList.query(text: text)
+            )
+            guard requestID == projectSearchRequestID, project?.id == opened.id else {
+                return
+            }
+            projectSearchHits = answer.results
+            projectSearchTotal = answer.total
+            projectSearchTruncated = answer.truncated
+            projectSearchLoad = .loaded
+        } catch {
+            guard requestID == projectSearchRequestID, project?.id == opened.id else {
+                return
+            }
+            clearProjectSearchAnswer()
+            projectSearchLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    private func clearProjectSearchAnswer() {
+        projectSearchHits = []
+        projectSearchTotal = nil
+        projectSearchTruncated = false
+        projectSearchLoad = .idle
+    }
+
+    /// What a click or Return on a row does: goes to the hit on the jump
+    /// path, so Back returns. A function goes to its address. A symbol has
+    /// no address in the answer and is decoded by its name, as a symbol of
+    /// the palette is. An import has no address in this binary: it is not
+    /// opened, with no request and no banner. Returns false when the jump
+    /// did not happen.
+    @discardableResult
+    public func openProjectSearchHit(_ hit: ProjectSearchHit) async -> Bool {
+        if hit.kind == "import" {
+            return false
+        }
+        if let address = hit.address {
+            return await jumpReportingResult(to: address)
+        }
+        return await jumpToSymbol(hit.name)
+    }
+
+    /// Empties the Search list for another image or project. An answer
+    /// that is still on its way is dropped. The list that was chosen
+    /// stays.
+    fileprivate func resetProjectSearch() {
+        projectSearchTask?.cancel()
+        projectSearchTask = nil
+        projectSearchRequestID += 1
+        clearProjectSearchAnswer()
+        projectSearchText = ""
     }
 }

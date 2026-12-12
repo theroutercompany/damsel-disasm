@@ -43,6 +43,11 @@ protocol WorkbenchAPIClient: AnyObject {
     /// with an offset, and the function, segment and section that hold it
     /// (issue 432).
     func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution
+    /// What the analysis found in the function that starts at `function`
+    /// (issue 518).
+    func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary
+    /// The names of a project that a text matches, best first (issue 489).
+    func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse
 }
 
 extension WorkbenchAPIClient {
@@ -125,6 +130,16 @@ extension WorkbenchAPIClient {
     }
 }
 
+// MARK: - Function summary (issue 518)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no summary route refuses, as for the calls
+    /// route above.
+    func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary {
+        throw DamselClientError.invalidResponse
+    }
+}
+
 // MARK: - Go to a name or an offset (issue 432)
 
 extension WorkbenchAPIClient {
@@ -164,6 +179,17 @@ extension DamselClientError {
     }
 }
 
+extension DamselClientError {
+    /// Whether the server answered `409 file_changed`: the file of an
+    /// image that was opened by its path changed on disk, or is gone.
+    var isFileChanged: Bool {
+        guard case let .httpStatus(status, error) = self else {
+            return false
+        }
+        return status == 409 && error?.code == "file_changed"
+    }
+}
+
 extension WorkbenchAPIClient {
     /// Opens `url` by its path when it is a local file, and uploads it
     /// when it is not, when the server has no open route (an older
@@ -183,6 +209,16 @@ extension WorkbenchAPIClient {
         }
         try await beforeUpload()
         return try await uploadImage(fileURL: url, onProgress: onProgress)
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no search route refuses, as for the resolve
+    /// route above.
+    func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse {
+        throw DamselClientError.invalidResponse
     }
 }
 
@@ -637,5 +673,51 @@ extension DamselAPIClient {
             items.append("after=\(AddressValue(after).requestString)")
         }
         return "api/projects/\(project)/callgraph?\(items.joined(separator: "&"))"
+    }
+}
+
+// MARK: - Function summary (issue 518)
+
+extension DamselAPIClient {
+    public func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary {
+        let url = try apiURL(Self.projectSummaryPath(projectId: projectId, function: function))
+        return try await send(URLRequest(url: url), as: ProjectFunctionSummaryResponse.self).summary
+    }
+
+    /// The path of the summary route, relative to the server URL. The
+    /// function is sent by its start address, because two functions can
+    /// have one name, and the route reads `0x` and hex digits as an
+    /// address.
+    static func projectSummaryPath(projectId: String, function: UInt64) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/summary/\(AddressValue(function).requestString)"
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension DamselAPIClient {
+    public func projectSearch(
+        projectId: String,
+        query: ProjectSearchQuery
+    ) async throws -> ProjectSearchResponse {
+        let url = try apiURL(Self.projectSearchPath(projectId: projectId, query: query))
+        return try await send(URLRequest(url: url), as: ProjectSearchResponse.self)
+    }
+
+    /// The path and the query of the search route, relative to the server
+    /// URL. The project id is one path segment, as on the functions
+    /// route. The text is encoded in full: a space, a `+` and a `/` are
+    /// escaped, and a letter that is not ASCII is sent as UTF-8, which the
+    /// fuzzy mode requires.
+    static func projectSearchPath(projectId: String, query: ProjectSearchQuery) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/search?mode=fuzzy&q=\(uriComponent(query.text))&limit=\(query.limit)"
     }
 }

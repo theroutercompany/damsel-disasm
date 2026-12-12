@@ -671,6 +671,30 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
                 &mut current.statements,
                 first_statement,
             );
+            // A call that never returns ends the path: the block closes
+            // with a trap and the bytes after it start a block of their
+            // own. The call statement stays, so it still renders.
+            if current.statements[first_statement..]
+                .iter()
+                .any(|statement| super::is_noreturn_call(statement, instruction))
+            {
+                let next = instruction.address.checked_add(instruction.size as u64);
+                current.terminator = IrTerminator::Trap;
+                current.terminator_site = Some(instruction.address);
+                blocks.push(std::mem::replace(
+                    &mut current,
+                    IrBlock {
+                        id: blocks.len() + 1,
+                        start_address: next.unwrap_or(instruction.address),
+                        statements: Vec::new(),
+                        terminator: IrTerminator::WindowEnd,
+                        terminator_site: None,
+                    },
+                ));
+                if next.is_none() {
+                    break;
+                }
+            }
             continue;
         }
         // Boundary instruction: close the block with a terminator.

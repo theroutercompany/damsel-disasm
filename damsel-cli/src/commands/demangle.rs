@@ -203,6 +203,21 @@ pub(crate) fn with_index_names<R>(f: impl FnOnce(&NameDisplay<'_>) -> R) -> R {
     })
 }
 
+/// The readable form of one name for an annotation patch of the index: a
+/// fresh [`IndexNames`] budget for that name alone.
+fn render_for_patch(name: &str) -> Option<String> {
+    IndexNames::new().render(name)
+}
+
+/// Lets every annotation change of this process keep an index with the
+/// CLI's readable names in step ([`nav::set_patch_display`]).
+pub(crate) fn register_patch_display() {
+    nav::set_patch_display(nav::PatchDisplay {
+        id: index_id(),
+        render: render_for_patch,
+    });
+}
+
 type StoreResult<T> = Result<T, damsel_project::StoreError>;
 
 /// [`nav::open_with`] for the index of the CLI: builds it, with readable C++
