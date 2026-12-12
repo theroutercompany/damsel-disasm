@@ -255,6 +255,7 @@ const elements = !inPage ? {} : {
   findInsnsList: document.getElementById("find-insns-list"),
   findInsnsMore: document.getElementById("find-insns-more"),
   findInsnsStop: document.getElementById("find-insns-stop"),
+  findInsnsProgress: document.getElementById("find-insns-progress"),
   functionsButton: document.getElementById("functions-button"),
   functionsPane: document.getElementById("functions-pane"),
   functionsClose: document.getElementById("functions-close"),
@@ -8008,7 +8009,7 @@ function findInstructionsWhere(match) {
 // The line over the list. A search the server cut short because it had
 // decoded as much as one request may is not an answer that there is no
 // more, and the line says so.
-function findInstructionsStatus({ shown, complete, stopped, failed = false }) {
+function findInstructionsStatus({ shown, complete, stopped, failed = false, progress = null }) {
   // A search that failed says so in the message: the line has no answer.
   if (failed) {
     return "";
@@ -8017,12 +8018,17 @@ function findInstructionsStatus({ shown, complete, stopped, failed = false }) {
   if (complete) {
     return shown === 0 ? "No instruction found." : `${matches}.`;
   }
+  // Where the search rests: how much of the code it has been through.
+  const figure =
+    progress === null || progress === undefined
+      ? ""
+      : ` (${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched)`;
   if (stopped === "budget") {
     return shown === 0
-      ? "No instruction found in the part searched. The server stops a search after a set amount of work; More goes on."
-      : `${matches} in the part searched. More may follow.`;
+      ? `No instruction found in the part searched${figure}. The server stops a search after a set amount of work; More goes on.`
+      : `${matches} in the part searched${figure}. More may follow.`;
   }
-  return `${matches} so far. More may follow.`;
+  return `${matches} so far${figure}. More may follow.`;
 }
 
 // The row a key moves to from row `at` of `count`: n and p step round like
@@ -8098,11 +8104,19 @@ function findInstructionsSize(bytes) {
   return `${bytes} bytes`;
 }
 
-// The status line of a search on its way.
-function findInstructionsSearching(progress) {
-  return progress === null
-    ? "Searching… Stop ends the search."
-    : `Searching… ${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} of code searched. Stop ends the search.`;
+// The status line of a search on its way. It is a live region and says the
+// same at every request, so that it is announced when the search starts and
+// not again with each request that goes on by itself; the progress is in
+// `findInstructionsProgressText`, in an element that is not live.
+function findInstructionsSearching() {
+  return "Searching\u2026 Stop ends the search.";
+}
+
+// The progress of a search on its way, or "" where it is not known.
+function findInstructionsProgressText(progress) {
+  return progress === null || progress === undefined
+    ? ""
+    : `${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} of code searched.`;
 }
 
 // Reads the answer of the route: `{ page, failure }`, the page or the
@@ -8168,12 +8182,12 @@ function populateFindInsnsSections() {
 // The status line, the message, the button and the list again. The rows
 // are the binary's: written as text, never as markup.
 function renderFindInstructions() {
-  elements.findInsnsStatus.textContent = findInsnsBox.loading
-    ? findInstructionsSearching(
-        findInsnsBox.query === null || findInsnsBox.next === null
-          ? null
-          : findInstructionsProgress(findInsnsBox.next, state.sections, findInsnsBox.query.section),
-      )
+  const progress =
+    findInsnsBox.query === null || findInsnsBox.next === null
+      ? null
+      : findInstructionsProgress(findInsnsBox.next, state.sections, findInsnsBox.query.section);
+  const status = findInsnsBox.loading
+    ? findInstructionsSearching()
     : findInsnsBox.query === null
       ? ""
       : findInstructionsStatus({
@@ -8181,7 +8195,13 @@ function renderFindInstructions() {
           complete: findInsnsBox.complete,
           stopped: findInsnsBox.stopped,
           failed: findInsnsBox.message !== "",
+          progress,
         });
+  // A live region is told only of a change.
+  if (elements.findInsnsStatus.textContent !== status) {
+    elements.findInsnsStatus.textContent = status;
+  }
+  elements.findInsnsProgress.textContent = findInsnsBox.loading ? findInstructionsProgressText(progress) : "";
   elements.findInsnsMessage.textContent = findInsnsBox.message;
   elements.findInsnsMessage.hidden = findInsnsBox.message === "";
   elements.findInsnsMore.hidden = findInsnsBox.complete;
@@ -16332,6 +16352,7 @@ export {
   findInstructionsContinues,
   findInstructionsProgress,
   findInstructionsSearching,
+  findInstructionsProgressText,
   readFindInstructionsResponse,
   FIND_INSTRUCTIONS_MAX_CONTINUATIONS,
   FIND_INSTRUCTIONS_HINT,

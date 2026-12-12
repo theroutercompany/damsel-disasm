@@ -18,9 +18,11 @@
 //!
 //! An x86 prefix is part of the decoder's mnemonic (`rep stosq`,
 //! `lock cmpxchg`), with a space in it. A query finds such an instruction by
-//! the whole mnemonic (`rep stosq`), by one word of it with no operand text
-//! (`rep`, `lock` and `stosq` each find it), and by its last word with the
-//! operands as for any other mnemonic (`stosq *`, `cmpxchg [rdi], rcx`).
+//! the whole mnemonic (`rep stosq`), by words of it in a row (`rep`, `lock`
+//! and `stosq` each find it; so does `lock add` find `xacquire lock add`),
+//! each word of the query whole against one word of the mnemonic (`rep *`
+//! is not `repne scasb`), and by its last word with the operands as for any
+//! other mnemonic (`stosq *`, `cmpxchg [rdi], rcx`).
 //!
 //! The text matched is the text of the listing: the mnemonic and
 //! [`DecodedInstruction::render`], from the decoder that the listing routes
@@ -106,9 +108,13 @@ pub(super) struct InstructionQuery {
     mnemonic: Glob,
     /// The operands with no whitespace; `None` for any operands.
     operands: Option<Glob>,
-    /// The whole query with no whitespace, for a mnemonic that has a space
-    /// in it (`rep stosb`).
-    whole: Glob,
+    /// The words of the query (the mnemonic and the whitespace-separated
+    /// pieces of the rest), for a mnemonic that has a space in it
+    /// (`rep stosb`): each is matched against one word of the mnemonic.
+    words: Vec<Glob>,
+    /// `tails[k]`: the words from `k` on with no whitespace, `None` where
+    /// there are none.
+    tails: Vec<Option<Glob>>,
 }
 
 fn without_whitespace(text: &str) -> String {
@@ -149,10 +155,21 @@ impl InstructionQuery {
             Some(at) => (&text[..at], without_whitespace(&text[at..])),
             None => (text, String::new()),
         };
+        let mut pieces: Vec<&str> = vec![mnemonic];
+        if let Some(at) = split {
+            pieces.extend(text[at..].split_whitespace());
+        }
+        let tails = (0..=pieces.len())
+            .map(|from| {
+                let tail: String = pieces[from.min(pieces.len())..].concat();
+                (!tail.is_empty()).then(|| Glob::new(&tail))
+            })
+            .collect();
         Ok(Self {
             mnemonic: Glob::new(mnemonic),
             operands: (!rest.is_empty()).then(|| Glob::new(&rest)),
-            whole: Glob::new(&without_whitespace(text)),
+            words: pieces.iter().map(|piece| Glob::new(piece)).collect(),
+            tails,
         })
     }
 
@@ -172,26 +189,33 @@ impl InstructionQuery {
             Some(operands) => operands.is_match(&without_whitespace(&shown())),
         };
         if instruction.mnemonic.contains(char::is_whitespace) {
-            // A prefix is part of the mnemonic (`rep stosq`): the query
-            // matches the whole text, the whole mnemonic, one word of the
-            // mnemonic when it has no operands, or the last word with the
-            // operands as usual.
-            let mnemonic = without_whitespace(&instruction.mnemonic);
-            let last = instruction
-                .mnemonic
-                .split_whitespace()
-                .next_back()
-                .unwrap_or_default();
-            return self
-                .whole
-                .is_match(&without_whitespace(&instruction.render()))
-                || self.whole.is_match(&mnemonic)
-                || (self.operands.is_none()
-                    && instruction
-                        .mnemonic
-                        .split_whitespace()
-                        .any(|word| self.mnemonic.is_match(word)))
-                || (self.mnemonic.is_match(last) && operands_match(&self.operands));
+            // A prefix is part of the mnemonic (`rep stosq`). The first `k`
+            // words of the query match `k` words in a row of the mnemonic,
+            // each one whole (`rep` is not `repne`); what the query has
+            // after them, with no whitespace, matches what the instruction
+            // has after them: the rest of the mnemonic and the operands.
+            // With nothing after them the query takes any rest.
+            let words: Vec<&str> = instruction.mnemonic.split_whitespace().collect();
+            let shown = without_whitespace(&shown());
+            for start in 0..words.len() {
+                for run in 1..=self.words.len().min(words.len() - start) {
+                    if !self.words[..run]
+                        .iter()
+                        .zip(&words[start..])
+                        .all(|(glob, word)| glob.is_match(word))
+                    {
+                        break;
+                    }
+                    let Some(tail) = &self.tails[run] else {
+                        return true;
+                    };
+                    let after: String = words[start + run..].concat() + &shown;
+                    if tail.is_match(&after) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
         self.mnemonic.is_match(&instruction.mnemonic) && operands_match(&self.operands)
     }
