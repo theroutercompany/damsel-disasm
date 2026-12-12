@@ -800,6 +800,20 @@ fn elf_name_may_resolve(
     }))
 }
 
+/// Whether `selector` names the function at `address` only as the part
+/// before `|` of a longer symbol name there.
+fn elf_name_is_cut(image: &damsel_elf::ElfImage, address: u64, selector: &str) -> bool {
+    let mut at = image
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.defined && symbol.address == address);
+    !at.clone().any(|symbol| symbol.name == selector)
+        && at.any(|symbol| {
+            symbol.name.len() > selector.len()
+                && symbol.name.split('|').next() == Some(selector)
+        })
+}
+
 fn handle_decompile_elf(
     project: PathBuf,
     selector: &str,
@@ -862,7 +876,13 @@ fn handle_decompile_elf(
             }
         },
         None => {
-            let by_name = index.named(selector)?.into_iter().next();
+            // A seed's name is its symbol's name up to the first `|`, so
+            // `weird` also names the seed of `weird|name`. Such a cut name
+            // gives way to a symbol whose whole name is the selector.
+            let by_name = index
+                .named(selector)?
+                .into_iter()
+                .find(|function| !elf_name_is_cut(&image, function.address, selector));
             let found = match by_name {
                 Some(function) => Some(function),
                 None => match image
