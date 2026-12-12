@@ -292,6 +292,24 @@ const elements = !inPage ? {} : {
   overviewMessage: document.getElementById("overview-message"),
   overviewRetry: document.getElementById("overview-retry"),
   overviewList: document.getElementById("overview-list"),
+  callPathButton: document.getElementById("call-path-button"),
+  callPathPane: document.getElementById("call-path-pane"),
+  callPathClose: document.getElementById("call-path-close"),
+  callPathForm: document.getElementById("call-path-form"),
+  callPathFrom: document.getElementById("call-path-from"),
+  callPathFromSuggest: document.getElementById("call-path-from-suggest"),
+  callPathFromSuggestions: document.getElementById("call-path-from-suggestions"),
+  callPathFromCount: document.getElementById("call-path-from-count"),
+  callPathAny: document.getElementById("call-path-any"),
+  callPathTo: document.getElementById("call-path-to"),
+  callPathToSuggest: document.getElementById("call-path-to-suggest"),
+  callPathToSuggestions: document.getElementById("call-path-to-suggestions"),
+  callPathToCount: document.getElementById("call-path-to-count"),
+  callPathReverse: document.getElementById("call-path-reverse"),
+  callPathRun: document.getElementById("call-path-run"),
+  callPathStatus: document.getElementById("call-path-status"),
+  callPathMessage: document.getElementById("call-path-message"),
+  callPathResults: document.getElementById("call-path-results"),
   callsButton: document.getElementById("calls-button"),
   callsSection: document.getElementById("calls-section"),
   callsClose: document.getElementById("calls-close"),
@@ -521,6 +539,7 @@ function updateFileSummary() {
   elements.importsButton.hidden = !state.imageId;
   elements.sectionsButton.hidden = !state.imageId;
   elements.overviewButton.hidden = !state.imageId;
+  elements.callPathButton.hidden = !state.imageId;
   syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
@@ -893,6 +912,7 @@ function forgetImage() {
   forgetImports();
   forgetSections();
   forgetOverview();
+  forgetCallPath();
   forgetCalls();
   forgetFindBytes();
   forgetFindInstructions();
@@ -939,6 +959,7 @@ function adoptImage(image) {
   forgetImports();
   forgetSections();
   forgetOverview();
+  forgetCallPath();
   forgetCalls();
   forgetFindBytes();
   forgetFindInstructions();
@@ -1276,7 +1297,7 @@ function createSuggestBox({ input, box, list, count, wanted = () => true, onPick
 }
 
 // The suggestion lists of the symbol field and of the go-to box.
-const suggest = { symbol: null, goto: null };
+const suggest = { symbol: null, goto: null, callFrom: null, callTo: null };
 
 async function runDisasm() {
   const validation = validateInputs();
@@ -5214,6 +5235,15 @@ const SHORTCUTS = [
     run: () => toggleSections(),
   },
   {
+    action: "call-path",
+    match: [{ key: "p" }],
+    title: "Show or hide the call path",
+    description:
+      "Show or hide the shortest call paths from a function, or from any entry point, to the function of the selected row, or to one you name; the reverse option finds who reaches it from anywhere (direct calls only); Enter or a click on a function or a call goes there",
+    available: needsImage,
+    run: () => toggleCallPath(),
+  },
+  {
     action: "overview",
     match: [{ key: "o" }],
     title: "Show or hide the image overview",
@@ -5845,6 +5875,7 @@ function installEventHandlers() {
   installImportsHandlers();
   installSectionsHandlers();
   installOverviewHandlers();
+  installCallPathHandlers();
   installCallsHandlers();
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
@@ -7247,6 +7278,7 @@ function toggleStrings() {
   closeImports();
   closeSections();
   closeOverview();
+  closeCallPath();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -7808,6 +7840,7 @@ function toggleFindBytes() {
   closeSections();
   closeFindInstructions();
   closeOverview();
+  closeCallPath();
   findBytesBox.opener = document.activeElement;
   elements.findBytesPane.hidden = false;
   elements.findBytesButton.setAttribute("aria-pressed", "true");
@@ -8489,6 +8522,7 @@ function toggleFindInstructions() {
   closeSections();
   closeFindBytes();
   closeOverview();
+  closeCallPath();
   findInsnsBox.opener = document.activeElement;
   elements.findInsnsPane.hidden = false;
   elements.findInsnsButton.setAttribute("aria-pressed", "true");
@@ -9554,6 +9588,7 @@ function toggleFunctions() {
   closeImports();
   closeSections();
   closeOverview();
+  closeCallPath();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
   elements.functionsButton.setAttribute("aria-pressed", "true");
@@ -10228,6 +10263,7 @@ function toggleImports() {
   closeFindInstructions();
   closeSections();
   closeOverview();
+  closeCallPath();
   importsBox.opener = document.activeElement;
   elements.importsPane.hidden = false;
   elements.importsButton.setAttribute("aria-pressed", "true");
@@ -10754,6 +10790,7 @@ function toggleSections() {
   closeFindInstructions();
   closeImports();
   closeOverview();
+  closeCallPath();
   sectionsBox.opener = document.activeElement;
   elements.sectionsPane.hidden = false;
   elements.sectionsButton.setAttribute("aria-pressed", "true");
@@ -11236,6 +11273,7 @@ function toggleOverview() {
   closeImports();
   closeSections();
   closeFindInstructions();
+  closeCallPath();
   overviewBox.opener = document.activeElement;
   elements.overviewPane.hidden = false;
   elements.overviewButton.setAttribute("aria-pressed", "true");
@@ -11324,6 +11362,516 @@ function installOverviewHandlers() {
     },
     { capture: true, passive: true },
   );
+}
+
+// --- The call path between two functions (WEB-F40).
+//
+// The shortest chains of direct calls from a source function (or any entry
+// point) to a target function, from the call-path route. Each path is a list
+// of functions; between two functions is the call site of the hop, and a
+// click on it goes there. The route follows direct calls only.
+
+const CALL_PATH_MAX = 5;
+const CALL_PATH_ORIGINS = ["from", "entry", "export", "root"];
+
+// The URL of the route for the image `imageId`: the paths from `from` (an
+// address, or "entry" for any entry point) to `to`; with `reverse`, who reaches
+// `to` from anywhere (the route reads no source then).
+function callPathRequest(imageId, { from = "entry", to, maxPaths = CALL_PATH_MAX, reverse = false } = {}) {
+  const params = new URLSearchParams();
+  if (!reverse) {
+    params.set("from", String(from));
+  }
+  params.set("to", String(to));
+  params.set("max_paths", String(maxPaths));
+  if (reverse) {
+    params.set("reverse", "1");
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/call-path?${params}`;
+}
+
+// One step of a path: `{ address, name, site }` with the address in its
+// normal form, the name text or null, and the site (the call in this function
+// that reaches the next step) an address on every step but the last and null on
+// it. Null for anything else.
+function callPathStep(raw, last) {
+  if (raw === null || typeof raw !== "object") {
+    return null;
+  }
+  const hex = (value) =>
+    typeof value === "string" && /^0x[0-9a-f]+$/i.test(value) ? normalAddress(value) : null;
+  const address = hex(raw.address);
+  if (address === null || (raw.name !== null && typeof raw.name !== "string")) {
+    return null;
+  }
+  const site = hex(raw.site);
+  if (last ? raw.site !== null : site === null) {
+    return null;
+  }
+  return { address, name: raw.name === "" ? null : raw.name, site: last ? null : site };
+}
+
+// The answer of the call-path route as the panel holds it, or null for an
+// answer of another form: `{ reverse, found, paths, complete, stopped,
+// edgesVisited, index }`, each path `{ length, origin, steps }`. A path that
+// is not well formed is left out.
+function callPathAnswer(payload) {
+  if (
+    payload === null ||
+    typeof payload !== "object" ||
+    !Array.isArray(payload.paths) ||
+    typeof payload.found !== "boolean" ||
+    typeof payload.complete !== "boolean"
+  ) {
+    return null;
+  }
+  const paths = [];
+  for (const raw of payload.paths) {
+    if (raw === null || typeof raw !== "object" || !Array.isArray(raw.steps) || raw.steps.length === 0) {
+      continue;
+    }
+    const steps = raw.steps.map((step, at) => callPathStep(step, at === raw.steps.length - 1));
+    if (steps.includes(null)) {
+      continue;
+    }
+    paths.push({
+      length: steps.length - 1,
+      origin: CALL_PATH_ORIGINS.includes(raw.origin) ? raw.origin : "from",
+      steps,
+    });
+  }
+  const index = payload.index !== null && typeof payload.index === "object" ? payload.index : {};
+  const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  return {
+    reverse: payload.reverse === true,
+    found: paths.length > 0,
+    paths,
+    complete: payload.complete,
+    stopped: payload.stopped === "budget" || payload.stopped === "index_budget" ? payload.stopped : null,
+    edgesVisited: count(payload.edges_visited),
+    index: {
+      functions: count(index.functions),
+      edges: count(index.edges),
+      decoded: count(index.decoded),
+      complete: index.complete !== false,
+    },
+  };
+}
+
+// The line under the form: what was found, and what was cut.
+function callPathStatusText(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.paths)) {
+    return "";
+  }
+  const count = answer.paths.length;
+  const calls = (length) => `${length} ${length === 1 ? "call" : "calls"}`;
+  let cut = "";
+  if (!answer.complete) {
+    cut =
+      answer.stopped === "index_budget"
+        ? " The code was decoded only in part, so shorter paths may exist."
+        : " The search was cut at the work bound of one request, so more paths may exist.";
+  }
+  if (count === 0) {
+    const none = answer.complete
+      ? answer.reverse
+        ? "Nothing reaches the target by direct calls."
+        : "No path of direct calls."
+      : "No path found.";
+    return `${none}${cut} Indirect calls are not followed.`;
+  }
+  const nearest = Math.min(...answer.paths.map((path) => path.length));
+  const found = answer.reverse
+    ? `${count} ${count === 1 ? "origin reaches" : "origins reach"} the target, the nearest by ${calls(nearest)}.`
+    : `${count} shortest ${count === 1 ? "path" : "paths"}, ${calls(nearest)} each.`;
+  return `${found}${cut}`;
+}
+
+// What a step shows as its name: the binary's own text with what would hide
+// or reorder text escaped, or `sub_<address>` for a function with no name.
+function callPathStepLabel(step) {
+  const shown = typeof step?.name === "string" ? stringDisplay(step.name) : null;
+  if (shown !== null && shown !== "") {
+    return shown;
+  }
+  return `sub_${String(step?.address ?? "").replace(/^0x/, "")}`;
+}
+
+const callPathBox = {
+  image: null,
+  answer: null,
+  failure: "",
+  loading: false,
+  controller: null,
+  opener: null,
+  // Which request the answer on its way is for; a newer one gives up the older.
+  ticket: 0,
+  // The target the page offered (the function under the cursor), as `{ address,
+  // label }`, and whether the reader has typed one since.
+  offered: null,
+  typedTarget: false,
+};
+
+function callPathOpen() {
+  return !elements.callPathPane.hidden;
+}
+
+function placeCallPath() {
+  placeOverInspector(elements.callPathPane);
+}
+
+// The function under the cursor: the function of the selected row, else the
+// row itself (the route finds the function that holds an address).
+function callPathCursorTarget() {
+  const where = selectedWhere();
+  if (where?.start) {
+    return { address: where.start, label: where.name ?? where.start };
+  }
+  const row = state.disasm?.instructions?.[state.selectedInstructionIndex];
+  const address = row ? normalAddress(formatAddress(row.address)) : null;
+  return address === null ? null : { address, label: address };
+}
+
+// The To field follows the cursor until the reader types in it.
+function offerCallPathTarget() {
+  if (callPathBox.typedTarget) {
+    return;
+  }
+  callPathBox.offered = callPathCursorTarget();
+  elements.callPathTo.value = callPathBox.offered?.label ?? "";
+}
+
+function syncCallPathControls() {
+  const reverse = elements.callPathReverse.checked;
+  elements.callPathFrom.disabled = reverse;
+  elements.callPathAny.disabled = reverse;
+  elements.callPathFrom.placeholder =
+    reverse || elements.callPathAny.checked ? "Any entry point" : "_main, 0x100000460";
+}
+
+function renderCallPath() {
+  const box = callPathBox;
+  const hasFailure = box.failure !== "";
+  elements.callPathMessage.hidden = !hasFailure;
+  elements.callPathMessage.textContent = box.failure;
+  elements.callPathStatus.textContent = box.loading
+    ? "Looking for the shortest call paths…"
+    : callPathStatusText(box.answer);
+  elements.callPathRun.disabled = box.loading;
+  elements.callPathResults.replaceChildren(
+    ...(box.answer && !box.loading
+      ? box.answer.paths.map((path, at) => callPathItem(path, at, box.answer))
+      : []),
+  );
+}
+
+// A button that goes to an address; the text is set as text.
+function callPathGo(className, text, address, title) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `call-path-go ${className}`;
+  button.dataset.address = address;
+  button.title = title;
+  button.textContent = text;
+  return button;
+}
+
+// One path as a list: each function, and by it the call that reaches the next.
+function callPathItem(path, at, answer) {
+  const item = document.createElement("li");
+  item.className = "call-path-path";
+  const head = document.createElement("p");
+  head.className = "call-path-head";
+  const origin = {
+    entry: "from the entry point",
+    export: "from an exported function",
+    root: "from a function nothing calls",
+    from: "",
+  }[path.origin];
+  head.textContent = [
+    `Path ${at + 1}`,
+    `${path.length} ${path.length === 1 ? "call" : "calls"}`,
+    answer.reverse ? origin : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const steps = document.createElement("ol");
+  steps.className = "call-path-steps";
+  for (const step of path.steps) {
+    const row = document.createElement("li");
+    row.className = "call-path-step";
+    const label = callPathStepLabel(step);
+    row.append(callPathGo("call-path-function", label, step.address, `Go to ${label} at ${step.address}`));
+    const where = document.createElement("span");
+    where.className = "call-path-address";
+    where.textContent = step.address;
+    row.append(where);
+    if (step.site !== null) {
+      row.append(
+        callPathGo("call-path-site", `calls at ${step.site}`, step.site, `Go to the call at ${step.site}`),
+      );
+    }
+    steps.append(row);
+  }
+  item.append(head, steps);
+  return item;
+}
+
+function abortCallPath() {
+  callPathBox.ticket += 1;
+  callPathBox.controller?.abort();
+  callPathBox.controller = null;
+  callPathBox.loading = false;
+}
+
+// The address a field names: an address, a symbol (with an offset) or the
+// section:offset form of the go-to box. The target the page offered is
+// known and needs no lookup. `{ address }` or `{ error }`.
+async function callPathPlace(text, offered) {
+  const typed = text.trim();
+  if (offered && typed === offered.label) {
+    return { address: offered.address };
+  }
+  const place = parseGoto(typed, state.sections);
+  if (place.kind === "error") {
+    return { error: place.message };
+  }
+  if (place.kind === "address") {
+    return { address: normalAddress(place.address) ?? place.address };
+  }
+  const start = await symbolStart(place.name);
+  if (start === null) {
+    return { error: `No symbol ${place.name} could be decoded in this file.` };
+  }
+  const address = gotoSymbolAddress(start, place.offset);
+  return address === null
+    ? { error: `${place.name}+${place.offset} does not fit in 64 bits.` }
+    : { address };
+}
+
+// The Find button: resolves the fields and asks the route. An answer for an
+// older request, or for another image, is dropped.
+async function runCallPath() {
+  abortCallPath();
+  const image = state.imageId;
+  if (!image) {
+    return;
+  }
+  const ticket = callPathBox.ticket;
+  const reverse = elements.callPathReverse.checked;
+  const anyEntry = reverse || elements.callPathAny.checked;
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  callPathBox.controller = controller;
+  Object.assign(callPathBox, { image, answer: null, failure: "", loading: true });
+  renderCallPath();
+  const stale = () => ticket !== callPathBox.ticket || image !== state.imageId;
+  let answer = null;
+  let failure = "";
+  try {
+    const target = await callPathPlace(elements.callPathTo.value, callPathBox.offered);
+    if (stale()) {
+      return;
+    }
+    const source = anyEntry
+      ? { address: "entry" }
+      : await callPathPlace(elements.callPathFrom.value, null);
+    if (stale()) {
+      return;
+    }
+    if (target.error !== undefined || source.error !== undefined) {
+      failure = target.error !== undefined ? `To: ${target.error}` : `From: ${source.error}`;
+    } else {
+      failure = "The server could not be reached.";
+      const response = await apiFetch(
+        callPathRequest(image, { from: source.address, to: target.address, reverse }),
+        controller ? { signal: controller.signal } : {},
+      );
+      if (response.ok) {
+        failure = "The server did not answer with call paths.";
+        answer = callPathAnswer(await response.json());
+      } else {
+        failure = await refusal(response);
+      }
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (stale()) {
+    return;
+  }
+  callPathBox.controller = null;
+  Object.assign(callPathBox, { answer, loading: false, failure: answer ? "" : failure });
+  if (callPathOpen()) {
+    renderCallPath();
+  }
+}
+
+// `p` or the Call path button: shows the panel, or hides it.
+function toggleCallPath() {
+  if (callPathOpen()) {
+    closeCallPath();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary first.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeFindBytes();
+  closeFindInstructions();
+  closeImports();
+  closeSections();
+  closeOverview();
+  callPathBox.opener = document.activeElement;
+  elements.callPathPane.hidden = false;
+  elements.callPathButton.setAttribute("aria-pressed", "true");
+  placeCallPath();
+  syncCallPathControls();
+  offerCallPathTarget();
+  renderCallPath();
+  elements.callPathTo.focus({ preventScroll: true });
+  elements.callPathTo.select();
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    elements.callPathPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeCallPath() {
+  if (!callPathOpen()) {
+    return;
+  }
+  const inside = elements.callPathPane.contains(document.activeElement);
+  elements.callPathPane.hidden = true;
+  elements.callPathButton.setAttribute("aria-pressed", "false");
+  suggest.callFrom?.clear();
+  suggest.callTo?.clear();
+  const opener = callPathBox.opener;
+  callPathBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. False when the
+// focus is elsewhere.
+function escapeInCallPath() {
+  if (!callPathOpen() || !elements.callPathPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeCallPath();
+  return true;
+}
+
+// The file of the page changed: the paths are of another. The panel closes,
+// the request on its way is given up and the fields go.
+function forgetCallPath() {
+  closeCallPath();
+  abortCallPath();
+  Object.assign(callPathBox, {
+    image: null,
+    answer: null,
+    failure: "",
+    loading: false,
+    offered: null,
+    typedTarget: false,
+  });
+  suggest.callFrom?.clear();
+  suggest.callTo?.clear();
+  elements.callPathFrom.value = "";
+  elements.callPathTo.value = "";
+  elements.callPathAny.checked = true;
+  elements.callPathReverse.checked = false;
+  syncCallPathControls();
+  elements.callPathResults.replaceChildren();
+  elements.callPathResults.scrollTop = 0;
+  elements.callPathStatus.textContent = "";
+  elements.callPathMessage.textContent = "";
+  elements.callPathMessage.hidden = true;
+  elements.callPathRun.disabled = false;
+}
+
+function installCallPathHandlers() {
+  elements.callPathButton.addEventListener("click", toggleCallPath);
+  elements.callPathClose.addEventListener("click", closeCallPath);
+  elements.callPathForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runCallPath();
+  });
+  // Names are suggested as in the go-to box; a number or an offset needs none.
+  const wanted = (text) => !/^[0-9]/.test(text.trim());
+  suggest.callFrom = createSuggestBox({
+    input: elements.callPathFrom,
+    box: elements.callPathFromSuggest,
+    list: elements.callPathFromSuggestions,
+    count: elements.callPathFromCount,
+    wanted,
+    onPick: () => {
+      elements.callPathAny.checked = false;
+    },
+  });
+  suggest.callTo = createSuggestBox({
+    input: elements.callPathTo,
+    box: elements.callPathToSuggest,
+    list: elements.callPathToSuggestions,
+    count: elements.callPathToCount,
+    wanted,
+    onPick: () => {
+      callPathBox.typedTarget = true;
+    },
+  });
+  elements.callPathFrom.addEventListener("input", () => {
+    // A source typed is a source asked for: not any entry point.
+    elements.callPathAny.checked = elements.callPathFrom.value.trim() === "";
+    syncCallPathControls();
+    suggest.callFrom.type();
+  });
+  elements.callPathAny.addEventListener("change", () => {
+    if (elements.callPathAny.checked) {
+      elements.callPathFrom.value = "";
+      suggest.callFrom.clear();
+    }
+    syncCallPathControls();
+  });
+  elements.callPathReverse.addEventListener("change", syncCallPathControls);
+  elements.callPathTo.addEventListener("input", () => {
+    callPathBox.typedTarget = true;
+    suggest.callTo.type();
+  });
+  // A click on a function or on a call site goes there.
+  elements.callPathResults.addEventListener("click", (event) => {
+    const node = event.target instanceof Element ? event.target.closest(".call-path-go") : null;
+    if (node instanceof HTMLElement && node.dataset.address) {
+      showAddress(node.dataset.address);
+    }
+  });
+  // The arrows move over the buttons of the paths.
+  elements.callPathResults.addEventListener("keydown", (event) => {
+    if (
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      !["ArrowDown", "ArrowUp"].includes(event.key)
+    ) {
+      return;
+    }
+    const buttons = [...elements.callPathResults.querySelectorAll(".call-path-go")];
+    const at = buttons.indexOf(document.activeElement);
+    if (at < 0) {
+      return;
+    }
+    event.preventDefault();
+    const next = Math.min(Math.max(at + (event.key === "ArrowDown" ? 1 : -1), 0), buttons.length - 1);
+    buttons[next].focus();
+  });
+  window.addEventListener("resize", placeCallPath);
+  document.addEventListener("scroll", placeCallPath, { capture: true, passive: true });
 }
 
 // --- The callers and callees of the function at the cursor (WEB-F26).
@@ -14902,6 +15450,15 @@ function cancelLayers() {
     !sections &&
     escapeClosesReferences(busy) &&
     escapeInOverview();
+  const callPath =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    !sections &&
+    !overview &&
+    escapeClosesReferences(busy) &&
+    escapeInCallPath();
   const calls =
     !strings &&
     !found &&
@@ -14909,6 +15466,7 @@ function cancelLayers() {
     !imports &&
     !sections &&
     !overview &&
+    !callPath &&
     escapeClosesReferences(busy) &&
     escapeInCalls();
   const alone =
@@ -14918,6 +15476,7 @@ function cancelLayers() {
     !imports &&
     !sections &&
     !overview &&
+    !callPath &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
   elements.shortcutOverlay.hidden = true;
@@ -15257,6 +15816,7 @@ async function restorePlace() {
       forgetImports();
       forgetSections();
       forgetOverview();
+      forgetCallPath();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -15270,6 +15830,7 @@ async function restorePlace() {
   forgetImports();
   forgetSections();
   forgetOverview();
+  forgetCallPath();
   forgetData();
   resetPalette();
   state.notes = new Map();
@@ -16951,6 +17512,10 @@ export {
   sectionRangeText,
   sectionSizeText,
   sectionBackingText,
+  callPathAnswer,
+  callPathRequest,
+  callPathStatusText,
+  callPathStepLabel,
   sectionsAnswer,
   sectionsRequest,
   sectionsStatusText,
