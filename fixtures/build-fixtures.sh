@@ -88,6 +88,7 @@ ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-samp
 248ef0618ac40bb06916889c63c0e845b74d79fdbc10ee0bb8a6e73af2ea5bbe chained-many-libs
 65bbbdba21454f748cff40637e4bc0180391e5fe9dbe07900f88d15f6a961611 dual-slot-flat
 155b3a9a1e3eccce85fcd38a6405ef41446ed8e6a31cd57102b6c040a2d340c8 classic-many-libs
+c371dfdffe5d714632e7169b6b8271944b5ff020a3d86ea5c5938255473ae8d9 chained-many-libs-254
 EOF
 }
 
@@ -390,7 +391,8 @@ build_lld_macho_fixtures() {
     "$lm_clang" --target="$lm_triple" -c many-libs.c -o "$lm_tmp/ml.o" \
       && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs200 -o "$lm_tmp/chained-many-libs" "$lm_tmp/ml.o" \
       && "$lm_clang" --target="$lm_triple" -c many-libs-254.c -o "$lm_tmp/ml254.o" \
-      && lm_link -no_fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/classic-many-libs" "$lm_tmp/ml254.o"
+      && lm_link -no_fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/classic-many-libs" "$lm_tmp/ml254.o" \
+      && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/chained-many-libs-254" "$lm_tmp/ml254.o"
   }
   if ! ( cd "$SRC" \
     && "$lm_clang" --target="$lm_triple" -c dynamic-lookup.c -o "$lm_tmp/dl.o" \
@@ -421,7 +423,7 @@ build_lld_macho_fixtures() {
     return 0
   fi
   lm_status=0
-  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs; do
+  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs chained-many-libs-254; do
     mv "$lm_tmp/$lm_name" "$BIN/$lm_name"
     expected_hash="$(print_manifest | awk -v n="$lm_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$lm_name")"

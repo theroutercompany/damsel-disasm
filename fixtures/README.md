@@ -47,6 +47,10 @@ Fixture inventory (checked in under `fixtures/bin`):
   against 254 dylibs (`-undefined dynamic_lookup`): `_ml_f254` is bound
   from library 254 and `_ml_missing` by dynamic lookup, and both carry
   ordinal 0xfe in the symbol table, so the byte alone is ambiguous.
+- `chained-many-libs-254`: the same source and 254 dylibs linked with
+  `-fixup_chains`, so there are no bind opcodes. ld64.lld writes the chained
+  ordinal -2 (flat lookup) for both `_ml_missing` and `_ml_f254` (254
+  truncated to 8 bits); the symbol table carries 0xfe for both.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -80,7 +84,7 @@ Sources:
   compiled with `-DNAME=ml_fN`, not checked in), then `-fixup_chains
   -undefined dynamic_lookup -e _main` against them. `src/many-libs-254.c`
   builds `classic-many-libs` against all 254 dylibs with
-  `-no_fixup_chains`.
+  `-no_fixup_chains`, and `chained-many-libs-254` with `-fixup_chains`.
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
