@@ -56,6 +56,16 @@ protocol WorkbenchAPIClient: AnyObject {
         section: String,
         buckets: Int
     ) async throws -> ProjectCoverageSectionResponse
+    /// One page of the places where a byte pattern occurs in the mapped
+    /// bytes of an image (issue 537). `after` starts the page after an
+    /// address, `section` limits the search to one section.
+    func findBytes(
+        imageId: String,
+        pattern: String,
+        section: String?,
+        after: UInt64?,
+        limit: Int
+    ) async throws -> FindBytesResponse
 }
 
 extension WorkbenchAPIClient {
@@ -780,5 +790,64 @@ extension DamselAPIClient {
         }
         let path = "api/projects/\(project)/coverage"
         return items.isEmpty ? path : "\(path)?\(items.joined(separator: "&"))"
+    }
+}
+
+// MARK: - Bytes navigator (issue 537)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no find-bytes route refuses, as for the
+    /// coverage routes above.
+    func findBytes(
+        imageId: String,
+        pattern: String,
+        section: String?,
+        after: UInt64?,
+        limit: Int
+    ) async throws -> FindBytesResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func findBytes(
+        imageId: String,
+        pattern: String,
+        section: String?,
+        after: UInt64?,
+        limit: Int
+    ) async throws -> FindBytesResponse {
+        guard var components = URLComponents(
+            url: try imageURL(imageId: imageId, suffix: "find-bytes"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            throw DamselClientError.invalidURL("find-bytes")
+        }
+        components.percentEncodedQuery = Self.findBytesQuery(
+            pattern: pattern,
+            section: section,
+            after: after,
+            limit: limit
+        )
+        guard let url = components.url else {
+            throw DamselClientError.invalidURL("find-bytes")
+        }
+        return try await send(URLRequest(url: url), as: FindBytesResponse.self)
+    }
+
+    /// The query of the find-bytes route, percent-encoded. A `?` of the
+    /// pattern is escaped and a space is `%20`, so the server reads
+    /// them back. An empty `section` is left out, as it names none.
+    /// `after` is `0x` and hex digits.
+    static func findBytesQuery(pattern: String, section: String?, after: UInt64?, limit: Int) -> String {
+        var items = ["pattern=\(uriComponent(pattern))"]
+        if let section, !section.isEmpty {
+            items.append("section=\(uriComponent(section))")
+        }
+        if let after {
+            items.append("after=\(AddressValue(after).requestString)")
+        }
+        items.append("limit=\(limit)")
+        return items.joined(separator: "&")
     }
 }
