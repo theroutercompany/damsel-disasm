@@ -606,7 +606,8 @@ pub(crate) fn open_nav(project_dir: &Path) -> Result<damsel_project::nav::Nav, S
     let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(&project_dir.join("project.db"), Create::Existing, &meta)
         .map_err(|error| error.to_string())?;
-    let (nav, _) = super::demangle::open_index(&store).map_err(|error| error.to_string())?;
+    let (nav, _) = super::common::open_index_unless_orphaned(&store, project_dir)
+        .map_err(|error| error.message)?;
     Ok(nav)
 }
 

@@ -27,7 +27,7 @@ pub enum StoreError {
     },
     #[error("source id {0} not found")]
     SourceNotFound(i64),
-    #[error("project {0} not found")]
+    #[error("{0}")]
     ProjectNotFound(String),
     #[error("store already exists: {0}")]
     AlreadyExists(PathBuf),
