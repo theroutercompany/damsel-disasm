@@ -22,6 +22,7 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 
 #[cfg(test)]
 mod annotation_index_tests;
+mod annotations_list;
 mod coverage;
 mod exports;
 mod find_bytes;
@@ -238,23 +239,18 @@ async fn project_xrefs(
         }
         .into_response();
     };
-    // The navigation index answers this from an indexed table when it
-    // matches the project. `analyze` and `index` build it; this reader
-    // never does: it creates no index file, rebuilds no stale one and
-    // waits for no build, so it takes no write lock and adds no writer
-    // for a refresh of the project to meet (a refresh can still fail
-    // once while any reader has the project open, #292). A missing,
-    // stale, busy or unreadable index leaves the answer to the facts.
-    let indexed = match damsel_project::nav::open_fresh(&store) {
-        Ok(Ok(nav)) => indexed_xrefs_to(&nav, to_addr).ok(),
-        Ok(Err(_)) | Err(_) => None,
-    };
-    let xrefs = match indexed {
-        Some(xrefs) => xrefs,
-        None => match scanned_xrefs_to(&store, to_addr) {
-            Ok(xrefs) => xrefs,
-            Err(_) => return internal_error("store_error", "failed to read facts"),
-        },
+    // The navigation index answers this, brought up to date first
+    // (`open_for_reader`: a missing, stale or damaged index is built, and
+    // a build by another process is waited for a short while). When it
+    // cannot be had the answer is an error, never a scan of the facts.
+    // So this reader can build the index, and then it writes `nav.db`.
+    // The UI runtime is current-thread: while one request builds, the
+    // other routes wait until the build ends.
+    let xrefs = match damsel_project::nav::open_for_reader(&store)
+        .and_then(|nav| indexed_xrefs_to(&nav, to_addr))
+    {
+        Ok(xrefs) => xrefs,
+        Err(error) => return store_failure(error).into_response(),
     };
     Json(json!({ "xrefs": xrefs, "count": xrefs.len() })).into_response()
 }
@@ -299,6 +295,7 @@ async fn project_decompile(
     };
     match damsel_decomp::summarize_named_indexed(&store, source.source_id, &function) {
         Ok(report) => Json(json!({ "summary": report })).into_response(),
+        Err(damsel_decomp::SummaryError::Store(error)) => store_failure(error).into_response(),
         Err(e) => ApiError {
             status: StatusCode::NOT_FOUND,
             error: crate::output::ErrorResponse {
@@ -336,42 +333,6 @@ fn indexed_xrefs_to(
             return Ok(xrefs);
         }
     }
-}
-
-/// The same answer as [`indexed_xrefs_to`], from the `xref` facts: a target
-/// counts only when it is spelled as an address (`kind:0x...`), and the same
-/// reference recorded by two sources is one row.
-fn scanned_xrefs_to(
-    store: &damsel_project::StoreHandle,
-    to: u64,
-) -> Result<Vec<serde_json::Value>, damsel_project::StoreError> {
-    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["xref"])?;
-    let mut xrefs: Vec<(u64, serde_json::Value)> = facts
-        .iter()
-        .filter_map(|f| {
-            let object = f.object_id.as_ref()?;
-            if object.kind() != "instruction" {
-                return None;
-            }
-            let from = hex_address(object.key())?;
-            let (_, target) = f.payload.split_once("|to=")?;
-            let (_, addr) = target.split_once(':')?;
-            let target_addr = u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?;
-            (target_addr == to).then(|| {
-                (
-                    from,
-                    json!({
-                        "from": format!("{from:#x}"),
-                        "kind": f.payload.split('|').next().unwrap_or(""),
-                        "to": target,
-                    }),
-                )
-            })
-        })
-        .collect();
-    xrefs.sort_by_key(|(from, _)| *from);
-    xrefs.dedup();
-    Ok(xrefs.into_iter().map(|(_, xref)| xref).collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -820,6 +781,10 @@ async fn run_async(
         .route(
             "/api/projects/{project_id}/cfg/{function}",
             get(project_cfg),
+        )
+        .route(
+            "/api/images/{image_id}/annotations",
+            get(annotations_list::image_annotations),
         )
         .route("/api/images/{image_id}/hex", get(image_hex))
         .route(
@@ -1865,12 +1830,14 @@ async fn project_search(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50);
     let needle = q.to_lowercase();
-    // From the navigation index when the project has a fresh one, else
-    // from the facts, with the same rows.
-    let Ok(functions) = damsel_project::list_functions(&store, None, limit, |name| {
+    // From the navigation index, built or brought up to date first. A
+    // failure is an error (`index_busy` while another process holds the
+    // index); the facts are never read instead.
+    let functions = match damsel_project::list_functions(&store, None, limit, |name| {
         name.is_some_and(|name| name.to_lowercase().contains(&needle))
-    }) else {
-        return internal_error("store_error", "failed to list functions");
+    }) {
+        Ok(functions) => functions,
+        Err(error) => return store_failure(error).into_response(),
     };
     let results: Vec<_> = functions
         .into_iter()
@@ -1901,9 +1868,8 @@ async fn project_search(
 /// at most 2^20 names are matched, the first in kind, name and address
 /// order; `truncated` says that a project has more.
 ///
-/// The names come from the navigation index when it matches the project,
-/// else from the facts, with the same answer; this route never builds or
-/// writes the index.
+/// The names come from the navigation index, brought up to date first;
+/// when it cannot be had the answer is an error, not a scan of the facts.
 fn project_fuzzy_search(db: &std::path::Path, query: &HashMap<String, String>) -> Response {
     let limit = match query.get("limit").map(|text| text.parse::<usize>()) {
         None => None,
@@ -1922,16 +1888,9 @@ fn project_fuzzy_search(db: &std::path::Path, query: &HashMap<String, String>) -
         else {
             return unknown_project().into_response();
         };
-        let indexed = match damsel_project::nav::open_fresh(&store) {
-            Ok(Ok(nav)) => indexed_names(&nav).ok(),
-            Ok(Err(_)) | Err(_) => None,
-        };
-        match indexed {
-            Some(names) => names,
-            None => match scanned_names(&store) {
-                Ok(names) => names,
-                Err(_) => return internal_error("store_error", "failed to read facts"),
-            },
+        match damsel_project::nav::open_for_reader(&store).and_then(|nav| indexed_names(&nav)) {
+            Ok(names) => names,
+            Err(error) => return store_failure(error).into_response(),
         }
     };
     // More names than one search reads: the index and the facts list
@@ -1982,30 +1941,6 @@ fn indexed_names(
         .collect())
 }
 
-/// The names [`indexed_names`] lists, from the facts: the current name
-/// of each function, and the object key of each symbol and import.
-fn scanned_names(
-    store: &damsel_project::StoreHandle,
-) -> Result<Vec<ProjectName>, damsel_project::StoreError> {
-    use damsel_project::nav::NameKind;
-    let mut names: Vec<ProjectName> = damsel_project::function_summaries(store)?
-        .into_iter()
-        .filter_map(|f| Some((NameKind::Function, f.name?, Some(f.address))))
-        .collect();
-    for fact in damsel_project::ProjectStore::facts_of_kinds(store, &["symbol", "import"])? {
-        let Some(object) = &fact.object_id else {
-            continue;
-        };
-        let kind = match (fact.kind.as_str(), object.kind()) {
-            ("symbol", "symbol") => NameKind::Symbol,
-            ("import", "import") => NameKind::Import,
-            _ => continue,
-        };
-        names.push((kind, object.key().to_string(), None));
-    }
-    Ok(names)
-}
-
 /// The most characters of a string's text the strings route answers.
 const MAX_STRING_TEXT: usize = 1024;
 /// The most strings one page of the strings route holds; a larger
@@ -2035,9 +1970,9 @@ const MAX_STRINGS_PAGE: usize = 1000;
 /// strings of the class, every page; `next` is the address to pass as
 /// `after` for the next page, null on the last one.
 ///
-/// The navigation index answers when it matches the project, like the
-/// cross-reference route: this route never builds or rebuilds it, and the
-/// facts give the same answer without it.
+/// The navigation index answers, like the cross-reference route: it is
+/// brought up to date first, and when it cannot be had the answer is an
+/// error, not a scan of the facts.
 async fn project_strings(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -2063,16 +1998,11 @@ async fn project_strings(
         .unwrap_or(100)
         .min(MAX_STRINGS_PAGE);
     // One more than the page tells whether another page follows.
-    let indexed = match damsel_project::nav::open_fresh(&store) {
-        Ok(Ok(nav)) => indexed_strings(&nav, after, class, limit + 1).ok(),
-        Ok(Err(_)) | Err(_) => None,
-    };
-    let (mut page, total) = match indexed {
-        Some(found) => found,
-        None => match scanned_strings(&store, after, class, limit + 1) {
-            Ok(found) => found,
-            Err(_) => return internal_error("store_error", "failed to read facts"),
-        },
+    let (mut page, total) = match damsel_project::nav::open_for_reader(&store)
+        .and_then(|nav| indexed_strings(&nav, after, class, limit + 1))
+    {
+        Ok(found) => found,
+        Err(error) => return store_failure(error).into_response(),
     };
     let next = if page.len() > limit {
         limit
@@ -2131,55 +2061,6 @@ fn indexed_strings(
         })
         .collect();
     Ok((page, nav.string_count(class)?))
-}
-
-/// The same answer as [`indexed_strings`], from the `string` and
-/// `string_class` facts, read as the index reads them.
-fn scanned_strings(
-    store: &damsel_project::StoreHandle,
-    after: Option<u64>,
-    class: Option<&str>,
-    limit: usize,
-) -> Result<(Vec<ProjectString>, u64), damsel_project::StoreError> {
-    let facts = damsel_project::ProjectStore::facts_of_kinds(store, &["string", "string_class"])?;
-    let mut strings: std::collections::BTreeMap<u64, (String, u64)> = Default::default();
-    let mut classes: HashMap<u64, String> = HashMap::new();
-    for fact in &facts {
-        let Some(address) = fact.object_id.as_ref().and_then(|object| {
-            let key = object.key();
-            u64::from_str_radix(key.strip_prefix("0x").unwrap_or(key), 16).ok()
-        }) else {
-            continue;
-        };
-        match fact.kind.as_str() {
-            "string" => {
-                let (encoding, length) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
-                strings.insert(address, (encoding.to_string(), length.parse().unwrap_or(0)));
-            }
-            "string_class" => {
-                classes.insert(address, fact.payload.clone());
-            }
-            _ => {}
-        }
-    }
-    let mut total = 0u64;
-    let mut page = Vec::new();
-    for (address, (encoding, length)) in strings {
-        let string_class = classes.remove(&address);
-        if class.is_some_and(|class| string_class.as_deref() != Some(class)) {
-            continue;
-        }
-        total += 1;
-        if after.is_none_or(|after| address > after) && page.len() < limit {
-            page.push(ProjectString {
-                address,
-                encoding,
-                length,
-                class: string_class,
-            });
-        }
-    }
-    Ok((page, total))
 }
 
 /// One entry of the strings route; `image` gives the text and section.
@@ -2321,9 +2202,8 @@ fn string_text(image: &ServedImage, string: &ProjectString) -> Option<(String, b
 /// the targets are counted by the index in SQL, one pass over the rows of
 /// the section, whatever the number of buckets, with no query per bucket.
 /// The navigation index answers when it matches the project, like the
-/// cross-reference route: this route never builds or rebuilds it, creates
-/// no file and takes no write lock, and the facts give the same numbers
-/// without it.
+/// cross-reference route: it is brought up to date first, and when it
+/// cannot be had the answer is an error, not a count of the facts.
 async fn project_coverage(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -2521,8 +2401,8 @@ fn call_target(target: &str) -> Option<u64> {
 /// are a 400 `invalid_args`.
 ///
 /// The navigation index answers when it matches the project, like the
-/// cross-reference route: this route never builds or rebuilds it, and the
-/// facts give the same answer without it. The index reads the callees in
+/// cross-reference route: it is brought up to date first, and when it
+/// cannot be had the answer is an error. The index reads the callees in
 /// the function's bound as it lists the function; where that bound may
 /// not be the whole function (another bound starts at the same address,
 /// or reaches past it) the facts answer.
@@ -2568,23 +2448,24 @@ async fn project_callgraph(
     };
 
     let store = project_store(&project_id)?;
-    let nav = match damsel_project::nav::open_fresh(&store) {
-        Ok(Ok(nav)) => Some(nav),
-        Ok(Err(_)) | Err(_) => None,
-    };
-    // The functions of the project from the facts, read once and only
-    // when the index cannot answer.
-    let mut functions: Option<Vec<damsel_project::FunctionSummary>> = None;
+    // The index, brought up to date first; when it cannot be had the
+    // answer is an error, never a scan of the facts.
+    let nav = damsel_project::nav::open_for_reader(&store).map_err(store_failure)?;
     let address = match typed {
         Some(address) => address,
         None => {
-            let indexed = nav
-                .as_ref()
-                .and_then(|nav| indexed_functions_named(nav, selector).ok())
-                .filter(|addresses| !addresses.is_empty());
-            let found = match indexed {
-                Some(addresses) => one_address(addresses)?,
-                None => function_named(project_functions_of(&store, &mut functions)?, selector)?,
+            // The current names of every source's functions, then the
+            // symbol names of renamed functions.
+            let named = indexed_functions_named(&nav, selector).map_err(store_failure)?;
+            let found = if named.is_empty() {
+                let lookup = damsel_project::FunctionLookup::open(&store).map_err(store_failure)?;
+                one_address(
+                    lookup
+                        .symbol_named_addresses(selector)
+                        .map_err(store_failure)?,
+                )?
+            } else {
+                one_address(named)?
             };
             found.ok_or_else(|| {
                 ApiError::not_found(
@@ -2601,19 +2482,21 @@ async fn project_callgraph(
         )
     };
 
-    if let Some(nav) = &nav
-        && let Ok(Some(found)) = indexed_call_edges(nav, address, dir)
-    {
+    if let Some(found) = indexed_call_edges(&nav, address, dir).map_err(store_failure)? {
         if !found.node {
             return Err(not_a_function());
         }
         let name_of = |address: u64| -> Result<Option<String>, damsel_project::StoreError> {
             Ok(nav.function_at(address)?.and_then(|function| function.name))
         };
-        if let Ok(answer) = callgraph_answer(address, dir, &found, after, limit, &name_of) {
-            return Ok(Json(answer));
-        }
+        return callgraph_answer(address, dir, &found, after, limit, &name_of)
+            .map(Json)
+            .map_err(store_failure);
     }
+    // The index lists a bound of the function that is not the whole of it
+    // (`indexed_call_edges` is None): the facts say what the bound is, by
+    // design. This is no fallback for an index that failed.
+    let mut functions: Option<Vec<damsel_project::FunctionSummary>> = None;
     let functions = project_functions_of(&store, &mut functions)?;
     let found = scanned_call_edges(&store, functions, address, dir).map_err(store_failure)?;
     if !found.node {
@@ -2645,7 +2528,7 @@ fn project_functions_of<'a>(
 }
 
 /// The addresses of the functions whose current name is `name`, from the
-/// navigation index: the first group of [`function_named`].
+/// navigation index: the first group of names of the route.
 fn indexed_functions_named(
     nav: &damsel_project::nav::Nav,
     name: &str,
@@ -2863,6 +2746,7 @@ async fn project_summary(
     match damsel_decomp::summarize_named_indexed(&store, source.source_id, &function) {
         Ok(report) => Json(json!({ "summary": serde_json::to_value(&report).unwrap_or_default() }))
             .into_response(),
+        Err(damsel_decomp::SummaryError::Store(error)) => store_failure(error).into_response(),
         Err(e) => not_found("function_not_found", &e.to_string()),
     }
 }
@@ -3055,26 +2939,6 @@ fn resolve_name(
     one_address(image.symbol_addresses(name))
 }
 
-/// The function a name stands for: the current names of the functions,
-/// then the symbol names of renamed functions (the first two groups of
-/// [`resolve_name`], here from summaries read whole).
-fn function_named(
-    functions: &[damsel_project::FunctionSummary],
-    name: &str,
-) -> Result<Option<u64>, ApiError> {
-    let functions_named = |name_of: fn(&damsel_project::FunctionSummary) -> Option<&str>| {
-        functions
-            .iter()
-            .filter(|function| name_of(function) == Some(name))
-            .map(|function| function.address)
-            .collect::<Vec<_>>()
-    };
-    if let Some(address) = one_address(functions_named(|function| function.name.as_deref()))? {
-        return Ok(Some(address));
-    }
-    one_address(functions_named(|function| function.symbol_name.as_deref()))
-}
-
 /// The one address of a group of candidates for a name; none; or the
 /// refusal of a name that several addresses share.
 fn one_address(mut addresses: Vec<u64>) -> Result<Option<u64>, ApiError> {
@@ -3226,11 +3090,17 @@ fn project_store(project_id: &str) -> Result<damsel_project::StoreHandle, ApiErr
 fn store_failure(error: damsel_project::StoreError) -> ApiError {
     let status = match &error {
         damsel_project::StoreError::ProjectNotFound(_) => StatusCode::NOT_FOUND,
+        damsel_project::StoreError::IndexNotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
+    let mut response = crate::commands::common::map_store_error(error).to_error_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        // Another process is building the index: try again.
+        response.code = "index_busy";
+    }
     ApiError {
         status,
-        error: crate::commands::common::map_store_error(error).to_error_response(),
+        error: response,
     }
 }
 
@@ -3254,6 +3124,14 @@ fn annotation_entry(
         "value": value,
         "actor": actor,
     })
+}
+
+/// The address an object key spells as `{address:#x}` does, and no other
+/// spelling of it (no padding, no upper case).
+fn canonical_address(key: &str) -> Option<u64> {
+    key.strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .filter(|address| format!("{address:#x}") == key)
 }
 
 /// The function and kind an annotation request names. The function is
@@ -3355,12 +3233,7 @@ async fn add_annotation(
     check_annotation_value(kind, &request.value)?;
     // An address must be a function the project knows: a note on any
     // other address would show nowhere.
-    let known = match object
-        .key()
-        .strip_prefix("0x")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .filter(|address| format!("{address:#x}") == object.key())
-    {
+    let known = match canonical_address(object.key()) {
         Some(address) => damsel_project::FunctionLookup::open(&store)
             .and_then(|lookup| lookup.exists_at(address))
             .map_err(store_failure)?,

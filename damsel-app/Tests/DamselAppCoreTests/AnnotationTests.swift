@@ -1389,8 +1389,9 @@ final class AnnotationTests: XCTestCase {
         }
 
         XCTAssertEqual(found("rename function"), [.renameFunction])
-        // The Next and Previous Function commands have the word too.
-        XCTAssertEqual(found("function"), [.nextFunction, .previousFunction, .renameFunction])
+        // The Export Function Listing, Next Function and Previous Function
+        // commands have the word too.
+        XCTAssertEqual(found("function"), [.exportFunctionListing, .nextFunction, .previousFunction, .renameFunction])
         XCTAssertEqual(found("comment"), [.editFunctionComment])
         XCTAssertEqual(found("edit comment"), [.editFunctionComment])
         XCTAssertEqual(found("undo"), [.undoAnnotation])

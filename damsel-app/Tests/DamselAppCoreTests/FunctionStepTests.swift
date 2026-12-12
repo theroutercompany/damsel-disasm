@@ -405,7 +405,7 @@ final class FunctionStepTests: XCTestCase {
         XCTAssertEqual(found("next function"), [.nextFunction])
         XCTAssertEqual(found("previous function"), [.previousFunction])
         // The titles tie, so they come in the order of their titles.
-        XCTAssertEqual(found("function"), [.nextFunction, .previousFunction, .renameFunction])
+        XCTAssertEqual(found("function"), [.exportFunctionListing, .nextFunction, .previousFunction, .renameFunction])
         XCTAssertTrue(found("next").contains(.nextFunction))
         XCTAssertTrue(found("previous").contains(.previousFunction))
 

@@ -2,13 +2,12 @@
 //! for a section of the image cut into buckets of equal width, what the
 //! analysis found in each bucket.
 //!
-//! The rows come from the navigation index when one matches the project
-//! and from the facts otherwise, and both give the same numbers
+//! The rows come from the navigation index, brought up to date first
 //! ([`Rows`]); the geometry of the buckets and the extent of the functions
 //! are computed here, once, for both.
 
 use damsel_project::StoreError;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Buckets a request that names no `buckets` gets.
@@ -85,8 +84,7 @@ impl Tally {
     }
 }
 
-/// The rows of a project that the numbers are counted from. The index and
-/// the facts implement it, and the answers must not differ.
+/// The rows of a project that the numbers are counted from.
 pub(super) trait Rows {
     /// The functions that start in `range`, in address order, each with
     /// the end of its widest stored bound if it has one. A function is
@@ -132,145 +130,14 @@ impl Rows for damsel_project::nav::Nav {
     }
 }
 
-/// An address as the index reads one from a fact's object key: `0x` and
-/// hex digits, the prefix optional.
-fn parse_address(text: &str) -> Option<u64> {
-    u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()
-}
-
-/// The rows read from the facts, as the navigation index builds them.
-pub(super) struct FactRows {
-    /// Every function start, with the end of its widest bound.
-    starts: BTreeMap<u64, Option<u64>>,
-    strings: BTreeSet<u64>,
-    targets: BTreeSet<u64>,
-}
-
-impl FactRows {
-    /// One read of the seed, bound, reference and string facts.
-    pub fn read(store: &damsel_project::StoreHandle) -> Result<Self, StoreError> {
-        let facts = damsel_project::ProjectStore::facts_of_kinds(
-            store,
-            &["seed", "function_bound", "xref", "string"],
-        )?;
-        let mut starts: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-        for (start, end, _) in damsel_project::FunctionBounds::from_facts(&facts).iter() {
-            starts.insert(start, Some(end));
-        }
-        let mut strings = BTreeSet::new();
-        let mut targets = BTreeSet::new();
-        for fact in &facts {
-            let Some(object) = &fact.object_id else {
-                continue;
-            };
-            match (fact.kind.as_str(), object.kind()) {
-                ("seed", "function") => {
-                    if let Some(address) = parse_address(object.key()) {
-                        starts.entry(address).or_insert(None);
-                    }
-                }
-                ("string", _) => {
-                    strings.extend(parse_address(object.key()));
-                }
-                // The target of a reference is an address when its key
-                // is `0x` and hex digits, whatever kind of object it is.
-                ("xref", "instruction") => {
-                    if parse_address(object.key()).is_none() {
-                        continue;
-                    }
-                    let Some((_, target)) = fact.payload.split_once("|to=") else {
-                        continue;
-                    };
-                    let key = target.split_once(':').map_or(target, |(_, key)| key);
-                    targets.extend(key.strip_prefix("0x").and_then(parse_address));
-                }
-                _ => {}
-            }
-        }
-        Ok(Self {
-            starts,
-            strings,
-            targets,
-        })
-    }
-}
-
-/// `addresses` in `range` counted per bucket.
-fn bucket_addresses(
-    addresses: &BTreeSet<u64>,
-    range: &Range<u64>,
-    bucket_bytes: u64,
-    buckets: usize,
-) -> Vec<u64> {
-    let mut counts = vec![0u64; buckets];
-    if range.start < range.end && bucket_bytes > 0 {
-        for address in addresses.range(range.clone()) {
-            let bucket = (address - range.start) / bucket_bytes;
-            if let Some(slot) = usize::try_from(bucket)
-                .ok()
-                .and_then(|at| counts.get_mut(at))
-            {
-                *slot += 1;
-            }
-        }
-    }
-    counts
-}
-
-impl Rows for FactRows {
-    fn starts(&self, range: &Range<u64>) -> Result<Vec<(u64, Option<u64>)>, StoreError> {
-        if range.start >= range.end {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .starts
-            .range(range.clone())
-            .map(|(start, end)| (*start, *end))
-            .collect())
-    }
-
-    fn strings(
-        &self,
-        range: &Range<u64>,
-        bucket_bytes: u64,
-        buckets: usize,
-    ) -> Result<Vec<u64>, StoreError> {
-        Ok(bucket_addresses(
-            &self.strings,
-            range,
-            bucket_bytes,
-            buckets,
-        ))
-    }
-
-    fn targets(
-        &self,
-        range: &Range<u64>,
-        bucket_bytes: u64,
-        buckets: usize,
-    ) -> Result<Vec<u64>, StoreError> {
-        Ok(bucket_addresses(
-            &self.targets,
-            range,
-            bucket_bytes,
-            buckets,
-        ))
-    }
-}
-
-/// Run `count` on the navigation index when one matches the project, and
-/// on the facts when there is none, when it is stale or busy, or when it
-/// cannot answer. Never builds or repairs an index.
+/// Run `count` on the navigation index, brought up to date first. When
+/// the index cannot be had or read, the error is the answer: the facts
+/// are not counted instead.
 pub(super) fn with_rows<T>(
     store: &damsel_project::StoreHandle,
     count: impl Fn(&dyn Rows) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    if let Ok(Ok(nav)) = damsel_project::nav::open_fresh(store)
-        && let Ok(found) = count(&nav)
-    {
-        return Ok(found);
-    }
-    count(&FactRows::read(store)?)
+    count(&damsel_project::nav::open_for_reader(store)?)
 }
 
 /// The width of the buckets of a section of `size` bytes asked to be cut
@@ -434,6 +301,29 @@ pub(super) fn tally(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    /// `addresses` in `range` counted per bucket.
+    fn bucket_addresses(
+        addresses: &BTreeSet<u64>,
+        range: &Range<u64>,
+        bucket_bytes: u64,
+        buckets: usize,
+    ) -> Vec<u64> {
+        let mut counts = vec![0u64; buckets];
+        if range.start < range.end && bucket_bytes > 0 {
+            for address in addresses.range(range.clone()) {
+                let bucket = (address - range.start) / bucket_bytes;
+                if let Some(slot) = usize::try_from(bucket)
+                    .ok()
+                    .and_then(|at| counts.get_mut(at))
+                {
+                    *slot += 1;
+                }
+            }
+        }
+        counts
+    }
 
     /// Rows held in memory, for the tests of the arithmetic.
     struct Fixed {
