@@ -202,7 +202,10 @@ fn arm64_variadic_import_shows_fixed_arguments_and_the_stack_marker() {
     ], &[(0x100c, "_printf", Naming::MachOStub)]);
     // Apple arm64 passes variadic arguments on the stack, not in x1.
     assert!(
-        has(&lines, "printf(0x1010 /* + variadic on stack */);"),
+        has(
+            &lines,
+            "printf(0x1010 /* variadic args on stack not shown */);"
+        ),
         "{}",
         listing(&lines)
     );
@@ -331,4 +334,83 @@ fn x86_64_prototype_arity_wins() {
 fn x86_64_macho_stub_import_loses_one_underscore() {
     let lines = x86_64(&X86_TWO, 0x100a, "_puts", Naming::MachOStub);
     assert!(has(&lines, "puts(0x1);"), "{}", listing(&lines));
+}
+
+/// 1000: call 0x1020; 1005: call 0x1020; 100a: ret
+const X86_CALLS: [u8; 11] = [
+    0xe8, 0x1b, 0x00, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+];
+
+/// 1000: test rdi, rdi; 1003: je 0x100b; 1005: push rax; 1006: call 0x1020;
+/// 100b: ret
+const X86_PUSH_CALL: [u8; 12] = [
+    0x48, 0x85, 0xff, 0x74, 0x06, 0x50, 0xe8, 0x15, 0x00, 0x00, 0x00, 0xc3,
+];
+
+fn arm64_malloc(word: u32) -> Vec<String> {
+    arm64(
+        &[
+            word, 0x94000003, // 1004: bl 0x1010
+            0xd65f03c0, // 1008: ret
+        ],
+        &[(0x1004, "_malloc", Naming::MachOStub)],
+    )
+}
+
+#[test]
+fn arm64_w_register_minus_one_is_a_32_bit_argument() {
+    let lines = arm64_malloc(0x12800000); // 1000: mov w0, #-1
+    assert!(has(&lines, "malloc(0xffffffff);"), "{}", listing(&lines));
+}
+
+#[test]
+fn arm64_w_register_minus_two_is_a_32_bit_argument() {
+    let lines = arm64_malloc(0x12800020); // 1000: mov w0, #-2
+    assert!(has(&lines, "malloc(0xfffffffe);"), "{}", listing(&lines));
+}
+
+#[test]
+fn arm64_w_register_high_constant_is_a_32_bit_argument() {
+    let lines = arm64_malloc(0x128001e0); // 1000: mov w0, #0xfffffff0
+    assert!(has(&lines, "malloc(0xfffffff0);"), "{}", listing(&lines));
+}
+
+#[test]
+fn x86_64_edi_minus_one_is_a_32_bit_argument() {
+    // 1000: mov edi, -1; 1005: call 0x1020; 100a: ret
+    let bytes = [
+        0xbf, 0xff, 0xff, 0xff, 0xff, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+    ];
+    let lines = x86_64(&bytes, 0x1005, "malloc", Naming::ElfStub);
+    assert!(has(&lines, "malloc(0xffffffff);"), "{}", listing(&lines));
+}
+
+#[test]
+fn x86_64_function_with_only_stack_writes_names_sysv_registers() {
+    let lines = x86_64(&X86_PUSH_CALL, 0x1006, "puts", Naming::ElfStub);
+    assert!(has(&lines, "puts(arg0);"), "{}", listing(&lines));
+    assert!(!listing(&lines).contains("x0"), "{}", listing(&lines));
+}
+
+#[test]
+fn x86_64_function_with_only_calls_names_sysv_registers() {
+    let lines = x86_64(&X86_CALLS, 0x1005, "strcmp", Naming::ElfStub);
+    assert!(has(&lines, "strcmp(rdi, rsi);"), "{}", listing(&lines));
+}
+
+#[test]
+fn x86_64_macho_variadic_import_has_no_stack_marker() {
+    let lines = x86_64(&X86_CALLS, 0x1005, "_printf", Naming::MachOStub);
+    assert!(has(&lines, "printf(rdi);"), "{}", listing(&lines));
+    assert!(!listing(&lines).contains("variadic"), "{}", listing(&lines));
+}
+
+#[test]
+fn macho_import_without_the_underscore_has_no_prototype() {
+    let lines = x86_64(&X86_TWO, 0x100a, "puts", Naming::MachOStub);
+    assert!(
+        has(&lines, "puts(0x1, 0x2 /* inferred: 2 args */);"),
+        "{}",
+        listing(&lines)
+    );
 }
