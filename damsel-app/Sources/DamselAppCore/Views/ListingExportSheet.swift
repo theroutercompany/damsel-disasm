@@ -13,7 +13,7 @@ struct ListingExportSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Export Function Listing")
                     .font(.headline)
-                Text("\(state.functionName) · \(state.instructionCount) instructions")
+                Text(ListingExport.subtitle(function: state.functionName, count: state.instructionCount))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 

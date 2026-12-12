@@ -59,9 +59,14 @@ enum ListingExport {
     /// How many instructions one request asks for when nothing known ends
     /// the function.
     static let pageSize = 4096
-    /// How many requests one export sends at most: the pages of the
-    /// bound, and two more for the rows of the next function.
-    static let maxPages = 7
+    /// How many requests one export sends at most for a bound of `limit`
+    /// instructions: a page of the server may hold only a thousand
+    /// instructions, and eight more requests cover the rows of the next
+    /// function. A server that never reaches the end of the function
+    /// stops here.
+    static func maxRequests(limit: Int) -> Int {
+        limit / 1000 + 8
+    }
     /// How many lines the sheet previews.
     static let previewLines = 200
 
@@ -142,18 +147,27 @@ enum ListingExport {
         }
     }
 
+    /// `1 instruction`, `16 instructions`.
+    static func countText(_ count: Int) -> String {
+        "\(count) \(count == 1 ? "instruction" : "instructions")"
+    }
+
+    /// The subtitle of the sheet: the escaped name and the count.
+    static func subtitle(function: String, count: Int) -> String {
+        escaped(function) + " \u{B7} " + countText(count)
+    }
+
     static func lines(file: String, architecture: String, function: String, rows: [InstructionRow]) -> [String] {
         let addresses = rows.map { DamselFormat.address($0.address) }
         let addressWidth = addresses.map(\.count).max() ?? 0
         let bytes = rows.map { bytesText(of: $0, architecture: architecture) }
         let anyBytes = bytes.contains { !$0.isEmpty }
         let bytesWidth = max(2, bytes.map(\.count).max() ?? 0)
-        let noun = rows.count == 1 ? "instruction" : "instructions"
 
         var result = [
             trimmed("; file: " + escaped(file)),
             trimmed("; architecture: " + escaped(architecture)),
-            trimmed("; function: " + escaped(function) + " (\(rows.count) \(noun))"),
+            trimmed("; function: " + escaped(function) + " (\(countText(rows.count)))"),
             "",
         ]
         for (index, row) in rows.enumerated() {
@@ -238,9 +252,11 @@ enum ListingExport {
     // MARK: - The name of the file
 
     /// `<file>-<function>.s` or `.md`. Slashes, colons and control
-    /// characters are written as underscores, leading dots are dropped,
-    /// and each part is cut after 50 characters. With neither part the
-    /// name is `listing`.
+    /// characters are written as underscores. Leading dots, dashes and
+    /// spaces are dropped, so that a name never starts with `-`, each
+    /// part is cut after 50 characters, and spaces at the ends are
+    /// trimmed after each step. With neither part the name is
+    /// `listing`.
     static func fileName(file: String?, function: String, format: ListingExportFormat) -> String {
         let parts = [fileNamePart(file ?? ""), fileNamePart(function)].filter { !$0.isEmpty }
         let base = parts.isEmpty ? "listing" : parts.joined(separator: "-")
@@ -250,17 +266,14 @@ enum ListingExport {
     private static func fileNamePart(_ text: String) -> String {
         var safe = ""
         for scalar in text.unicodeScalars {
-            if scalar == "/" || scalar == ":" || isHidden(scalar) || scalar == "\r" || scalar == "\n" || scalar == "\t" {
+            if scalar == "/" || scalar == ":" || isHidden(scalar) {
                 safe += "_"
             } else {
                 safe.unicodeScalars.append(scalar)
             }
         }
-        safe = safe.trimmingCharacters(in: .whitespaces)
-        while safe.hasPrefix(".") {
-            safe.removeFirst()
-        }
-        return String(safe.prefix(50))
+        safe = String(safe.drop(while: { $0 == "." || $0 == "-" || $0.isWhitespace }))
+        return String(safe.prefix(50)).trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: - The extent of the function

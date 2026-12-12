@@ -2586,8 +2586,10 @@ public final class WorkbenchStore: ObservableObject {
 
     /// Asks the server for the rows of the function, page after page.
     /// Returns nil when a newer export or another image took the place of
-    /// this one. `isOver` is true when the rows pass `limit`, or the pages
-    /// of the bound do not reach the end of the function.
+    /// this one. The pages go on while the function is not whole and its
+    /// rows are within `limit`. `isOver` is true when the rows pass
+    /// `limit`, or the requests allowed for the bound do not reach the end
+    /// of the function.
     private func fetchListingRows(
         _ extent: ListingExtent,
         client: any WorkbenchAPIClient,
@@ -2597,13 +2599,20 @@ public final class WorkbenchStore: ObservableObject {
     ) async throws -> (rows: [InstructionRow], isOver: Bool)? {
         var from = extent.start
         var rows: [InstructionRow] = []
-        for _ in 0..<ListingExport.maxPages {
+        let maxRequests = ListingExport.maxRequests(limit: limit)
+        var requestCount = 0
+        while requestCount < maxRequests {
+            requestCount += 1
             let window = extent.end.map { DisasmWindow(to: AddressValue($0).requestString) }
                 ?? DisasmWindow(limit: String(ListingExport.pageSize))
             let request = DisasmAPIRequest(
                 target: DisasmTarget(kind: .address, value: AddressValue(from).requestString),
                 window: window,
-                options: DisasmOptions(includeAnnotations: true, includeValueFlow: false, includeAnalysis: false)
+                options: DisasmOptions(
+                    includeAnnotations: includeAnnotations,
+                    includeValueFlow: false,
+                    includeAnalysis: false
+                )
             )
             let payload = try await client.disassemble(imageId: imageId, request: request)
             guard requestID == listingExportRequestID, loadedImage?.imageId == imageId else {
