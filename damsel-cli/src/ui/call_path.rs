@@ -276,12 +276,13 @@ pub(super) enum Unwind {
     /// The image has none (or is not an ELF).
     #[default]
     None,
-    /// Every FDE was read.
+    /// Every record was read.
     Read,
-    /// Only the first [`UNWIND_MAX_FDES`] FDEs were read.
+    /// The table was cut: only the first [`UNWIND_MAX_FDES`] FDEs (or
+    /// [`UNWIND_MAX_CIES`] CIEs) were read.
     Partial,
-    /// The table was not read: a CIE is far longer than a real one, or the
-    /// work the parser would do on it is beyond [`UNWIND_BUDGET`].
+    /// None of its FDEs could be read: each points at a record that is not
+    /// a CIE of the table, or at a CIE with no readable encoding.
     Skipped,
 }
 
@@ -296,67 +297,177 @@ impl Unwind {
     }
 }
 
-/// The longest CIE read: real ones are tens of bytes. The parser reads the
-/// CIE of each FDE again, so a long one makes the work its size times the
-/// number of FDEs.
-const UNWIND_MAX_CIE: usize = 1024;
 /// The most FDEs read.
 const UNWIND_MAX_FDES: usize = 1 << 21;
-/// The most work the parser may be given, as FDEs times the longest CIE.
-const UNWIND_BUDGET: u64 = 1 << 26;
+/// The most CIEs kept (real tables have a handful).
+const UNWIND_MAX_CIES: usize = 1 << 16;
+/// The longest augmentation string of a CIE read (real ones are `zR`,
+/// `zPLR` and the like).
+const UNWIND_MAX_AUGMENTATION: usize = 64;
+/// The pointer encoding of an FDE whose CIE has no `z` augmentation:
+/// `DW_EH_PE_pcrel | DW_EH_PE_sdata4`, which GCC and Clang emit (the same
+/// the parser of `damsel_elf` assumes).
+const UNWIND_DEFAULT_ENCODING: u8 = 0x1b;
 
-/// How much of `.eh_frame` is safe to give the parser, from a walk over its
-/// record headers (the walk reads no CIE body): the length to give, or
-/// `None` when a CIE is too long or the work too large. The second is
-/// whether the table was cut at [`UNWIND_MAX_FDES`] FDEs.
-fn safe_unwind_prefix(data: &[u8]) -> Option<(usize, bool)> {
-    let mut offset = 0usize;
-    let mut longest = 0usize;
-    let mut fdes = 0usize;
-    while offset + 8 <= data.len() {
-        let word = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes"));
-        let (header, length) = match word {
-            0 => break,
-            0xffff_ffff => {
-                let Some(extended) = data.get(offset + 4..offset + 12) else {
-                    break;
-                };
-                let length = u64::from_le_bytes(extended.try_into().expect("8 bytes"));
-                (12, usize::try_from(length).ok()?)
+/// The size of the LEB128 at `cursor`, which is passed (at most 10 bytes).
+fn skip_leb128(body: &[u8], cursor: &mut usize) -> Option<()> {
+    let bytes = body.get(*cursor..)?;
+    let length = bytes.iter().take(10).position(|byte| byte & 0x80 == 0)?;
+    *cursor += length + 1;
+    Some(())
+}
+
+/// The size in bytes of a fixed-size `DW_EH_PE` format (`None` for the
+/// others: the LEB128 ones, which no FDE of a real toolchain uses).
+fn encoded_size(format: u8) -> Option<usize> {
+    match format {
+        0x00 | 0x04 | 0x0c => Some(8),
+        0x03 | 0x0b => Some(4),
+        0x02 | 0x0a => Some(2),
+        _ => None,
+    }
+}
+
+/// The FDE pointer encoding of the CIE whose bytes after its id are `body`:
+/// the `R` of its augmentation, `absptr` for a `z` augmentation without
+/// `R`, [`UNWIND_DEFAULT_ENCODING`] with no `z`. `None` when the CIE has no
+/// readable encoding (an augmentation that is too long or not ended, a
+/// letter that is not known, a field that runs out). The work is bounded
+/// by the constants above, not by the length of the CIE.
+fn cie_encoding(body: &[u8]) -> Option<u8> {
+    let version = *body.first()?;
+    let rest = body.get(1..)?;
+    let length = rest
+        .iter()
+        .take(UNWIND_MAX_AUGMENTATION + 1)
+        .position(|byte| *byte == 0)?;
+    let Some(letters) = rest[..length].strip_prefix(b"z") else {
+        return Some(UNWIND_DEFAULT_ENCODING);
+    };
+    let mut cursor = 1 + length + 1;
+    skip_leb128(body, &mut cursor)?; // code alignment factor
+    skip_leb128(body, &mut cursor)?; // data alignment factor
+    if version == 1 {
+        cursor += 1; // return address register (u8)
+    } else {
+        skip_leb128(body, &mut cursor)?;
+    }
+    skip_leb128(body, &mut cursor)?; // augmentation data length
+    for letter in letters {
+        match letter {
+            b'R' => return body.get(cursor).copied(),
+            b'L' => cursor += 1,
+            b'P' => {
+                let encoding = *body.get(cursor)?;
+                cursor += 1 + encoded_size(encoding & 0x0f)?;
             }
-            word => (4, word as usize),
-        };
-        let end = offset.checked_add(header)?.checked_add(length)?;
-        if end > data.len() || length < 4 {
+            b'S' | b'B' => {}
+            _ => return None,
+        }
+    }
+    Some(0) // `z` without `R`: absptr
+}
+
+/// One fixed-size `DW_EH_PE` value of `format` at the start of `bytes`.
+fn read_encoded(bytes: &[u8], format: u8) -> Option<i128> {
+    let size = encoded_size(format)?;
+    let bytes = bytes.get(..size)?;
+    let mut word = [0u8; 8];
+    word[..size].copy_from_slice(bytes);
+    let value = u64::from_le_bytes(word);
+    Some(match format {
+        0x00 | 0x04 | 0x02 | 0x03 => i128::from(value),
+        0x0a => i128::from(value as u16 as i16),
+        0x0b => i128::from(value as u32 as i32),
+        _ => i128::from(value as i64),
+    })
+}
+
+/// The start of the function of the FDE whose fields (after its CIE
+/// pointer) are `fields`, at the address `field_vaddr`, read with the
+/// pointer `encoding`. The outer `None` is an FDE that cannot be read
+/// (an encoding that is not supported, a field that runs out, an extent
+/// out of the address space); the inner one is an FDE of no function (an
+/// empty extent or a start of zero).
+fn fde_start(fields: &[u8], encoding: u8, field_vaddr: i128) -> Option<Option<u64>> {
+    let base = match encoding & 0xf0 {
+        0x00 => 0,           // absolute
+        0x10 => field_vaddr, // pcrel
+        _ => return None,
+    };
+    let format = encoding & 0x0f;
+    let pc_begin = read_encoded(fields, format)?;
+    let pc_range = read_encoded(fields.get(encoded_size(format)?..)?, format)?;
+    let start = u64::try_from(base + pc_begin).ok()?;
+    let end = u64::try_from(base + pc_begin + pc_range).ok()?;
+    Some((end > start && start > 0).then_some(start))
+}
+
+/// The function starts of the FDEs of `.eh_frame` (`data`, at `vaddr`), from
+/// one walk over its records. The pointer encoding of each CIE at a record
+/// boundary is read once, and an FDE is read only through such a CIE: an
+/// FDE that points anywhere else (into the body of another record) is
+/// skipped, so the work is linear in the size of the section. Reading stops
+/// at [`UNWIND_MAX_FDES`] FDEs or [`UNWIND_MAX_CIES`] CIEs.
+fn read_unwind(data: &[u8], vaddr: u64) -> (Vec<u64>, Unwind) {
+    let mut starts = Vec::new();
+    // (offset, encoding) of the CIEs walked, in the order of the offsets.
+    let mut cies: Vec<(usize, Option<u8>)> = Vec::new();
+    let (mut fdes, mut unreadable, mut cut) = (0usize, 0usize, false);
+    let mut offset = 0usize;
+    while offset + 8 <= data.len() {
+        let length = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes"));
+        // The end marker, or a 64-bit length (which the parser stops at too).
+        if length == 0 || length == 0xffff_ffff || length < 4 {
             break;
         }
-        let id = u32::from_le_bytes(
-            data.get(offset + header..offset + header + 4)?
-                .try_into()
-                .expect("4 bytes"),
-        );
+        let Some(end) = (offset + 4).checked_add(length as usize) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        let id = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().expect("4 bytes"));
         if id == 0 {
-            longest = longest.max(length);
-            if longest > UNWIND_MAX_CIE {
-                return None;
+            if cies.len() == UNWIND_MAX_CIES {
+                cut = true;
+                break;
             }
+            cies.push((offset, cie_encoding(&data[offset + 8..end])));
         } else {
             if fdes == UNWIND_MAX_FDES {
-                return Some((offset, true));
+                cut = true;
+                break;
             }
             fdes += 1;
+            // The CIE pointer counts back from its own field.
+            let encoding = (offset + 4)
+                .checked_sub(id as usize)
+                .and_then(|cie| cies.binary_search_by_key(&cie, |(at, _)| *at).ok())
+                .and_then(|found| cies[found].1);
+            let field = offset + 8;
+            let field_vaddr = i128::from(vaddr) + field as i128;
+            match encoding.and_then(|encoding| fde_start(&data[field..end], encoding, field_vaddr)) {
+                Some(Some(start)) => starts.push(start),
+                Some(None) => {}
+                None => unreadable += 1,
+            }
         }
         offset = end;
     }
-    let work = fdes as u64 * longest.max(1) as u64;
-    (work <= UNWIND_BUDGET).then_some((offset.min(data.len()), false))
+    let unwind = if cut {
+        Unwind::Partial
+    } else if unreadable > 0 && starts.is_empty() {
+        Unwind::Skipped
+    } else {
+        Unwind::Read
+    };
+    (starts, unwind)
 }
 
 /// The function starts that an ELF's `.eh_frame` lists (one FDE for each
 /// function that unwinds): the starts of the functions a stripped image has
 /// no symbol for, which would else be read as part of the function below.
-/// A table that would take the parser long (a CIE far longer than real ones,
-/// read again for each FDE) is not read, and the answer says so.
 fn unwind_starts(image: &ServedImage) -> (Vec<u64>, Unwind) {
     let ServedImage::Elf(elf) = image else {
         return (Vec::new(), Unwind::None);
@@ -369,15 +480,7 @@ fn unwind_starts(image: &ServedImage) -> (Vec<u64>, Unwind) {
         return (Vec::new(), Unwind::None);
     };
     let size = usize::try_from(section.size).unwrap_or(0).min(1 << 28);
-    let data = image.bytes_at(section.address, size);
-    let Some((length, cut)) = safe_unwind_prefix(data) else {
-        return (Vec::new(), Unwind::Skipped);
-    };
-    let starts = damsel_elf::parse_eh_frame(&data[..length], section.address)
-        .into_iter()
-        .map(|fde| fde.start)
-        .collect();
-    (starts, if cut { Unwind::Partial } else { Unwind::Read })
+    read_unwind(image.bytes_at(section.address, size), section.address)
 }
 
 /// The address of `main`, where the image has a function of that name.
@@ -1786,7 +1889,11 @@ mod tests {
         assert_eq!(index.unwind, Unwind::Read);
         assert_eq!(index.unwind.name(), "read");
         // Short CIEs and a few FDEs are read whole.
-        let image = crafted_unwind_image(24, 24 + 16 * 8);
+        let mut frame = real_cie();
+        for number in 0..8 {
+            frame.extend_from_slice(&small_fde(24 + 16 * number, 0));
+        }
+        let image = image_with_frame(frame);
         let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
         assert_eq!(index.unwind, Unwind::Read);
         assert!(index.nodes.contains(&0x40_0100));
@@ -1965,19 +2072,52 @@ mod tests {
     }
 
     #[test]
-    fn the_unwind_walk_bounds_cies_and_fdes() {
-        let cie = |size: usize| {
-            let mut bytes = vec![0u8; size];
-            bytes[0..4].copy_from_slice(&((size - 4) as u32).to_le_bytes());
+    fn the_cie_encoding_is_read_within_bounds() {
+        // zR, code 1, data -8, return register 16, 1 byte of data, R.
+        let body = |aug: &[u8], rest: &[u8]| {
+            let mut bytes = vec![1u8];
+            bytes.extend_from_slice(aug);
+            bytes.push(0);
+            bytes.extend_from_slice(rest);
             bytes
         };
-        assert_eq!(safe_unwind_prefix(&cie(24)), Some((24, false)));
-        assert_eq!(safe_unwind_prefix(&cie(UNWIND_MAX_CIE + 8)), None);
-        // An extended length is walked too.
+        assert_eq!(cie_encoding(&body(b"zR", &[1, 0x78, 16, 1, 0x1b])), Some(0x1b));
+        assert_eq!(cie_encoding(&body(b"zR", &[1, 0x78, 16, 1, 0x03])), Some(0x03));
+        assert_eq!(cie_encoding(&body(b"zPLR", &[1, 0x78, 16, 7, 0x03, 0, 0, 0, 0, 0x1b, 0x1b])), Some(0x1b));
+        assert_eq!(cie_encoding(&body(b"z", &[1, 0x78, 16, 0])), Some(0));
+        assert_eq!(cie_encoding(&body(b"", &[1, 0x78, 16])), Some(UNWIND_DEFAULT_ENCODING));
+        // An unknown letter, an augmentation that does not end within 64
+        // bytes, and a LEB128 that does not end within 10 are no encoding.
+        assert_eq!(cie_encoding(&body(b"zX", &[1, 0x78, 16, 1, 0x1b])), None);
+        assert_eq!(cie_encoding(&[1, b'z', b'A', b'A', b'A']), None);
+        let mut long = vec![1u8, b'z'];
+        long.extend(std::iter::repeat_n(b'A', UNWIND_MAX_AUGMENTATION + 8));
+        long.push(0);
+        assert_eq!(cie_encoding(&long), None);
+        let mut leb = body(b"zR", &[]);
+        leb.extend(std::iter::repeat_n(0x80u8, 600));
+        assert_eq!(cie_encoding(&leb), None);
+    }
+
+    #[test]
+    fn the_unwind_walk_stops_at_the_end_marker_and_at_a_record_that_runs_out() {
+        let mut frame = real_cie();
+        assert_eq!(read_unwind(&frame, 0x1000), (Vec::new(), Unwind::Read));
+        // An extended length ends the walk, as it does the parser's.
         let mut long = vec![0u8; 24];
         long[0..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         long[4..12].copy_from_slice(&((1u64 << 40) + 8).to_le_bytes());
-        assert_eq!(safe_unwind_prefix(&long), Some((0, false)));
+        assert_eq!(read_unwind(&long, 0), (Vec::new(), Unwind::Read));
+        // An FDE whose CIE pointer names no CIE (here, itself) is skipped.
+        frame.extend_from_slice(&small_fde(24, 24));
+        assert_eq!(read_unwind(&frame, BASE + FRAME as u64), (Vec::new(), Unwind::Skipped));
+        // The same FDE of the CIE gives its start.
+        frame.truncate(24);
+        frame.extend_from_slice(&small_fde(24, 0));
+        assert_eq!(
+            read_unwind(&frame, BASE + FRAME as u64),
+            (vec![BASE + TEXT as u64], Unwind::Read)
+        );
     }
 
     #[test]
