@@ -36,6 +36,9 @@ GitHub prerelease conventions:
   size of 0 and `shmat` are followed; history is dropped when `mremap`
   shrinks in place or replaces with `MREMAP_FIXED`, and at `execve`; tagged
   addresses on arm64 are untagged; the process walk has a limit of 10 s.
+  `shmdt` forgets only memory it detached; a SysV segment made executable
+  by `mprotect` beside a writable attachment is noted; after 2,048 written
+  segments every executable attach is saved and the history is noted full.
 - ELF: the PLT entries of a linked x86_64 or aarch64 image are named from
   their imports. Each entry (`.plt`, `.plt.sec`, `.plt.got`) is matched to
   the dynamic relocation (`JUMP_SLOT`, `GLOB_DAT`) of the GOT slot its code

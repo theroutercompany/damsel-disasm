@@ -1189,6 +1189,32 @@ mod linux_run {
         (family, cut)
     }
 
+    /// The children of `me` in any state, zombies included (one look at
+    /// `/proc`, bounded as `family` is): a child that has ended and has not
+    /// been waited for yet is still its parent's to wait for.
+    fn children_of(me: u32) -> Vec<(u32, u64)> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten().take(10 * MAX_PROCESSES) {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Some((_, parent, start)) = stat_full(pid)
+                && parent == me
+                && children.len() < MAX_PROCESSES
+            {
+                children.push((pid, start));
+            }
+        }
+        children
+    }
+
     /// The processes below `roots` in `family` (at most `MAX_PROCESSES`),
     /// and whether the bound cut the walk.
     pub(super) fn below(
@@ -1383,7 +1409,7 @@ mod linux_run {
             let (look, cut_look) = family();
             let (below_me, cut_walk) = below(&look, &[me]);
             before = below_me;
-            direct = look.get(&me).cloned().unwrap_or_default();
+            direct = children_of(me);
             if cut_look || cut_walk {
                 run_notes_before.push(CaptureNote {
                     kind: "process_walk_bounded".to_string(),
@@ -1601,10 +1627,17 @@ mod linux_run {
         let mut quiet = 0;
         for _ in 0..MAX_ROUNDS {
             if Instant::now() >= until {
-                // The cap is passed: what was found is killed once, so
-                // that it is not left stopped or running.
+                // The cap is passed: what was found, and what was handed to
+                // this process since the last look, is killed once, so that
+                // it is not left stopped or running.
                 *cut = true;
+                if let Some(owned) = owned {
+                    adopt(owned.me, owned.before, known, cut);
+                }
                 kill_running(known);
+                if let Some(owned) = owned {
+                    reap(owned.me, owned.direct);
+                }
                 return;
             }
             let fresh = owned.map_or(0, |owned| adopt(owned.me, owned.before, known, cut));

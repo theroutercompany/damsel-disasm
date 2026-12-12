@@ -147,6 +147,7 @@ state = {
     "pending": {},
     "started": False,
     "ever_full": False,
+    "shm_full": False,
     "forks": 0,
 }
 last_stop = {
@@ -163,9 +164,9 @@ ever_writable = {}
 # SysV segments (by inode of the attachment) that were attached writable,
 # by process.
 shm_written = {}
-# The SysV attachments of a process that exist now, as
-# {start: (segment, writable, executable)}, kept to MAX_EVER_RANGES.
-shm_attached = {}
+# The processes that attached a SysV segment (the attachments themselves
+# are read from the memory map when they are needed).
+shm_seen = set()
 fork_points = set()
 exec_points = set()
 
@@ -601,7 +602,7 @@ def forget_process(pid):
     """Nothing is known any more of the memory of `pid`."""
     ever_writable.pop(pid, None)
     shm_written.pop(pid, None)
-    shm_attached.pop(pid, None)
+    shm_seen.discard(pid)
     for key in [key for key in state["pending"] if key[0] == pid]:
         del state["pending"][key]
 
@@ -653,28 +654,72 @@ def follow_move(pid, pending, new_address):
         forget_writable(pid, low, high - low)
 
 
-def segment_at(maps_text_pid, address):
-    """(start, end, perms, inode) of the mapping that holds `address`."""
+def shm_maps(pid):
+    """The mappings of `pid` as (start, end, perms, offset, inode, name)
+    tuples, or None when the map cannot be read."""
     try:
-        with open("/proc/%d/maps" % maps_text_pid, "rb") as handle:
+        with open("/proc/%d/maps" % pid, "rb") as handle:
             data = handle.read(MAX_MAPS_BYTES + 1)
     except OSError:
         return None
     if len(data) > MAX_MAPS_BYTES:
         return None
+    lines = []
     for line in data.decode("utf-8", "replace").splitlines():
         parts = line.split(None, 5)
         if len(parts) < 5:
             continue
         low, _, high = parts[0].partition("-")
         try:
-            start, end = int(low, 16), int(high, 16)
-            inode = int(parts[4])
+            lines.append(
+                (
+                    int(low, 16),
+                    int(high, 16),
+                    parts[1],
+                    int(parts[2], 16),
+                    int(parts[4]),
+                    parts[5] if len(parts) > 5 else "",
+                )
+            )
         except ValueError:
             continue
-        if start <= address < end:
-            return (start, end, parts[1], inode)
+    return lines
+
+
+def mapping_at(lines, address):
+    for line in lines:
+        if line[0] <= address < line[1]:
+            return line
     return None
+
+
+def other_attachments(lines, line):
+    """The mappings of the same SysV segment as `line` (same inode and
+    name) that reach some of the same bytes of it, at another address."""
+    start, end, _, offset, inode, name = line
+    if not inode:
+        return []
+    return [
+        other
+        for other in lines
+        if other[4] == inode
+        and other[5] == name
+        and other[0] != start
+        and other[3] < offset + (end - start)
+        and offset < other[3] + (other[1] - other[0])
+    ]
+
+
+def note_shared_writable_and_executable(syscall, line, inferior, thread):
+    note(
+        "shared_writable_and_executable",
+        syscall=syscall,
+        address=line[0],
+        size=line[1] - line[0],
+        pid=inferior.pid,
+        tid=thread.ptid[1],
+        why="a segment is writable at one address and executable at another at the same time: only the bytes at the moment the executable attachment appears are saved, and a write through the other attachment later is not seen",
+    )
 
 
 def finish_shmat(pending, result, inferior, thread):
@@ -683,42 +728,40 @@ def finish_shmat(pending, result, inferior, thread):
     as memory that was written. Executable: a segment that was attached
     writable is memory the program wrote (saved now). A segment that is
     writable at one address and executable at another at the same time
-    (in either order) is noted: a write through the one is not seen at
-    the other."""
+    (in either order, whatever made it so) is noted: a write through the
+    one is not seen at the other."""
     address = result & 0xFFFFFFFFFFFFFFFF
-    found = segment_at(inferior.pid, address)
+    shm_seen.add(inferior.pid)
+    lines = shm_maps(inferior.pid)
+    if lines is None:
+        note("maps_unreadable", syscall="shmat", pid=inferior.pid)
+        return None
+    found = mapping_at(lines, address)
     if found is None:
         return None
-    start, end, perms, inode = found
+    start, end, perms, _, inode, _ = found
     written = shm_written.setdefault(inferior.pid, set())
-    attached = shm_attached.setdefault(inferior.pid, {})
     writable = "w" in perms
     executable = "x" in perms
     was_written = inode in written
-    other = [
-        (other_writable, other_executable)
-        for other_inode, other_writable, other_executable in attached.values()
-        if other_inode == inode
-    ]
-    if len(attached) < MAX_EVER_RANGES:
-        attached[start] = (inode, writable, executable)
+    other = other_attachments(lines, found)
+    if writable and not was_written:
+        if len(written) < MAX_EVER_RANGES:
+            written.add(inode)
+        elif not state["shm_full"]:
+            state["shm_full"] = True
+            note(
+                "writable_history_full",
+                why="more than %d segments were attached writable; later ones are not remembered, so from now on every segment attached executable is saved at the attach as if it had been written"
+                % MAX_EVER_RANGES,
+            )
     if writable or was_written:
         remember_writable(inferior.pid, start, end - start)
-    if writable and len(written) < MAX_EVER_RANGES:
-        written.add(inode)
-    if (writable and (executable or any(x for _, x in other))) or (
-        executable and any(w for w, _ in other)
+    if (writable and (executable or any("x" in o[2] for o in other))) or (
+        executable and any("w" in o[2] for o in other)
     ):
         if not (writable and executable):
-            note(
-                "shared_writable_and_executable",
-                syscall="shmat",
-                address=start,
-                size=end - start,
-                pid=inferior.pid,
-                tid=thread.ptid[1],
-                why="a segment is writable at one address and executable at another at the same time: only the bytes at the moment the executable attachment appears are saved, and a write through the other attachment later is not seen",
-            )
+            note_shared_writable_and_executable("shmat", found, inferior, thread)
     if not executable:
         return None
     if writable:
@@ -733,7 +776,7 @@ def finish_shmat(pending, result, inferior, thread):
             why="a segment attached writable and executable; the memory holds no code yet, nothing was saved",
         )
         return None
-    if not was_written:
+    if not (was_written or state["shm_full"]):
         return None
     maps = read_maps(inferior.pid)
     hit, _ = capture(
@@ -747,13 +790,62 @@ def finish_shmat(pending, result, inferior, thread):
     return hit
 
 
+def attachment_parts(lines, address):
+    """The mappings that a `shmdt` of `address` ends: the one that starts
+    there and, when it is a SysV segment, the ones that continue it (an
+    attachment that `mprotect` split is several mappings)."""
+    first = None
+    for at, line in enumerate(lines):
+        if line[0] == address:
+            first = at
+            break
+    if first is None:
+        return []
+    line = lines[first]
+    parts = [line]
+    if line[4] and line[5].startswith("/SYSV"):
+        for nxt in lines[first + 1 :]:
+            last = parts[-1]
+            if (
+                nxt[0] != last[1]
+                or nxt[4] != line[4]
+                or nxt[5] != line[5]
+                or nxt[3] != nxt[0] - address + line[3]
+            ):
+                break
+            parts.append(nxt)
+    return [(part[0], part[1], part[4]) for part in parts]
+
+
 def finish_shmdt(pending, inferior):
-    """A SysV attachment was detached: the address is unmapped, so what
-    was known of it as writable is gone (the segment itself keeps its
-    bytes, and stays in the set of written segments)."""
-    start, end = pending["range"]
-    forget_writable(inferior.pid, start, end - start)
-    shm_attached.get(inferior.pid, {}).pop(start, None)
+    """A `shmdt` returned: what was known of the memory it ended as
+    writable is gone (the segment itself keeps its bytes, and stays in the
+    set of written segments). The call succeeds for any mapping that
+    starts at its address, so each mapping that it was to end is looked
+    at again: one that is still there, as it was, was not detached."""
+    lines = shm_maps(inferior.pid)
+    if lines is None:
+        return
+    for start, end, inode in pending["parts"]:
+        now = mapping_at(lines, start)
+        if now is None or (now[0], now[1], now[4]) != (start, end, inode):
+            forget_writable(inferior.pid, start, end - start)
+
+
+def check_shared_executable(syscall, low, high, inferior, thread):
+    """`mprotect` made [low, high) executable: a mapping of a SysV segment
+    in it that has a writable mapping of the same bytes elsewhere is noted."""
+    lines = shm_maps(inferior.pid)
+    if lines is None:
+        note("maps_unreadable", syscall=syscall, pid=inferior.pid)
+        return
+    for line in lines:
+        if line[1] <= low or line[0] >= high:
+            continue
+        if "x" not in line[2] or "w" in line[2] or not line[5].startswith("/SYSV"):
+            continue
+        if any("w" in other[2] for other in other_attachments(lines, line)):
+            note_shared_writable_and_executable(syscall, line, inferior, thread)
 
 
 def finish_call(key, pending, frame, inferior, thread):
@@ -808,6 +900,8 @@ def finish_call(key, pending, frame, inferior, thread):
     if not failed:
         if pending.get("remember"):
             remember_writable(inferior.pid, *pending["remember"])
+        if pending.get("shared"):
+            check_shared_executable(syscall, *pending["shared"], inferior, thread)
         if syscall == "mremap":
             follow_move(inferior.pid, pending, result & 0xFFFFFFFFFFFFFFFF)
             if pending["alias"]:
@@ -870,9 +964,10 @@ def handle():
         keep_pending(key, {"syscall": "shmat"})
         return
     if syscall == "shmdt":
-        found = segment_at(inferior.pid, args[0])
-        if found is not None and found[0] == args[0] and found[1] > found[0]:
-            keep_pending(key, {"syscall": "shmdt", "range": (found[0], found[1])})
+        lines = shm_maps(inferior.pid)
+        parts = attachment_parts(lines, args[0]) if lines else []
+        if parts:
+            keep_pending(key, {"syscall": "shmdt", "parts": parts})
         return
     if syscall == "personality":
         if args[0] & 0xFFFFFFFF != 0xFFFFFFFF and args[0] & READ_IMPLIES_EXEC:
@@ -954,12 +1049,24 @@ def handle():
         and not args[0] % PAGE
     ):
         remember = (args[0], args[1])
-    if made or remember or syscall == "mremap":
+    # A call that makes memory executable, in a process that attached a
+    # SysV segment: judged at its return, when it has succeeded.
+    shared = None
+    if (
+        syscall != "mremap"
+        and prot & PROT_EXEC
+        and args[1]
+        and not args[0] % PAGE
+        and inferior.pid in shm_seen
+    ):
+        shared = span(args[0], args[1])
+    if made or remember or shared or syscall == "mremap":
         entry = {
             "syscall": syscall,
             "captures": made,
             "verify": syscall != "mremap" and not prot & PROT_WRITE,
             "remember": remember,
+            "shared": shared,
         }
         if syscall == "mremap":
             entry["pieces"] = pieces

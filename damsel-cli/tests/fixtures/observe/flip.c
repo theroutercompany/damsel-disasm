@@ -89,6 +89,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <sys/personality.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -325,14 +326,34 @@ static int race(int rounds, const char *file) {
 static int grow_two;
 static char *grow_low;
 static int grow_result = 1;
+static pid_t grow_main_tid;
+
+/* True once thread `tid` of this process is blocked in a futex wait (the
+ * first field of /proc/self/task/TID/syscall is the call it is in). Bounded
+ * to about 20 s; a thread that never gets there gives false. */
+static int blocked_in_futex(pid_t tid) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%d/syscall", (int)tid);
+    for (int tries = 0; tries < 20000; tries++) {
+        FILE *file = fopen(path, "r");
+        long number = -1;
+        if (file) {
+            if (fscanf(file, "%ld", &number) != 1) number = -1;
+            fclose(file);
+        }
+        if (number == SYS_futex) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
 
 static void *grow_thread(void *unused) {
     (void)unused;
     /* The main thread is to be blocked in pthread_join when the stack is
      * made R+X: a main thread that is still on its way there writes to the
      * stack (a changed capture, then SIGSEGV; seen on a slow arm64 runner
-     * where gdb's stops delay it). */
-    usleep(500000);
+     * where gdb's stops delay it). Wait until it is in its futex wait. */
+    if (!blocked_in_futex(grow_main_tid)) _exit(4);
     long size = page_size();
     uintptr_t low = (uintptr_t)grow_low;
     uintptr_t top = low + 16 * size;
@@ -363,6 +384,7 @@ __attribute__((noinline)) static int grow_flip(int two, const char *file) {
     fprintf(out, "%lx\n", (unsigned long)(uintptr_t)grow_low);
     fclose(out);
     pthread_t thread;
+    grow_main_tid = (pid_t)syscall(SYS_gettid);
     if (pthread_create(&thread, NULL, grow_thread, NULL) != 0) return 2;
     pthread_join(thread, NULL);
     return grow_result == 42 ? 0 : 3;
