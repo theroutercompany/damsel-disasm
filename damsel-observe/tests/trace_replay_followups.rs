@@ -695,9 +695,10 @@ fn a_huge_page_size_the_log_does_not_give_as_strace_prints_it_is_a_call_not_foll
         );
         // The call returned and asks for write and execute: its own
         // alarm stays, as the call tells it by its arguments.
+        // Anonymous memory, so it also runs without a file.
         assert_eq!(
             kinds(&report),
-            [vec!["writable_and_executable"]],
+            [vec!["writable_and_executable", "executable_without_file"]],
             "{operand}: {:?}",
             report["alarms"]
         );
@@ -731,17 +732,13 @@ fn a_refused_mprotect_with_an_anonymous_page_between_keeps_both_alarms() {
     // Written (not a recording): a shared mapping of `a.bin`, a private
     // anonymous page, a private mapping of `/dev/binder`. `mprotect(RW)`
     // over the three is refused; the anonymous page is made r-x after.
-    // The file mapping may have been made writable by then, and the
-    // anonymous page was never written by a traced call.
+    // The kernel refuses at the `/dev/binder` mapping, after it made the
+    // anonymous page before it writable, so the page that runs may have
+    // been written: one alarm with both kinds.
     let report = recorded("eacces-anon-between/t");
-    let mut found = kinds(&report);
-    found.sort();
     assert_eq!(
-        found,
-        [
-            vec!["executable_without_file"],
-            vec!["writable_to_executable"]
-        ],
+        kinds(&report),
+        [vec!["writable_to_executable", "executable_without_file"]],
         "{:?}",
         report["alarms"]
     );
