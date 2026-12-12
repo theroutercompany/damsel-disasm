@@ -1298,3 +1298,223 @@ fn only_the_known_setting_names_are_removed_from_the_programs_environment() {
         "a command in an environment name ran in gdb"
     );
 }
+
+/// The address in the file the fixture wrote.
+#[cfg(target_os = "linux")]
+fn address_in(file: &Path) -> u64 {
+    let text = std::fs::read_to_string(file).expect("address file");
+    u64::from_str_radix(text.trim(), 16).expect("hex address")
+}
+
+/// `mode FILE` of the fixture: the one capture covers the page with the
+/// code (its address is in FILE), the code is in the saved bytes there, and
+/// the protection went from `old` to `r-x`.
+#[cfg(target_os = "linux")]
+fn growsdown_of(mode: &str, old: &str) {
+    let file = work_dir(mode).join("address");
+    let (report, out) = capture(mode, &[], &[mode, file.to_str().expect("utf-8 path")]);
+    assert_eq!(report["exit_status"], 0, "{mode}: {report:#}");
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{mode}: {report:#}");
+    assert_eq!(captures[0]["kind"], "writable_to_executable", "{mode}");
+    assert_eq!(captures[0]["old_prot"], old, "{mode}");
+    assert_eq!(captures[0]["new_prot"], "r-x", "{mode}");
+    let code = address_in(&file);
+    let start = address_of(&captures[0]);
+    let size = captures[0]["size"].as_u64().expect("size");
+    assert!(
+        start <= code && code < start + size,
+        "{mode}: the page with the code ({code:#x}) is not in {start:#x}+{size}"
+    );
+    let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+    let at = (code - start) as usize;
+    assert_eq!(
+        &bytes[at..at + written_code().len()],
+        written_code(),
+        "{mode}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_of_the_stack_through_prot_growsdown_in_one_call_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    growsdown_of("growone", "rw-");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_of_the_stack_through_prot_growsdown_in_two_calls_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    growsdown_of("growtwo", "r--");
+}
+
+#[cfg(target_os = "linux")]
+fn one_capture_of(mode: &str, syscall: &str, old: &str) -> Value {
+    let (report, out) = capture(mode, &[], &[mode]);
+    assert_eq!(report["exit_status"], 0, "{mode}: {report:#}");
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{mode}: {report:#}");
+    assert_eq!(captures[0]["kind"], "writable_to_executable", "{mode}");
+    assert_eq!(captures[0]["syscall"], syscall, "{mode}");
+    assert_eq!(captures[0]["old_prot"], old, "{mode}");
+    assert_eq!(captures[0]["new_prot"], "r-x", "{mode}");
+    let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+    assert_eq!(&bytes[..written_code().len()], written_code(), "{mode}");
+    report
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_mapping_of_shared_memory_that_mremap_makes_is_followed() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // R, then mremap with an old size of 0 (a second mapping), then RX of
+    // the second; and RW kept in the first while the second is made R, RX.
+    one_capture_of("alias", "mprotect", "r--");
+    one_capture_of("aliasrw", "mprotect", "r--");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sysv_segment_attached_executable_after_it_was_attached_writable_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    one_capture_of("shm", "shmat", "rw-");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sysv_segment_attached_writable_and_executable_is_noted() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("shmrwx", &[], &["shmrwx"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let notes = report["notes"].as_array().expect("notes");
+    assert!(
+        notes.iter().any(|note| {
+            note["kind"] == "writable_and_executable_mapping" && note["syscall"] == "shmat"
+        }),
+        "{notes:?}"
+    );
+}
+
+/// Each ends with a read-only file page made RX where writable memory
+/// was before: not a flip.
+#[cfg(target_os = "linux")]
+fn no_flip_of(mode: &str) {
+    let (report, _) = capture(mode, &[], &[mode]);
+    assert_eq!(report["exit_status"], 0, "{mode}: {report:#}");
+    assert_eq!(
+        report["captures"],
+        serde_json::json!([]),
+        "{mode}: {report:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_is_dropped_for_the_tail_that_mremap_cuts_off_in_place() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    no_flip_of("shrinktail");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_is_dropped_for_the_address_that_mremap_fixed_replaces() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    no_flip_of("mremapfixed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_is_dropped_when_the_program_executes_another_program() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    no_flip_of("execold");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn an_address_with_a_tag_in_its_top_byte_is_found() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("tagged", &[], &["tagged"]);
+    if report["exit_status"] == 77 {
+        eprintln!("skipped: no tagged address ABI in this kernel");
+        return;
+    }
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{report:#}");
+    assert_eq!(captures[0]["old_prot"], "r--");
+    assert_eq!(address_of(&captures[0]) >> 56, 0, "the address is untagged");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_that_kills_gdb_is_ended_and_the_run_exits_non_zero_with_a_note() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let dir = work_dir("killgdb");
+    let pidfile = dir.join("child.pid");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["observe", "capture", "--format", "json", "--out"])
+        .arg(dir.join("out"))
+        .arg("--")
+        .arg(fixture())
+        .arg("killgdb")
+        .arg(&pidfile)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("stdout")).expect("file"))
+        .stderr(std::fs::File::create(dir.join("stderr")).expect("file"))
+        .status()
+        .expect("run damsel-cli");
+    let child: Option<u32> = std::fs::read_to_string(&pidfile)
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
+    let still_there = child.is_some_and(|child| !wait_until(5, || !alive(child)));
+    if let Some(child) = child {
+        kill_all(&[child]);
+    }
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("stdout")).expect("stdout")).expect("JSON");
+    assert_eq!(report["ended"], "gdb_stopped", "{report:#}");
+    assert!(
+        report["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .any(|note| note["kind"] == "gdb_stopped"),
+        "{report:#}"
+    );
+    assert_eq!(status.code(), Some(3), "{status:?}");
+    assert!(
+        !still_there,
+        "the child {child:?} of the program is still running"
+    );
+}

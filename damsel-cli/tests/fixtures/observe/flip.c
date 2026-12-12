@@ -40,6 +40,29 @@
  *   forkexit FILE         fork a child that sleeps 30 s (pid to FILE), flip
  *                         once, and exit by itself
  *   killed                flip once, then end by SIGABRT
+ *   growone FILE, growtwo FILE
+ *                         a thread makes the top page of the main stack (and,
+ *                         with PROT_GROWSDOWN, the stack from the start of its
+ *                         mapping up to it) R+X in one call (growone) or R and
+ *                         then a page far below R+X (growtwo); the address of
+ *                         the page with the code goes to FILE
+ *   alias, aliasrw        a shared mapping that mremap with an old size of 0
+ *                         maps a second time: the second mapping is made R+X
+ *                         after the first was RW (alias: made R first)
+ *   shm, shmrwx           a SysV segment attached RW and then R+X (SHM_EXEC);
+ *                         one attached RWX
+ *   execold, execnew     RW page made R at an address, execve of itself; the
+ *                         new program maps a read-only file page at the same
+ *                         address and makes it RX (not a flip)
+ *   shrinktail            RW, mremap shrinks in place, a read-only file page
+ *                         at the cut-off tail made RX (not a flip)
+ *   mremapfixed           RW page replaced by mremap with MREMAP_FIXED from a
+ *                         read-only file page, made RX (not a flip)
+ *   killgdb FILE          a child (its pid to FILE) kills gdb, the parent of
+ *                         the program, and sleeps 30 s
+ *   tagged                (arm64) mprotect with a tag in the top byte of the
+ *                         address; ends with 77 where the kernel has no
+ *                         tagged address ABI
  *   none                  do nothing out of the ordinary
  */
 #define _GNU_SOURCE
@@ -54,6 +77,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/shm.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -278,6 +303,140 @@ static int race(int rounds, const char *file) {
     return 0;
 }
 
+#define HINT ((void *)0x2000000000UL)
+
+static int grow_two;
+static char *grow_low;
+static int grow_result = 1;
+
+static void *grow_thread(void *unused) {
+    (void)unused;
+    long size = page_size();
+    uintptr_t low = (uintptr_t)grow_low;
+    uintptr_t top = low + 16 * size;
+    memcpy((void *)low, CODE, sizeof CODE);
+    if (grow_two) {
+        if (mprotect((void *)top, size, PROT_READ | PROT_GROWSDOWN) != 0) return NULL;
+        if (mprotect((void *)low, size, PROT_READ | PROT_EXEC) != 0) return NULL;
+    } else {
+        if (mprotect((void *)top, size, PROT_READ | PROT_EXEC | PROT_GROWSDOWN) != 0) return NULL;
+    }
+    grow_result = call((void *)low);
+    /* The main thread's stack below the page with the code is not writable
+     * now and cannot be made so without knowing where its mapping starts: the
+     * process ends here. */
+    _exit(grow_result == 42 ? 0 : 3);
+}
+
+/* The thread works on the main stack, which this thread leaves alone while
+ * it waits. */
+__attribute__((noinline)) static int grow_flip(int two, const char *file) {
+    long size = page_size();
+    char buffer[20 * BIG_ALIGN];
+    memset(buffer, 0, sizeof buffer);
+    grow_low = (char *)(((uintptr_t)buffer + size - 1) & ~(uintptr_t)(size - 1));
+    grow_two = two;
+    FILE *out = fopen(file, "w");
+    if (!out) return 1;
+    fprintf(out, "%lx\n", (unsigned long)(uintptr_t)grow_low);
+    fclose(out);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, grow_thread, NULL) != 0) return 2;
+    pthread_join(thread, NULL);
+    return grow_result == 42 ? 0 : 3;
+}
+
+static int alias(int write_after_alias) {
+    long size = page_size();
+    char *first = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (first == MAP_FAILED) return 1;
+    if (!write_after_alias) memcpy(first, CODE, sizeof CODE);
+    if (!write_after_alias && mprotect(first, size, PROT_READ) != 0) return 2;
+    char *second = mremap(first, 0, size, MREMAP_MAYMOVE);
+    if (second == MAP_FAILED || second == first) return 3;
+    if (write_after_alias) {
+        if (mprotect(second, size, PROT_READ) != 0) return 4;
+        memcpy(first, CODE, sizeof CODE);
+    }
+    if (mprotect(second, size, PROT_READ | PROT_EXEC) != 0) return 5;
+    return call(second);
+}
+
+static int shared_segment(int both_write_and_exec) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *first = shmat(id, NULL, both_write_and_exec ? SHM_EXEC : 0);
+    if (first == (void *)-1) return 2;
+    memcpy(first, CODE, sizeof CODE);
+    char *run = first;
+    if (!both_write_and_exec) {
+        run = shmat(id, NULL, SHM_RDONLY | SHM_EXEC);
+        if (run == (void *)-1) return 3;
+    }
+    shmctl(id, IPC_RMID, NULL);
+    return call(run);
+}
+
+static int exec_old(void) {
+    long size = page_size();
+    char *page = mmap(HINT, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page != HINT) return 5;
+    memcpy(page, CODE, sizeof CODE);
+    if (mprotect(page, size, PROT_READ) != 0) return 2;
+    execl("/proc/self/exe", "flip", "execnew", (char *)NULL);
+    return 3;
+}
+
+/* A read-only mapping of a file with the code at `where` (no MAP_FIXED, so
+ * that a mapping that was there is not replaced and its history is not
+ * dropped by the call): made RX. Exit 5 when the kernel put it elsewhere. */
+static int read_only_at(void *where) {
+    long size = page_size();
+    int fd = file_with_code(size);
+    void *page = mmap(where, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (page != where) return 5;
+    if (mprotect(page, size, PROT_READ | PROT_EXEC) != 0) return 2;
+    return call(page) == 42 ? 0 : 1;
+}
+
+static int shrink_tail(void) {
+    long size = page_size();
+    char *page = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return 1;
+    memcpy(page, CODE, sizeof CODE);
+    if (mremap(page, 2 * size, size, 0) != (void *)page) return 2;
+    return read_only_at(page + size);
+}
+
+static int mremap_fixed(void) {
+    long size = page_size();
+    void *target = rw_page(1);
+    void *source = read_only_file_page(NULL);
+    void *now = mremap(source, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
+    if (now != target) return 1;
+    if (mprotect(now, size, PROT_READ | PROT_EXEC) != 0) return 2;
+    return call(now) == 42 ? 0 : 1;
+}
+
+static int tagged_call(void) {
+#if defined(__aarch64__)
+#ifndef PR_SET_TAGGED_ADDR_CTRL
+#define PR_SET_TAGGED_ADDR_CTRL 55
+#define PR_TAGGED_ADDR_ENABLE (1UL << 0)
+#endif
+    if (prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0, 0, 0) != 0) return 77;
+    long size = page_size();
+    char *region = rw_page(1);
+    if (mprotect(region, size, PROT_READ) != 0) return 2;
+    char *tagged = (char *)((uintptr_t)region | (0x2aUL << 56));
+    if (mprotect(tagged, size, PROT_READ | PROT_EXEC) != 0) return 3;
+    return call(region) == 42 ? 0 : 1;
+#else
+    return 77;
+#endif
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "flip";
     if (strcmp(mode, "flip") == 0 || strcmp(mode, "hang") == 0) {
@@ -347,6 +506,29 @@ int main(int argc, char **argv) {
         unpack_and_run(1);
         signal(SIGABRT, SIG_DFL);
         raise(SIGABRT);
+        return 0;
+    }
+    if (strcmp(mode, "growone") == 0 && argc > 2) return grow_flip(0, argv[2]);
+    if (strcmp(mode, "growtwo") == 0 && argc > 2) return grow_flip(1, argv[2]);
+    if (strcmp(mode, "alias") == 0) return alias(0) == 42 ? 0 : 1;
+    if (strcmp(mode, "aliasrw") == 0) return alias(1) == 42 ? 0 : 1;
+    if (strcmp(mode, "shm") == 0) return shared_segment(0) == 42 ? 0 : 1;
+    if (strcmp(mode, "shmrwx") == 0) return shared_segment(1) == 42 ? 0 : 1;
+    if (strcmp(mode, "execold") == 0) return exec_old();
+    if (strcmp(mode, "execnew") == 0) return read_only_at(HINT);
+    if (strcmp(mode, "shrinktail") == 0) return shrink_tail();
+    if (strcmp(mode, "mremapfixed") == 0) return mremap_fixed();
+    if (strcmp(mode, "tagged") == 0) return tagged_call();
+    if (strcmp(mode, "killgdb") == 0 && argc > 2) {
+        pid_t gdb = getppid();
+        if (fork() == 0) {
+            write_pid(argv[2]);
+            usleep(300000);
+            kill(gdb, SIGKILL);
+            sleep(30);
+            _exit(0);
+        }
+        sleep(60);
         return 0;
     }
     if (strcmp(mode, "brk") == 0) return heap_flip() == 42 ? 0 : 1;
