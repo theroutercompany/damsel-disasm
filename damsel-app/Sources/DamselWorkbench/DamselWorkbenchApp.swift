@@ -471,6 +471,14 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         Task { await store.selectFunction(.previous) }
     }
 
+    @objc private func exportFunctionListing(_ sender: Any?) {
+        guard store.commandAvailability(for: .exportFunctionListing).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.exportFunctionListing() }
+    }
+
     @objc private func nextUnexploredRange(_ sender: Any?) {
         guard store.commandAvailability(for: .nextUnexploredRange).isEnabled else {
             NSSound.beep()
@@ -649,6 +657,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.revealBinary, action: #selector(revealLoadedBinary(_:))))
         menu.addItem(commandMenuItem(.copyBinaryPath, action: #selector(copyLoadedBinaryPath(_:))))
         menu.addItem(commandMenuItem(.reloadFile, action: #selector(reloadLoadedFile(_:))))
+        menu.addItem(commandMenuItem(.exportFunctionListing, action: #selector(exportFunctionListing(_:))))
         menu.addItem(.separator())
         menu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
             .keyEquivalentModifierMask = [.command]
