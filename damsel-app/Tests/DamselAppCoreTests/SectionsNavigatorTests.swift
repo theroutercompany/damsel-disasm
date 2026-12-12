@@ -44,7 +44,7 @@ final class SectionsNavigatorTests: XCTestCase {
                         size: 0x20000000000001,
                         fileSize: 0x20000000000001,
                         fileBacked: .file,
-                        note: "read-only once dyld has applied the fixups",
+                        note: "read-only once dyld has bound it",
                         read: true,
                         write: false,
                         execute: false,
@@ -305,7 +305,7 @@ final class SectionsNavigatorTests: XCTestCase {
             address: 0x100008000,
             size: 0x20,
             fileSize: 0x20,
-            note: "read-only once dyld has applied the fixups",
+            note: "read-only once dyld has bound it",
             read: true,
             write: false,
             execute: false
@@ -313,7 +313,7 @@ final class SectionsNavigatorTests: XCTestCase {
         XCTAssertEqual(
             SectionsList.helpText(for: noted, format: hex),
             "Jump to 0x100008000\nSize in memory: 0x20\nSize in file: 0x20\nPermissions: r-- (\(legend))"
-                + "\nNote: read-only once dyld has applied the fixups"
+                + "\nNote: read-only once dyld has bound it"
         )
     }
 
@@ -593,6 +593,30 @@ final class SectionsNavigatorTests: XCTestCase {
         XCTAssertNil(store.bannerMessage)
     }
 
+    /// Only a section whose bytes are in the file can be opened: a
+    /// zero-fill or unreadable section has nothing to decode.
+    func testOnlyFileBackedSectionsCanBeOpened() {
+        let canOpen = sampleSections.map { SectionsList.canOpen($0) }
+        XCTAssertEqual(sampleSections.map(\.fileBacked), [.file, .file, .file, .zeroFill])
+        XCTAssertEqual(canOpen, [true, true, true, false])
+    }
+
+    /// A click on a zero-fill section does not jump and says nothing.
+    @MainActor
+    func testZeroFillSectionIsNotOpened() async throws {
+        let servers = SectionsServers()
+        let (store, _) = try await openedStore(servers)
+        await store.loadSectionsIfNeeded()
+        let entry = try XCTUnwrap(store.sectionsState.sections.first { $0.name == "__bss" })
+
+        let opened = await store.openSection(entry)
+
+        XCTAssertFalse(opened)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x100000460)
+        XCTAssertEqual(store.backAddressRoutes, [])
+        XCTAssertNil(store.bannerMessage)
+    }
+
     // MARK: - Fixtures
 
     /// A store with the project at `path` open, and the stand-in client
@@ -637,7 +661,7 @@ private let sectionsAnswerJSON = #"""
      "read": true, "write": false, "execute": true, "entropy": 5.2, "sampled": false},
     {"name": "__const", "segment": "__DATA_CONST", "address": "0x100008000",
      "size": "0x20000000000001", "fileSize": "0x20000000000001", "fileBacked": "file",
-     "note": "read-only once dyld has applied the fixups",
+     "note": "read-only once dyld has bound it",
      "read": true, "write": false, "execute": false, "entropy": 7.5, "sampled": true},
     {"name": ".bss", "segment": null, "address": "0xffffffffffff0000", "size": "0xffff",
      "fileSize": "0x0", "fileBacked": "zero-fill", "note": null,
