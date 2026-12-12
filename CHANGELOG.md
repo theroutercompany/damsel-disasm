@@ -510,10 +510,18 @@ GitHub prerelease conventions:
   never read the facts when the index is unusable and do not take `off`.
   An index that opens but has a damaged page or a missing table is now
   built again when a read finds it (the same call reads once more from
-  the new index) instead of failing on every read until someone ran
-  `damsel index --force`. Where a read cannot be repeated, the error
-  names the navigation index and `damsel index --force`, and the next
-  call builds the index. Errors of `project.db` do not carry that hint.
+  the new index; this holds for the listings, `explain`, `inspect`, the
+  comments of `disasm` and the other readers of the resolver) instead of
+  failing on every read until someone ran `damsel index --force`. Where
+  a read cannot be repeated (`observe` names, a resolver that is already
+  open), the error names the navigation index and `damsel index --force`,
+  and the next call builds the index. Marking the index stale deletes
+  only the key that the reader saw, waits at most half a second for a busy
+  index and never removes the file under another process, so a reader
+  does not undo an index that another process has just built. A quick
+  check of the index that fails to run (for example because the file is
+  busy) is not taken for damage. Errors of `project.db` do not carry that
+  hint.
 
 - Every command that builds or reads the navigation index now checks, before
   it returns, that the project store it read is still there. A project that

@@ -42,13 +42,13 @@ mod query;
 pub mod resolve;
 
 pub use listing::FunctionRow;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use query::{take_phrase_runs, take_probe_steps};
 pub use query::{
     FunctionCursor, FunctionOrder, FunctionPosition, NameHit, NameKind, NameRow, NavAnnotation,
     NavFunction, NavString, NavXref, XrefCursor, XrefTarget,
 };
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub use query::{take_phrase_runs, take_probe_steps};
 
 use crate::object::ObjectId;
 use crate::store::StoreError;
@@ -196,16 +196,27 @@ fn names_nav_table(error: &rusqlite::Error) -> bool {
 fn check_found_damage(result: Result<String, rusqlite::Error>) -> bool {
     match result {
         Ok(result) => result != "ok",
-        Err(_) => true,
+        // A check that cannot run (busy, say) found nothing; one that
+        // fails on damage found it.
+        Err(error) => is_damaged(&error),
     }
 }
 
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,
+    /// The key of the project state that the index held when this
+    /// connection opened it: what [`Nav::invalidate`] deletes, and only
+    /// that, so that an index another process built since is kept.
+    key: Option<String>,
 }
 
 impl Nav {
+    fn over(conn: Connection) -> Self {
+        let key = nav_key(&conn).ok().flatten();
+        Nav { conn, key }
+    }
+
     /// True when the project has a function under a spelling of its
     /// address other than `{:#x}`. A reader that looks one function up by
     /// the object key as every producer writes it does not see that
@@ -237,28 +248,25 @@ impl Nav {
 
     /// Make the next open of the index build it again, without removing
     /// the file under another connection: the key of the project state is
-    /// deleted, so that the index is stale for everyone, in one
-    /// transaction. When that cannot be written (the page of the key is
-    /// damaged too) the file and its side files are removed, as a build
-    /// does for a file that does not open.
+    /// deleted, so that the index is stale for everyone, but only while it
+    /// still is the key this connection read. Another process that built
+    /// the index again meanwhile wrote a new key, which stays.
+    ///
+    /// The wait for a busy file is short. A busy index is being written
+    /// by a builder, which leaves a fresh index; nothing is unlinked then.
+    /// A file that cannot be written at all (not a database, a damaged
+    /// page of the key) is left to the next open, which removes and builds
+    /// it as `ensure` does for any file that does not open.
     fn invalidate(&self) {
-        let marked = self
-            .conn
-            .execute("DELETE FROM nav_meta WHERE key = 'key'", []);
-        let done = match &marked {
-            Ok(_) => true,
-            Err(error) => names_nav_table(error),
-        };
-        if done {
+        let Some(key) = &self.key else {
             return;
-        }
-        if let Some(path) = self.conn.path().filter(|path| !path.is_empty()) {
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let mut name = std::ffi::OsString::from(path);
-                name.push(suffix);
-                let _ = std::fs::remove_file(name);
-            }
-        }
+        };
+        let _ = self.conn.busy_timeout(INVALIDATE_WAIT);
+        let _ = self.conn.execute(
+            "DELETE FROM nav_meta WHERE key = 'key' AND value = ?1",
+            [key],
+        );
+        let _ = self.conn.busy_timeout(BUSY_WAIT);
     }
 
     /// Classify an error that a read of this index returned. For damage of
@@ -573,7 +581,7 @@ fn probe(store: &SqliteStore, display: Option<&str>) -> Result<Result<Nav, NotRe
             // From here on it is an index connection like any other.
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
             conn.busy_timeout(BUSY_WAIT)?;
-            Ok(Ok(Nav { conn }))
+            Ok(Ok(Nav::over(conn)))
         }
         Ok(None) => Ok(Err(NotReady::Stale)),
         Err(error) => Ok(Err(match error.sqlite_error_code() {
@@ -681,6 +689,9 @@ fn is_damaged(error: &rusqlite::Error) -> bool {
 /// How long a connection to the index waits for a busy file.
 const BUSY_WAIT: Duration = Duration::from_secs(600);
 
+/// How long an invalidation waits for a busy index.
+const INVALIDATE_WAIT: Duration = Duration::from_millis(500);
+
 /// Time left until `deadline`.
 fn left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
@@ -784,7 +795,7 @@ fn ensure_at(
     let conn = connect(path, deadline)?;
     if !force && is_fresh(&conn, &store_key(store)?, shows)? {
         conn.busy_timeout(BUSY_WAIT)?;
-        return Ok((Nav { conn }, NavStatus::Fresh));
+        return Ok((Nav::over(conn), NavStatus::Fresh));
     }
     if in_batch {
         return Err(StoreError::Io(std::io::Error::other(
@@ -820,7 +831,7 @@ fn ensure_at(
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
                 conn.busy_timeout(BUSY_WAIT)?;
             }
-            Ok((Nav { conn }, status))
+            Ok((Nav::over(conn), status))
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");

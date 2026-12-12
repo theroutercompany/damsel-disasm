@@ -814,8 +814,28 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Run `read` on the navigation index of this resolver; `None` when it
+    /// reads the facts. Damage of the index found by `read` invalidates the
+    /// index, and `read` runs once more on the index built again
+    /// ([`super::read_for_reader`]); damage the second time is
+    /// [`StoreError::IndexDamaged`]. `read` may run twice, so it must have
+    /// no effects that cannot be repeated.
+    pub fn read_index<T>(
+        &self,
+        mut read: impl FnMut(&Nav) -> Result<T, StoreError>,
+    ) -> Option<Result<T, StoreError>> {
+        let Functions::Index(nav) = &self.functions else {
+            return None;
+        };
+        Some(match read(nav).map_err(|error| nav.report(error)) {
+            Err(StoreError::IndexDamaged(_)) => super::read_for_reader(self.store, read),
+            other => other,
+        })
+    }
+
     /// The navigation index this resolver reads; `None` when it reads the
-    /// facts.
+    /// facts. A reader of it that cannot retry reports an error through
+    /// [`Nav::report`]; one that can uses [`Resolver::read_index`].
     pub fn index(&self) -> Option<&Nav> {
         match &self.functions {
             Functions::Index(nav) => Some(nav),
