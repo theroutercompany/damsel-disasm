@@ -152,7 +152,12 @@ private struct SectionsRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(SectionsList.helpText(for: entry, format: format))
+        .disabled(!SectionsList.canOpen(entry))
+        .help(
+            SectionsList.canOpen(entry)
+                ? SectionsList.helpText(for: entry, format: format)
+                : SectionsList.helpText(for: entry, format: format) + "\n" + SectionsList.cannotOpenHelp
+        )
         .accessibilityLabel(
             "\(SectionsList.displayName(for: entry)), \(range), \(sizes), \(flags), \(entropy)"
         )

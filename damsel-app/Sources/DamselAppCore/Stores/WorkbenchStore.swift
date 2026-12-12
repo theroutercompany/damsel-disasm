@@ -6453,11 +6453,15 @@ extension WorkbenchStore {
     }
 
     /// A click on a row: goes to the start of the section on the jump
-    /// path, so Back returns. A section with no size is opened too. Returns
+    /// path, so Back returns. A section with no size is opened too; a
+    /// zero-fill or unreadable one is not (nothing to decode). Returns
     /// false when the jump did not happen.
     @discardableResult
     public func openSection(_ entry: SectionEntry) async -> Bool {
-        await jumpReportingResult(to: entry.address)
+        guard SectionsList.canOpen(entry) else {
+            return false
+        }
+        return await jumpReportingResult(to: entry.address)
     }
 
     /// Empties the Sections navigator for another image or project. A

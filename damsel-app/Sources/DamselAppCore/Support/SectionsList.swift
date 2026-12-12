@@ -15,6 +15,14 @@ enum SectionsList {
     /// Entropy above this many bits per byte is marked.
     static let highEntropyBits = 7.2
 
+    /// Whether a row can be opened: only a section whose bytes are in the
+    /// file has something to decode (not zero-fill, not unreadable).
+    static func canOpen(_ entry: SectionEntry) -> Bool {
+        entry.fileBacked == .file
+    }
+
+    static let cannotOpenHelp = "This section has no bytes in the file, so there is nothing to decode."
+
     static let noServerMessage = "The Damsel server is not running."
     static let noImageMessage = "No binary is loaded."
     static let loadingText = "Loading sections..."
