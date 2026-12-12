@@ -1007,3 +1007,80 @@ fn f5_an_objc_selector_named_like_the_frame_pointer_does_not_block_the_fold() {
     );
     assert_coverage(&rendered);
 }
+
+#[test]
+fn g1_x86_frame_pointer_set_from_sp_outside_the_entry_block_keeps_the_saved_slot() {
+    // sub rsp, 40; mov [rsp+32], rbx; test edi, edi; je 1f; mov rbp, rsp;
+    // mov rax, [rbp+32]; mov rbx, [rsp+32]; add rsp, 40; ret;
+    // 1: mov rbx, [rsp+32]; add rsp, 40; ret   ([rbp+32] is the saved rbx)
+    let rendered = x86(&[
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0x48, 0x89, 0x5c, 0x24, 0x20, // mov [rsp+32], rbx
+        0x85, 0xff, // test edi, edi
+        0x74, 0x11, // je 1f
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x48, 0x8b, 0x45, 0x20, // mov rax, [rbp+32]
+        0x48, 0x8b, 0x5c, 0x24, 0x20, // mov rbx, [rsp+32]
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+        0xc3, // ret
+        0x48, 0x8b, 0x5c, 0x24, 0x20, // 1: mov rbx, [rsp+32]
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+        0xc3, // ret
+    ]);
+    assert_eq!(rendered.addresses.len(), 12);
+    not_folded(
+        &rendered,
+        &[
+            rendered.addresses[1],
+            rendered.addresses[6],
+            rendered.addresses[9],
+        ],
+    );
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn g1_arm64_frame_pointer_set_from_sp_outside_the_entry_block_keeps_the_saved_slot() {
+    // stp x29, x30, [sp, #-32]!; str x19, [sp, #16]; cbz x0, 1f;
+    // mov x29, sp; ldr x0, [x29, #16]; ldr x19, [sp, #16];
+    // ldp x29, x30, [sp], #32; ret;
+    // 1: ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; ret
+    let rendered = arm64(&[
+        [0xfd, 0x7b, 0xbe, 0xa9], // stp x29, x30, [sp, #-32]!
+        [0xf3, 0x0b, 0x00, 0xf9], // str x19, [sp, #16]
+        [0xc0, 0x00, 0x00, 0xb4], // cbz x0, 1f
+        [0xfd, 0x03, 0x00, 0x91], // mov x29, sp
+        [0xa0, 0x0b, 0x40, 0xf9], // ldr x0, [x29, #16]
+        [0xf3, 0x0b, 0x40, 0xf9], // ldr x19, [sp, #16]
+        [0xfd, 0x7b, 0xc2, 0xa8], // ldp x29, x30, [sp], #32
+        RET,
+        [0xf3, 0x0b, 0x40, 0xf9], // 1: ldr x19, [sp, #16]
+        [0xfd, 0x7b, 0xc2, 0xa8], // ldp x29, x30, [sp], #32
+        RET,
+    ]);
+    not_folded(
+        &rendered,
+        &[
+            rendered.addresses[1],
+            rendered.addresses[5],
+            rendered.addresses[8],
+        ],
+    );
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn g2_x86_cmp_through_a_32_bit_name_of_a_copy_of_sp_does_not_read_a_folded_slot() {
+    // push rbx; sub rsp, 32; mov rax, rsp; cmp qword ptr [eax+32], 0;
+    // add rsp, 32; pop rbx; ret   (the address-size prefix names eax)
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0x48, 0x89, 0xe0, // mov rax, rsp
+        0x67, 0x48, 0x83, 0x78, 0x20, 0x00, // cmp qword ptr [eax+32], 0
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 0, 5);
+}
