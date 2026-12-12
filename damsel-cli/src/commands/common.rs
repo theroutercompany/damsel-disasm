@@ -681,12 +681,27 @@ pub(crate) fn map_store_error(error: damsel_project::StoreError) -> CliRunError 
         damsel_project::StoreError::ProjectNotFound(p) => {
             CliRunError::command("project_not_found", p)
         }
+        damsel_project::StoreError::Sqlite(error) if names_nav_table(&error.to_string()) => CliRunError {
+            code: "store_error",
+            message: format!(
+                "the navigation index is damaged: {error}; run `damsel index --force` to rebuild it"
+            ),
+            details: None,
+        },
         other => CliRunError {
             code: "store_error",
             message: other.to_string(),
             details: None,
         },
     }
+}
+
+/// True for a SQLite error about a missing table or column of the
+/// navigation index (`nav_*`): the index opened and its key matched, but
+/// what it holds is not what this build wrote.
+fn names_nav_table(text: &str) -> bool {
+    (text.starts_with("no such table:") || text.starts_with("no such column:"))
+        && text.contains("nav_")
 }
 
 pub(crate) fn project_json(value: serde_json::Value) -> String {

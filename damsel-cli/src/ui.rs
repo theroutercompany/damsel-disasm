@@ -242,8 +242,9 @@ async fn project_xrefs(
     // (`open_for_reader`: a missing, stale or damaged index is built, and
     // a build by another process is waited for a short while). When it
     // cannot be had the answer is an error, never a scan of the facts.
-    // `ensure` waits for another builder, so a refresh of the project
-    // meets no second writer from this reader (#292).
+    // So this reader can build the index, and then it writes `nav.db`.
+    // The UI runtime is current-thread: while one request builds, the
+    // other routes wait until the build ends.
     let xrefs = match damsel_project::nav::open_for_reader(&store)
         .and_then(|nav| indexed_xrefs_to(&nav, to_addr))
     {
@@ -1824,12 +1825,14 @@ async fn project_search(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50);
     let needle = q.to_lowercase();
-    // From the navigation index when the project has a fresh one, else
-    // from the facts, with the same rows.
-    let Ok(functions) = damsel_project::list_functions(&store, None, limit, |name| {
+    // From the navigation index, built or brought up to date first. A
+    // failure is an error (`index_busy` while another process holds the
+    // index); the facts are never read instead.
+    let functions = match damsel_project::list_functions(&store, None, limit, |name| {
         name.is_some_and(|name| name.to_lowercase().contains(&needle))
-    }) else {
-        return internal_error("store_error", "failed to list functions");
+    }) {
+        Ok(functions) => functions,
+        Err(error) => return store_failure(error).into_response(),
     };
     let results: Vec<_> = functions
         .into_iter()
