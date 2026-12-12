@@ -110,7 +110,7 @@ test("subsequence_match_scores_the_better_match_higher", async () => {
 test("command_table_has_one_entry_per_command", async () => {
   const { SHORTCUTS } = await loadApp();
 
-  assert.equal(SHORTCUTS.length, 35);
+  assert.equal(SHORTCUTS.length, 36);
   assert.equal(new Set(SHORTCUTS.map((command) => command.action)).size, SHORTCUTS.length);
   for (const command of SHORTCUTS) {
     assert.equal(typeof command.action, "string");
@@ -504,16 +504,22 @@ test("help_overlay_and_palette_read_one_table", async () => {
   const insnRow = rows.find((row) => row[0] === "a");
   assert.ok(insnRow, "the list has the instruction search's key");
   assert.match(insnRow[1], /instruction/i);
+  // And the call path's, on `p`.
+  const pathRow = rows.find((row) => row[0] === "p");
+  assert.ok(pathRow, "the list has the call path's key");
+  assert.match(pathRow[1], /call path|shortest/i);
   assert.deepEqual(
     rows
-      .filter((row) => row !== minimapRow && row !== findRow && row !== insnRow)
+      .filter(
+        (row) => row !== minimapRow && row !== findRow && row !== insnRow && row !== pathRow,
+      )
       .slice(0, HELP_BEFORE.length),
     HELP_BEFORE,
   );
   // The other additions are the graph command, the function list, the imports, the sections, the
-  // image overview, the byte search (`b`) and the instruction search (`a`), both taken out above, the two
+  // image overview, the byte search (`b`), the instruction search (`a`) and the call path (`p`), all taken out above, the two
   // export commands (copy as text, the export menu), then the palette's own key.
-  assert.equal(rows.length, HELP_BEFORE.length + 11);
+  assert.equal(rows.length, HELP_BEFORE.length + 12);
   assert.equal(rows[rows.length - 1][0], "Ctrl K");
   assert.match(rows[rows.length - 1][1], /palette/i);
 
