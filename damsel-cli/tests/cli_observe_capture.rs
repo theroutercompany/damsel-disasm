@@ -1666,12 +1666,7 @@ fn the_help_says_what_is_not_seen_of_memory_mapped_twice_and_of_a_pair_that_is_k
 /// was before: not a flip.
 #[cfg(target_os = "linux")]
 fn no_flip_of(mode: &str) {
-    let _ = std::fs::remove_file("/tmp/damsel-b333-debug.log");
     let (report, _) = capture(mode, &[], &[mode]);
-    let debug = std::fs::read_to_string("/tmp/damsel-b333-debug.log").unwrap_or_default();
-    if report["captures"] != serde_json::json!([]) {
-        panic!("DEBUG {mode}: {debug}");
-    }
     assert_eq!(report["exit_status"], 0, "{mode}: {report:#}");
     assert_eq!(
         report["captures"],
