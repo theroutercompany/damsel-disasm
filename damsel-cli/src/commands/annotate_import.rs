@@ -13,7 +13,7 @@ use super::annotate_bulk::{
     DEFAULT_MAX_CHANGES, DuplicateRow, MAX_SKIPPED_SHOWN, MAX_VALUE_BYTES, check_change_count,
     dry_run_line, duplicates_json, first_per_address, for_each_line, function_object, hex,
     left_out_note, limit_error, name_problem, parse_max_changes, print_duplicates, settle_names,
-    write_batches,
+    write_annotations,
 };
 use super::callgraph::line_text;
 use super::common::{CliRunError, map_store_error, project_json};
@@ -423,7 +423,7 @@ pub(crate) fn handle_import(
                 (entry.actor.clone(), item)
             })
             .collect();
-        write_batches(store, &items)?
+        write_annotations(store, &items)?
     } else {
         0
     };
@@ -844,7 +844,7 @@ pub(crate) fn handle_import_symbols(
                 (actor.clone(), item)
             })
             .collect();
-        write_batches(&mut store, &items)?
+        write_annotations(&mut store, &items)?
     } else {
         0
     };
