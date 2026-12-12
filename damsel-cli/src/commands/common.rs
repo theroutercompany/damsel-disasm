@@ -668,7 +668,8 @@ impl StringValues {
     /// for `utf8` and in 16-bit units for `utf16le`, and `encoding` is the
     /// fact's own. A UTF-16 string is read from `len` units at `address`
     /// (an ELF target has none), with unpaired surrogates shown as
-    /// U+FFFD; any other encoding is read as [`Self::value`] does.
+    /// U+FFFD and the same filter as for utf8 text (no control characters,
+    /// not blank); any other encoding is read as [`Self::value`] does.
     pub(crate) fn text(&self, address: u64, encoding: &str, len: usize) -> Option<String> {
         if !is_utf16le(encoding) {
             return self.value(address, len);
@@ -681,7 +682,8 @@ impl StringValues {
                 .bytes_for_virtual_range(address, wanted)
                 .map(|(_, data)| data.to_vec())?,
         };
-        Some(utf16le_text(&bytes))
+        let text = utf16le_text(&bytes);
+        damsel_core::is_reader_string(&text).then_some(text)
     }
 
     /// Whether the target gave a Mach-O or shared-cache image, or `None`
