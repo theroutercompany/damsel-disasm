@@ -1,0 +1,25 @@
+# damsel __DISPLAY_VERSION__
+
+- Channel: `__CHANNEL__`
+- Release tag: `__RELEASE_TAG__`
+- Commit: `__COMMIT_SHA__`
+- Built at (UTC): `__RUN_DATE_UTC__`
+- Artifact: `__ARTIFACT_NAME__`
+- Signing: __SIGNING_LABEL__
+
+## Install
+
+The attached binary is for macOS arm64. On Linux, build from source at this
+tag with `cargo build -p damsel-cli --release --locked`.
+
+```sh
+shasum -a 256 -c __ARTIFACT_NAME__.sha256
+tar -xzf __ARTIFACT_NAME__
+cd __ARCHIVE_ROOT__
+./damsel --help
+./damsel doctor
+```
+
+An unsigned binary is quarantined by Gatekeeper when downloaded through a
+browser; clear it with `xattr -d com.apple.quarantine ./damsel`.
+
