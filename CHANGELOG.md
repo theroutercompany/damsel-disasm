@@ -471,6 +471,10 @@ GitHub prerelease conventions:
   loads without an `indirect_symbols` diagnostic and keeps its stub names.
   The symbol-table readers also agree that ordinal 0xfe names the 254th
   library when that many are linked (#550).
+- Mach-O: an import of an image with chained fixups from the 128th to
+  253rd linked library is named after the library, not `ordinal(-N)` or
+  `weak-lookup`; only the values above 0xf0 are special ordinals, as in
+  dyld (#551).
 - Undoing a rename of a C++ function, or renaming a function to a C++
   name, keeps the navigation index fresh with the readable name. Before,
   it left the index stale, and the web UI and single-function lookups

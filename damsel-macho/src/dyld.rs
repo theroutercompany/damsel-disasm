@@ -657,7 +657,7 @@ fn parse_chained_imports(
             DYLD_CHAINED_IMPORT => {
                 let raw = u64::from(read_u32(entry, 0).unwrap_or(0));
                 (
-                    ((raw & 0xff) as u8 as i8) as i32,
+                    chained_ordinal_8(raw & 0xff),
                     ((raw >> 8) & 0x1) != 0,
                     ((raw >> 9) & 0x7f_ffff) as usize,
                     0,
@@ -667,7 +667,7 @@ fn parse_chained_imports(
                 let raw = u64::from(read_u32(entry, 0).unwrap_or(0));
                 let addend = read_i32(entry, 4).unwrap_or(0) as i64;
                 (
-                    ((raw & 0xff) as u8 as i8) as i32,
+                    chained_ordinal_8(raw & 0xff),
                     ((raw >> 8) & 0x1) != 0,
                     ((raw >> 9) & 0x7f_ffff) as usize,
                     addend,
@@ -677,7 +677,7 @@ fn parse_chained_imports(
                 let raw = read_u64(entry, 0).unwrap_or(0);
                 let addend = read_u64(entry, 8).unwrap_or(0) as i64;
                 (
-                    ((raw & 0xffff) as u16 as i16) as i32,
+                    chained_ordinal_16(raw & 0xffff),
                     ((raw >> 16) & 0x1) != 0,
                     (raw >> 32) as usize,
                     addend,
@@ -990,6 +990,25 @@ pub(crate) const FLAT_LOOKUP_DYLIB: &str = "flat-lookup";
 pub(crate) const SELF_DYLIB: &str = "self";
 pub(crate) const MAIN_EXECUTABLE_DYLIB: &str = "main-executable";
 pub(crate) const WEAK_LOOKUP_DYLIB: &str = "weak-lookup";
+
+/// The library ordinal of a chained import: a one-based library index, or
+/// above 0xf0 (0xfff0 in the 16-bit field) one of the special ordinals
+/// -1, -2, -3, which are stored sign-extended. As in dyld.
+fn chained_ordinal_8(raw: u64) -> i32 {
+    if raw > 0xf0 {
+        i32::from(raw as u8 as i8)
+    } else {
+        raw as i32
+    }
+}
+
+fn chained_ordinal_16(raw: u64) -> i32 {
+    if raw > 0xfff0 {
+        i32::from(raw as u16 as i16)
+    } else {
+        raw as i32
+    }
+}
 
 fn resolve_chained_dylib_name(libs: &[&str], ordinal: i32) -> String {
     match ordinal {
