@@ -43,6 +43,9 @@ protocol WorkbenchAPIClient: AnyObject {
     /// with an offset, and the function, segment and section that hold it
     /// (issue 432).
     func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution
+    /// What the analysis found in the function that starts at `function`
+    /// (issue 518).
+    func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary
     /// The names of a project that a text matches, best first (issue 489).
     func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse
 }
@@ -123,6 +126,16 @@ extension WorkbenchAPIClient {
     /// A client that knows no callgraph route refuses, as for the
     /// strings route above.
     func projectCallgraph(projectId: String, query: ProjectCallsQuery) async throws -> ProjectCallsResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+// MARK: - Function summary (issue 518)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no summary route refuses, as for the calls
+    /// route above.
+    func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary {
         throw DamselClientError.invalidResponse
     }
 }
@@ -660,6 +673,27 @@ extension DamselAPIClient {
             items.append("after=\(AddressValue(after).requestString)")
         }
         return "api/projects/\(project)/callgraph?\(items.joined(separator: "&"))"
+    }
+}
+
+// MARK: - Function summary (issue 518)
+
+extension DamselAPIClient {
+    public func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary {
+        let url = try apiURL(Self.projectSummaryPath(projectId: projectId, function: function))
+        return try await send(URLRequest(url: url), as: ProjectFunctionSummaryResponse.self).summary
+    }
+
+    /// The path of the summary route, relative to the server URL. The
+    /// function is sent by its start address, because two functions can
+    /// have one name, and the route reads `0x` and hex digits as an
+    /// address.
+    static func projectSummaryPath(projectId: String, function: UInt64) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/summary/\(AddressValue(function).requestString)"
     }
 }
 
