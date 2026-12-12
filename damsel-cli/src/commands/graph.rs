@@ -2,8 +2,8 @@ use super::callgraph::{
     Direction, check_bounds, function_json, neighbourhood, tree_json, tree_lines, truncated_line,
 };
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
-    resolve_project_dir, resolve_query_target,
+    AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
+    project_json, resolve_project_dir, resolve_query_target,
 };
 use super::listing_source::IndexMode;
 use crate::output;
@@ -200,11 +200,13 @@ fn handle_neighbours(
     direction: Direction,
     depth: usize,
     max_nodes: usize,
+    guard: &IndexGuard,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let mode = IndexMode::from_env()?;
     let address = resolve_query_target(store, target)?;
     let found = neighbourhood(store, mode, address, direction, depth, max_nodes)?;
+    guard.check()?;
     let json_format = output_settings.format == output::OutputFormat::Json;
     let word = direction.word();
     let direct = found.direct();
@@ -292,6 +294,8 @@ pub(crate) fn handle_query(
     };
 
     let project_dir = resolve_project_dir(&project)?;
+    // See `IndexGuard`: declared before the store.
+    let mut guard = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -299,10 +303,11 @@ pub(crate) fn handle_query(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    guard.arm();
 
     if let Some(source_target) = taint_from.as_deref() {
         return handle_taint_query(
-            project_dir,
+            project_dir.clone(),
             source_target,
             taint_to.as_deref(),
             output_settings,
@@ -315,7 +320,15 @@ pub(crate) fn handle_query(
             (_, Some(target)) => (target, Direction::Callees),
             _ => unreachable!("bounds are checked for the two flags only"),
         };
-        return handle_neighbours(&store, target, direction, depth, max_nodes, output_settings);
+        return handle_neighbours(
+            &store,
+            target,
+            direction,
+            depth,
+            max_nodes,
+            &guard,
+            output_settings,
+        );
     }
 
     let graph = damsel_project::CallGraph::from_store(&store).map_err(map_store_error)?;

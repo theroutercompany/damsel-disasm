@@ -54,11 +54,10 @@
 //! function by `from` and `limit=1`) depends on for its cost: the rows it
 //! answers are all it reads and nothing is counted.
 //!
-//! The navigation index answers when it matches the project (the route
-//! never builds or rebuilds it); the facts give the same rows, keys and
-//! total without it.
+//! The navigation index answers, brought up to date first; when it cannot
+//! be had the answer is an error, not a scan of the facts.
 
-use super::{bad_request, internal_error, open_meta, project_db, unknown_project};
+use super::{bad_request, open_meta, project_db, store_failure, unknown_project};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use damsel_project::nav::{FunctionCursor, FunctionOrder, Nav};
@@ -313,20 +312,13 @@ pub(super) async fn project_functions(
         // The old route's requests are read as the old route read them.
         windowed(&store, &request)
     } else {
-        // From the navigation index when the project has a fresh one,
-        // else from the facts, with the same rows.
-        let indexed = match damsel_project::nav::open_fresh(&store) {
-            Ok(Ok(nav)) => indexed_page(&nav, &request).ok(),
-            Ok(Err(_)) | Err(_) => None,
-        };
-        match indexed {
-            Some(found) => Ok(found),
-            None => scanned_page(&store, &request),
-        }
+        // From the navigation index, brought up to date first; when it
+        // cannot be had the answer is an error, not a scan of the facts.
+        damsel_project::nav::open_for_reader(&store).and_then(|nav| indexed_page(&nav, &request))
     };
     let (mut rows, total) = match found {
         Ok(found) => found,
-        Err(_) => return internal_error("store_error", "failed to list functions"),
+        Err(error) => return store_failure(error).into_response(),
     };
     // The row after the page tells that another page follows.
     let next = (request.window.is_none() && rows.len() > request.limit)
@@ -444,51 +436,6 @@ fn total_of(nav: &Nav, request: &Request) -> Result<Option<u64>, damsel_project:
         FunctionOrder::Address => nav.function_count(filter)?,
         FunctionOrder::Name => nav.named_function_count(filter)?,
     }))
-}
-
-/// The same page from the facts: every function is read, kept, ordered and
-/// cut, which is what the index saves.
-fn scanned_page(
-    store: &damsel_project::StoreHandle,
-    request: &Request,
-) -> Result<Found, damsel_project::StoreError> {
-    let mut rows: Vec<Row> = damsel_project::function_summaries(store)?
-        .into_iter()
-        .filter(|function| match (&request.filter, &function.name) {
-            (Some(text), name) => name.as_deref().is_some_and(|name| name.contains(text)),
-            (None, name) => request.order == FunctionOrder::Address || name.is_some(),
-        })
-        .map(|function| Row {
-            address: function.address,
-            source_id: function.source_id,
-            name: function.name,
-            seeds: function.seeds,
-        })
-        .collect();
-    if request.order == FunctionOrder::Name {
-        rows.sort_by(|a, b| {
-            (&a.name, a.address, a.source_id).cmp(&(&b.name, b.address, b.source_id))
-        });
-    }
-    let total = request.count.then_some(rows.len() as u64);
-    let from = match &request.start {
-        Start::First => 0,
-        Start::Offset(at) => usize::try_from(*at).map_or(rows.len(), |at| at.min(rows.len())),
-        Start::After(key) => rows.partition_point(|row| {
-            let here = Key::of(row, request.order);
-            match request.order {
-                FunctionOrder::Address => {
-                    (here.address, here.source_id) <= (key.address, key.source_id)
-                }
-                FunctionOrder::Name => {
-                    (&here.name, here.address, here.source_id)
-                        <= (&key.name, key.address, key.source_id)
-                }
-            }
-        }),
-    };
-    let to = from.saturating_add(request.reads()).min(rows.len());
-    Ok((rows[from..to].to_vec(), total))
 }
 
 #[cfg(test)]

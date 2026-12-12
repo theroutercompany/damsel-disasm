@@ -161,3 +161,33 @@ test("find_bytes_page_holds_an_address_once", async () => {
     ["0x1000", "0x1001"],
   );
 });
+
+test("find_bytes_the_first_match_of_a_later_page_is_selected", async () => {
+  const { findBytesAfterPage } = await loadApp();
+  const row = (address) => ({ address, section: "__TEXT:__text", function: null });
+  const box = { rows: [], next: null, truncated: true, stopped: null };
+  // A page the scan limit cut short, with no match: nothing to select.
+  const empty = findBytesAfterPage(box, { matches: [], next: "0x2000", truncated: true, stopped: "scan_limit" });
+  assert.equal(empty.selectFirst, false);
+  Object.assign(box, empty.box);
+  // More brings the first match: the first row is selected.
+  const first = findBytesAfterPage(box, { matches: [row("0x3000")], next: "0x4000", truncated: true, stopped: "limit" });
+  assert.equal(first.selectFirst, true);
+  Object.assign(box, first.box);
+  const later = findBytesAfterPage(box, { matches: [row("0x5000")], next: null, truncated: false, stopped: null });
+  assert.equal(later.selectFirst, false);
+  assert.deepEqual(later.box.rows.map((r) => r.address), ["0x3000", "0x5000"]);
+});
+
+test("find_bytes_a_search_the_reader_ended_says_so", async () => {
+  const { findBytesStatus, findBytesAfterStop } = await loadApp();
+  assert.match(findBytesStatus({ shown: 0, truncated: true, stopped: "user" }), /^Search stopped\./);
+  assert.doesNotMatch(findBytesStatus({ shown: 0, truncated: true, stopped: "user" }), /server stops/);
+  assert.match(findBytesStatus({ shown: 2, truncated: true, stopped: "user" }), /2 matches/);
+  assert.deepEqual(findBytesAfterStop({ query: { pattern: "0f a2" }, truncated: false, stopped: null }), {
+    loading: false,
+    truncated: true,
+    stopped: "user",
+  });
+  assert.deepEqual(findBytesAfterStop({ query: null, truncated: false, stopped: null }), {});
+});

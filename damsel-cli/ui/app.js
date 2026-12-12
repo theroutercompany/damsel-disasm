@@ -285,6 +285,23 @@ const elements = !inPage ? {} : {
   sectionsRetry: document.getElementById("sections-retry"),
   sectionsList: document.getElementById("sections-list"),
   sectionsRows: document.getElementById("sections-rows"),
+  annotationsButton: document.getElementById("annotations-button"),
+  annotationsPane: document.getElementById("annotations-pane"),
+  annotationsClose: document.getElementById("annotations-close"),
+  annotationsTools: document.getElementById("annotations-tools"),
+  annotationsFilter: document.getElementById("annotations-filter"),
+  annotationsKind: document.getElementById("annotations-kind"),
+  annotationsStatus: document.getElementById("annotations-status"),
+  annotationsMessage: document.getElementById("annotations-message"),
+  annotationsRetry: document.getElementById("annotations-retry"),
+  annotationsList: document.getElementById("annotations-list"),
+  annotationsFoot: document.getElementById("annotations-foot"),
+  annotationsRange: document.getElementById("annotations-range"),
+  annotationsPrevious: document.getElementById("annotations-previous"),
+  annotationsNext: document.getElementById("annotations-next"),
+  annotationsExportMd: document.getElementById("annotations-export-md"),
+  annotationsExportJson: document.getElementById("annotations-export-json"),
+  annotationsHint: document.getElementById("annotations-hint"),
   overviewButton: document.getElementById("overview-button"),
   overviewPane: document.getElementById("overview-pane"),
   overviewClose: document.getElementById("overview-close"),
@@ -520,6 +537,7 @@ function updateFileSummary() {
   elements.callsButton.hidden = state.project === null;
   elements.importsButton.hidden = !state.imageId;
   elements.sectionsButton.hidden = !state.imageId;
+  elements.annotationsButton.hidden = !state.imageId;
   elements.overviewButton.hidden = !state.imageId;
   syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
@@ -892,6 +910,7 @@ function forgetImage() {
   forgetFunctions();
   forgetImports();
   forgetSections();
+  forgetAnnotations();
   forgetOverview();
   forgetCalls();
   forgetFindBytes();
@@ -938,6 +957,7 @@ function adoptImage(image) {
   forgetFunctions();
   forgetImports();
   forgetSections();
+  forgetAnnotations();
   forgetOverview();
   forgetCalls();
   forgetFindBytes();
@@ -5214,6 +5234,15 @@ const SHORTCUTS = [
     run: () => toggleSections(),
   },
   {
+    action: "annotations",
+    match: [{ key: "t" }],
+    title: "Show or hide the annotations",
+    description:
+      "Show or hide the renames and comments of the project (project only); the box filters by text or name; in the list, the arrows move over the rows, Enter or a click goes to the address, Delete removes a note (Ctrl+Z or Cmd+Z writes it again, one for each press; once they are back a press is held, not an undo), and the buttons export the list as Markdown or JSON",
+    available: needsImage,
+    run: () => toggleAnnotations(),
+  },
+  {
     action: "overview",
     match: [{ key: "o" }],
     title: "Show or hide the image overview",
@@ -5742,7 +5771,13 @@ function installEventHandlers() {
       projectShown()
     ) {
       event.preventDefault();
-      undoNote();
+      // The notes the annotations panel deleted come back first, one for
+      // each press; a restore is not undone by the next press.
+      restoreAnnotation().then((restored) => {
+        if (!restored) {
+          undoNote();
+        }
+      });
       return;
     }
     state.keyPrefix = prefix;
@@ -5844,6 +5879,7 @@ function installEventHandlers() {
   installFunctionsHandlers();
   installImportsHandlers();
   installSectionsHandlers();
+  installAnnotationsHandlers();
   installOverviewHandlers();
   installCallsHandlers();
   installPaletteHandlers();
@@ -7246,6 +7282,7 @@ function toggleStrings() {
   closeFindInstructions();
   closeImports();
   closeSections();
+  closeAnnotations();
   closeOverview();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
@@ -7547,6 +7584,9 @@ function findBytesStatus({ shown, truncated, stopped }) {
   if (!truncated) {
     return shown === 0 ? "No match." : `${matches}.`;
   }
+  if (stopped === "user") {
+    return shown === 0 ? "Search stopped. More goes on." : `Search stopped. ${matches} so far. More goes on.`;
+  }
   if (stopped === "scan_limit") {
     return shown === 0
       ? "No match in the part searched. The server stops a search after a set amount of work; More goes on."
@@ -7574,6 +7614,24 @@ const findBytesBox = {
   message: "",
   opener: null,
 };
+
+// What a page that arrived does to the panel: `{ box, selectFirst }`, the
+// fields to set and whether the list went from empty to non-empty (the
+// first row is then chosen, on whatever page brought it).
+function findBytesAfterPage(box, page) {
+  const held = new Set(box.rows.map((row) => row.address));
+  const rows = [...box.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  return {
+    box: { rows, next: page.next, truncated: page.truncated, stopped: page.stopped },
+    selectFirst: box.rows.length === 0 && rows.length > 0,
+  };
+}
+
+// What the reader's Esc does to a search on its way: it is not finished,
+// and the line says the reader ended it. None when there is no search.
+function findBytesAfterStop(box) {
+  return box.query === null ? {} : { loading: false, truncated: true, stopped: "user" };
+}
 
 function findBytesOpen() {
   return !elements.findBytesPane.hidden;
@@ -7648,6 +7706,9 @@ function renderFindBytes() {
 // Stops the request in flight, if any. The browser drops it; the server may
 // finish it, but a stale search holds nothing else up.
 function abortFindBytes() {
+  if (findBytesBox.controller !== null) {
+    Object.assign(findBytesBox, findBytesAfterStop(findBytesBox));
+  }
   findBytesBox.controller?.abort();
   findBytesBox.controller = null;
   findBytesBox.loading = false;
@@ -7728,13 +7789,10 @@ async function runFindBytes({ fresh = false } = {}) {
     renderFindBytes();
     return;
   }
-  const held = new Set(findBytesBox.rows.map((row) => row.address));
-  findBytesBox.rows = [...findBytesBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
-  findBytesBox.next = page.next;
-  findBytesBox.truncated = page.truncated;
-  findBytesBox.stopped = page.stopped;
+  const step = findBytesAfterPage(findBytesBox, page);
+  Object.assign(findBytesBox, step.box);
   renderFindBytes();
-  if (fresh && findBytesBox.rows.length > 0) {
+  if (step.selectFirst) {
     selectFind(0, { scroll: false });
   }
 }
@@ -7785,6 +7843,7 @@ function toggleFindBytes() {
   closeFunctions();
   closeImports();
   closeSections();
+  closeAnnotations();
   closeFindInstructions();
   closeOverview();
   findBytesBox.opener = document.activeElement;
@@ -8045,6 +8104,13 @@ function findInstructionsStatus({ shown, complete, stopped, failed = false, prog
     progress === null || progress === undefined
       ? ""
       : ` (${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched)`;
+  if (stopped === "user") {
+    const done =
+      progress === null || progress === undefined
+        ? "Search stopped."
+        : `Search stopped. ${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched.`;
+    return shown === 0 ? `${done} More goes on.` : `${done} ${matches} so far. More goes on.`;
+  }
   if (stopped === "budget") {
     return shown === 0
       ? `No instruction found in the part searched${figure}. The server stops a search after a set amount of work; More goes on.`
@@ -8171,7 +8237,17 @@ function findInstructionsAfterPage(box, page, open) {
   return {
     box: { rows, next: page.next, complete: page.complete, stopped: page.stopped, loading: continues },
     continues,
+    // The list went from empty to non-empty, on whatever page: the first
+    // row is chosen, as when the first page brings it.
+    selectFirst: box.rows.length === 0 && rows.length > 0,
   };
+}
+
+// What the reader's Stop or Esc does to a search on its way: the fields to
+// set, none when there is no search to stop. The server did not cut it, so
+// the line must not say it did.
+function findInstructionsAfterStop(box) {
+  return box.query === null || box.complete ? {} : { loading: false, stopped: "user" };
 }
 
 // The progress of a search on its way, or "" where it is not known.
@@ -8293,6 +8369,9 @@ function renderFindInstructions() {
 // Stops the request in flight, if any. The browser drops it; the server may
 // finish it, but a stale search holds nothing else up.
 function abortFindInstructions() {
+  if (findInsnsBox.controller !== null) {
+    Object.assign(findInsnsBox, findInstructionsAfterStop(findInsnsBox));
+  }
   findInsnsBox.controller?.abort();
   findInsnsBox.controller = null;
   findInsnsBox.loading = false;
@@ -8390,7 +8469,7 @@ async function runFindInstructions({ fresh = false, auto = false } = {}) {
   const step = findInstructionsAfterPage(findInsnsBox, page, findInsnsOpen());
   Object.assign(findInsnsBox, step.box);
   renderFindInstructions();
-  if (fresh && findInsnsBox.rows.length > 0) {
+  if (step.selectFirst) {
     selectInsn(0, { scroll: false });
   }
   if (step.continues) {
@@ -8446,6 +8525,7 @@ function toggleFindInstructions() {
   closeFunctions();
   closeImports();
   closeSections();
+  closeAnnotations();
   closeFindBytes();
   closeOverview();
   findInsnsBox.opener = document.activeElement;
@@ -9512,6 +9592,7 @@ function toggleFunctions() {
   closeFindInstructions();
   closeImports();
   closeSections();
+  closeAnnotations();
   closeOverview();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
@@ -10186,6 +10267,7 @@ function toggleImports() {
   closeFindBytes();
   closeFindInstructions();
   closeSections();
+  closeAnnotations();
   closeOverview();
   importsBox.opener = document.activeElement;
   elements.importsPane.hidden = false;
@@ -10712,6 +10794,7 @@ function toggleSections() {
   closeFindBytes();
   closeFindInstructions();
   closeImports();
+  closeAnnotations();
   closeOverview();
   sectionsBox.opener = document.activeElement;
   elements.sectionsPane.hidden = false;
@@ -11194,6 +11277,7 @@ function toggleOverview() {
   closeFindBytes();
   closeImports();
   closeSections();
+  closeAnnotations();
   closeFindInstructions();
   overviewBox.opener = document.activeElement;
   elements.overviewPane.hidden = false;
@@ -12188,6 +12272,985 @@ function installCallsHandlers() {
   });
 }
 
+// --- The annotations panel (WEB-F39): the renames and comments of the project.
+
+// Rows of a page of the list, and the most the route answers.
+const ANNOTATIONS_PAGE = 100;
+const ANNOTATIONS_MAX_PAGE = 1000;
+const ANNOTATION_KINDS = Object.freeze(["rename", "comment", "tag"]);
+
+// The URL of one page of the annotations route for image `imageId`: the
+// notes whose text, function name or address contain `filter`, of one `kind`
+// ("all" or anything else asks for every kind), of one `object` exactly,
+// `limit` of them from row
+// `offset`, or every match with `all`. A value the route would refuse is not sent.
+function annotationsRequest(
+  imageId,
+  { filter = "", kind = "all", object = "", offset = 0, limit = ANNOTATIONS_PAGE, all = false } = {},
+) {
+  const rows = Number.isSafeInteger(limit)
+    ? Math.min(Math.max(limit, 1), ANNOTATIONS_MAX_PAGE)
+    : ANNOTATIONS_PAGE;
+  const from = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
+  // `all` asks for every match in one answer, for an export.
+  const query = new URLSearchParams({ limit: all ? "all" : String(rows), offset: String(from) });
+  if (typeof filter === "string" && filter.trim() !== "") {
+    query.set("q", filter.trim());
+  }
+  if (ANNOTATION_KINDS.includes(kind)) {
+    query.set("kind", kind);
+  }
+  // One object exactly (`function:0x..`), not a text match.
+  if (typeof object === "string" && object !== "") {
+    query.set("object", object);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/annotations?${query}`;
+}
+
+// A page of the annotations route as the panel holds it: `{ rows, next,
+// total, offset, truncated }`, each row `{ object, address, kind, value,
+// actor, deletable, blocked (why it cannot be deleted here), functionAddress, functionName, symbolName }` with what the
+// route does not say as null. A row without a known kind or without text is
+// left out; an address that is no "0x.." text is none. Null for an answer of
+// another form.
+function annotationsPage(answer) {
+  if (
+    answer === null ||
+    typeof answer !== "object" ||
+    !Array.isArray(answer.annotations) ||
+    !Number.isSafeInteger(answer.total) ||
+    answer.total < 0
+  ) {
+    return null;
+  }
+  const address = (value) =>
+    typeof value === "string" && /^0x[0-9a-f]+$/i.test(value) ? normalAddress(value) : null;
+  const text = (value) => (typeof value === "string" && value !== "" ? value : null);
+  const rows = [];
+  for (const entry of answer.annotations) {
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      !ANNOTATION_KINDS.includes(entry.kind) ||
+      typeof entry.value !== "string" ||
+      entry.value === ""
+    ) {
+      continue;
+    }
+    rows.push({
+      object: typeof entry.object === "string" ? entry.object : "",
+      address: address(entry.address),
+      kind: entry.kind,
+      value: entry.value,
+      actor: typeof entry.actor === "string" ? entry.actor : "",
+      deletable: entry.deletable === true,
+      blocked: text(entry.blocked),
+      functionAddress: address(entry.functionAddress),
+      functionName: text(entry.functionName),
+      symbolName: text(entry.symbolName),
+    });
+  }
+  return {
+    rows,
+    next: null,
+    total: answer.total,
+    offset: Number.isSafeInteger(answer.offset) && answer.offset > 0 ? answer.offset : 0,
+    truncated: answer.truncated === true,
+  };
+}
+
+// What a row shows, as text. The function is named as the listing names it:
+// its current name, else its symbol, else `sub_` and its address. The
+// function's name and the text are the user's and the binary's own: they
+// are shown with what hides or reorders text escaped, and still only as text.
+function annotationRowParts(row) {
+  const name = stringDisplay(row.functionName ?? row.symbolName);
+  const start = normalAddress(row.functionAddress);
+  const fn = name ?? (start === null ? "" : `sub_${start.slice(2)}`);
+  const was =
+    row.functionName !== null && row.symbolName !== null && row.symbolName !== row.functionName
+      ? (stringDisplay(row.symbolName) ?? "")
+      : "";
+  const text = stringDisplay(row.value) ?? "";
+  const address = typeof row.address === "string" ? row.address : "";
+  const blocked = row.deletable ? "" : (stringDisplay(row.blocked) ?? "");
+  return {
+    kind: row.kind,
+    address,
+    function: fn,
+    text,
+    blocked,
+    // The whole text is in the title: the list cuts a long one to a few lines.
+    title: [
+      row.kind,
+      address,
+      fn === "" ? "" : `in ${fn}${was === "" ? "" : ` (symbol ${was})`}`,
+      text,
+      row.actor === "" ? "" : `by ${stringDisplay(row.actor)}`,
+      blocked === "" ? "" : `(cannot be deleted here: ${blocked})`,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  };
+}
+
+// The line over the list.
+function annotationsCountText({
+  total = null,
+  filter = "",
+  kind = "all",
+  loading = false,
+  truncated = false,
+} = {}) {
+  if (!Number.isSafeInteger(total) || total < 0) {
+    return loading ? "Reading the annotations…" : "";
+  }
+  const count = String(total).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (filter.trim() !== "" || ANNOTATION_KINDS.includes(kind)) {
+    const matches = total === 0 ? "No annotation matches" : `${count} match`;
+    return truncated
+      ? `${matches}, among the first annotations of the project: it holds more than the list keeps`
+      : matches;
+  }
+  if (truncated) {
+    return `${count} annotations: the first ${count}; the project holds more than the list keeps`;
+  }
+  if (total === 0) {
+    return "The project has no renames or comments yet. Press n to rename a function or ; to comment on one.";
+  }
+  return `${count} ${total === 1 ? "annotation" : "annotations"}`;
+}
+
+// The line under the count of a page: which rows it holds.
+function annotationsRangeText({ offset = 0, count = 0, total = null } = {}) {
+  if (!Number.isSafeInteger(total) || total <= 0 || count <= 0) {
+    return "";
+  }
+  return `${offset + 1}–${offset + count} of ${total}`;
+}
+
+// Why the panel has nothing to list, or null when it has a project to read.
+// `project` is the bound project of the page, `shown` whether the loaded file
+// is that project's.
+function annotationsNeedText({ project = null, shown = false } = {}) {
+  if (project === null || project === undefined) {
+    return (
+      "Annotations need a project. Renames and comments are kept in a project, so a file that " +
+      "was uploaded or opened by its path has none. Run damsel analyze <file> to make one, then " +
+      "start the server with damsel ui --project <file>.damsel."
+    );
+  }
+  if (!shown) {
+    const name = stringDisplay(project.name) ?? "";
+    return `The annotations belong to the project ${name}; another file is loaded. Open the project's own file to see them.`;
+  }
+  return null;
+}
+
+// The body of a request to the existing annotation routes for a row (the
+// delete route takes what the add route takes), or null for a row that has
+// no function address to name.
+function annotationBody(row) {
+  const target = normalAddress(row?.address);
+  if (target === null) {
+    return null;
+  }
+  return { function: target, kind: row.kind, value: row.value };
+}
+
+// A cell of a Markdown table: text that is already shown as `stringDisplay`
+// shows it, as a code span. In a code span nothing is markup and nothing
+// links (a bare URL, `www.` and `@name` stay text), so a note cannot write
+// markup or notify anyone. The fence is longer than any run of backticks in
+// the text; a pipe is escaped, as a table wants it even in a code span.
+function markdownCell(text) {
+  return markdownCode(text, true);
+}
+
+// A code span for `text`; `table` escapes the pipe, which only a table
+// cell needs (a heading shows a pipe as it is).
+function markdownCode(text, table) {
+  if (text === "") {
+    return "";
+  }
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return `${fence}${pad}${table ? text.replace(/\|/g, "\\|") : text}${pad}${fence}`;
+}
+
+// The export as Markdown: a heading, the count and a table.
+function annotationsMarkdown(rows, { project = "", truncated = false } = {}) {
+  const parts = rows.map((row) => annotationRowParts(row));
+  const count = rows.length;
+  const lines = [
+    project === "" ? "# Annotations" : `# Annotations of ${markdownCode(stringDisplay(project) ?? "", false)}`,
+    "",
+    `${count} ${count === 1 ? "annotation" : "annotations"}`,
+    "",
+    ...(truncated
+      ? [
+          `Only the first ${count} ${count === 1 ? "annotation" : "annotations"} of the project are listed: it holds more.`,
+          "",
+        ]
+      : []),
+    "| Kind | Address | Function | Text |",
+    "| --- | --- | --- | --- |",
+  ];
+  for (const part of parts) {
+    lines.push(
+      `| ${part.kind} | ${part.address} | ${markdownCell(part.function)} | ${markdownCell(part.text)} |`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+// The export as JSON, with the text as it is stored.
+function annotationsJson(rows, { project = "", truncated = false } = {}) {
+  return `${JSON.stringify(
+    {
+      project,
+      count: rows.length,
+      truncated,
+      annotations: rows.map((row) => ({
+        kind: row.kind,
+        address: row.address,
+        function: row.functionName ?? row.symbolName,
+        functionAddress: row.functionAddress,
+        text: row.value,
+        actor: row.actor,
+      })),
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+// The name of the downloaded file, safe on any file system.
+function annotationsExportName(project, extension) {
+  const base = String(project ?? "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[-.]+|-+$/g, "");
+  return `${base === "" ? "" : `${base}-`}annotations.${extension}`;
+}
+
+// What a key does in the list: `{ move }` to a row (a step, or "first",
+// "last", "page-up", "page-down"), `{ act }` on the chosen row, or null.
+function annotationsKeyAction(key, { ctrl = false, alt = false, meta = false } = {}) {
+  if (ctrl || alt || meta) {
+    return null;
+  }
+  switch (key) {
+    case "ArrowDown":
+      return { move: 1 };
+    case "ArrowUp":
+      return { move: -1 };
+    case "PageDown":
+      return { move: "page-down" };
+    case "PageUp":
+      return { move: "page-up" };
+    case "Home":
+      return { move: "first" };
+    case "End":
+      return { move: "last" };
+    case "Enter":
+      return { act: "open" };
+    case "Delete":
+      return { act: "delete" };
+    default:
+      return null;
+  }
+}
+
+// What the panel deleted, for Ctrl+Z or Cmd+Z. `stack` holds the rows the
+// panel deleted, newest last: one undo writes the newest again and takes it
+// off, but only after the server answers 2xx, so a refused or lost write
+// can be tried again. `restored` is true while the newest thing done to the
+// notes is a restore of the panel: the undo of the server would undo that
+// restore, so while it is true and the stack is empty an undo is held, not
+// passed on. `generation` moves when the history is cleared, so that an
+// answer that comes after is let go.
+function annotationsHistory() {
+  return { stack: [], restored: false, generation: 0 };
+}
+
+// A row the panel deleted, as the newest.
+function annotationsHistoryPush(history, row) {
+  history.stack.push(row);
+}
+
+// Ends what the panel can write again: another note was written, the server
+// undid one, or the file or the project changed.
+function annotationsHistoryReset(history) {
+  history.stack.length = 0;
+  history.restored = false;
+  history.generation += 1;
+}
+
+// One undo. `currentRename(row)` is the rename the function of the row has
+// now (text) or none (null); `write(row)` writes the row through the add
+// route and answers `{ ok, message }`. The outcome is "server" (nothing of
+// the panel's: the server's undo is the caller's), "hold" (the newest thing
+// is a restore of the panel, which is not undone), "restored", "conflict" (a
+// rename was written over meanwhile; the row is dropped, nothing is
+// written), "failed" (the row is kept for another try) or "stale" (the
+// history was cleared while the request was out; nothing is changed).
+async function annotationsHistoryUndo(history, { currentRename, write }) {
+  if (history.stack.length === 0) {
+    return { outcome: history.restored ? "hold" : "server" };
+  }
+  const generation = history.generation;
+  const row = history.stack[history.stack.length - 1];
+  const drop = () => {
+    const index = history.stack.lastIndexOf(row);
+    if (index >= 0) {
+      history.stack.splice(index, 1);
+    }
+  };
+  try {
+    if (row.kind === "rename") {
+      const current = await currentRename(row);
+      if (history.generation !== generation) {
+        return { outcome: "stale" };
+      }
+      if (typeof current === "string") {
+        drop();
+        return {
+          outcome: "conflict",
+          row,
+          message: `The function was renamed to ${stringDisplay(current)} meanwhile, so the rename ${stringDisplay(row.value)} was not written again.`,
+        };
+      }
+    }
+    const result = await write(row);
+    if (history.generation !== generation) {
+      return { outcome: "stale" };
+    }
+    if (!result?.ok) {
+      return { outcome: "failed", row, message: result?.message ?? "The note could not be written again." };
+    }
+    drop();
+    history.restored = true;
+    return { outcome: "restored", row };
+  } catch (error) {
+    return history.generation !== generation
+      ? { outcome: "stale" }
+      : { outcome: "failed", row, message: "The server could not be reached." };
+  }
+}
+
+const annotationsBox = {
+  image: null,
+  filter: "",
+  kind: "all",
+  offset: 0,
+  page: null,
+  failure: "",
+  loading: false,
+  controller: null,
+  read: 0,
+  timer: null,
+  opener: null,
+  // The rows the panel deleted: Ctrl+Z or Cmd+Z writes them again.
+  history: annotationsHistory(),
+  exporter: null,
+};
+
+function annotationsOpen() {
+  return !elements.annotationsPane.hidden;
+}
+
+function placeAnnotations() {
+  placeOverInspector(elements.annotationsPane);
+}
+
+function annotationRowNode(row, index) {
+  const parts = annotationRowParts(row);
+  const node = document.createElement("div");
+  node.className = "annotations-row";
+  node.tabIndex = 0;
+  node.setAttribute("role", "listitem");
+  node.dataset.index = String(index);
+  node.dataset.kind = row.kind;
+  node.title = parts.title;
+  const line = (className, text) => {
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = text;
+    return span;
+  };
+  const head = document.createElement("span");
+  head.className = "annotations-head";
+  head.append(
+    line("annotations-kind", parts.kind),
+    line("mono annotations-address", parts.address),
+    line("annotations-function", parts.function),
+  );
+  node.append(head, line("annotations-text", parts.text));
+  if (!row.deletable && parts.blocked !== "") {
+    // Why there is no delete button: a hover and a screen reader say it.
+    const lock = line("annotations-lock", "read-only");
+    lock.title = `Cannot be deleted here: ${parts.blocked}`;
+    node.append(lock);
+  }
+  if (row.deletable) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "bookmark-remove annotations-remove";
+    remove.textContent = "×";
+    remove.title = "Delete this annotation (Delete)";
+    remove.setAttribute("aria-label", `Delete the ${row.kind}`);
+    node.append(remove);
+  }
+  return node;
+}
+
+function renderAnnotations() {
+  const box = annotationsBox;
+  const need = annotationsNeedText({ project: state.project, shown: projectShown() });
+  const hasFailure = box.failure !== "";
+  const message = need ?? box.failure;
+  elements.annotationsMessage.hidden = message === "";
+  elements.annotationsMessage.textContent = message;
+  elements.annotationsRetry.hidden = !hasFailure || need !== null;
+  elements.annotationsTools.hidden = need !== null;
+  elements.annotationsFoot.hidden = need !== null;
+  elements.annotationsHint.hidden = need !== null;
+  const page = need === null ? box.page : null;
+  elements.annotationsStatus.textContent =
+    need !== null
+      ? ""
+      : annotationsCountText({
+          total: page?.total ?? null,
+          filter: box.filter,
+          kind: box.kind,
+          loading: box.loading,
+          truncated: page?.truncated === true,
+        }) + (box.exporter !== null ? " Preparing the export…" : "");
+  elements.annotationsList.replaceChildren(
+    ...(page ? page.rows.map((row, index) => annotationRowNode(row, index)) : []),
+  );
+  elements.annotationsList.hidden = page === null;
+  const count = page?.rows.length ?? 0;
+  const total = page?.total ?? 0;
+  elements.annotationsRange.textContent = annotationsRangeText({
+    offset: box.offset,
+    count,
+    total,
+  });
+  elements.annotationsPrevious.disabled = box.offset <= 0;
+  elements.annotationsNext.disabled = page === null || box.offset + count >= total;
+  const empty = page === null || page.total === 0;
+  // One export at a time: the buttons wait for the one that runs.
+  elements.annotationsExportMd.disabled = empty || box.exporter !== null;
+  elements.annotationsExportJson.disabled = empty || box.exporter !== null;
+}
+
+function abortAnnotationsRequest() {
+  annotationsBox.controller?.abort();
+  annotationsBox.controller = null;
+}
+
+// Reads the page of the filter and the kind the box holds, from `offset`. An
+// answer for another image, a newer request or a request given up is dropped.
+async function readAnnotations({ offset = annotationsBox.offset, keepRows = false } = {}) {
+  abortAnnotationsRequest();
+  const image = state.imageId;
+  if (!image || annotationsNeedText({ project: state.project, shown: projectShown() }) !== null) {
+    renderAnnotations();
+    return;
+  }
+  const box = annotationsBox;
+  box.read += 1;
+  const read = box.read;
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  box.controller = controller;
+  Object.assign(box, {
+    image,
+    offset,
+    failure: "",
+    loading: true,
+    page: keepRows ? box.page : null,
+  });
+  renderAnnotations();
+  let page = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(
+      annotationsRequest(image, {
+        filter: box.filter,
+        kind: box.kind,
+        offset,
+        limit: ANNOTATIONS_PAGE,
+      }),
+      controller ? { signal: controller.signal } : {},
+    );
+    if (response.ok) {
+      failure = "The server did not answer with annotations.";
+      page = annotationsPage(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (box.read !== read || box.image !== image) {
+    return;
+  }
+  box.controller = null;
+  // A page past the end, after a delete: the last page that has rows.
+  if (page !== null && page.rows.length === 0 && page.total > 0 && offset > 0) {
+    await readAnnotations({
+      offset: Math.max(Math.floor((page.total - 1) / ANNOTATIONS_PAGE) * ANNOTATIONS_PAGE, 0),
+    });
+    return;
+  }
+  Object.assign(box, { page, loading: false, failure: page ? "" : failure });
+  if (annotationsOpen()) {
+    renderAnnotations();
+  }
+}
+
+// Starts the list again from its first row with the filter and the kind of
+// the controls.
+function restartAnnotations() {
+  clearTimeout(annotationsBox.timer);
+  annotationsBox.timer = null;
+  annotationsBox.filter = elements.annotationsFilter.value.trim();
+  annotationsBox.kind = elements.annotationsKind.value;
+  readAnnotations({ offset: 0 });
+}
+
+// `t` or the Annotations button: shows the panel, or hides it.
+function toggleAnnotations() {
+  if (annotationsOpen()) {
+    closeAnnotations();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary first.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeFindBytes();
+  closeFindInstructions();
+  closeImports();
+  closeSections();
+  closeOverview();
+  annotationsBox.opener = document.activeElement;
+  elements.annotationsPane.hidden = false;
+  elements.annotationsButton.setAttribute("aria-pressed", "true");
+  placeAnnotations();
+  const need = annotationsNeedText({ project: state.project, shown: projectShown() });
+  if (need !== null) {
+    renderAnnotations();
+    elements.annotationsClose.focus({ preventScroll: true });
+  } else {
+    // The notes may have changed while the panel was shut.
+    readAnnotations({ offset: annotationsBox.image === state.imageId ? annotationsBox.offset : 0 });
+    elements.annotationsFilter.focus({ preventScroll: true });
+  }
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    elements.annotationsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeAnnotations() {
+  if (!annotationsOpen()) {
+    return;
+  }
+  const inside = elements.annotationsPane.contains(document.activeElement);
+  elements.annotationsPane.hidden = true;
+  elements.annotationsButton.setAttribute("aria-pressed", "false");
+  // A running export is given up with the panel.
+  annotationsBox.exporter?.abort();
+  annotationsBox.exporter = null;
+  const opener = annotationsBox.opener;
+  annotationsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: clears a filter with text in
+// it, else closes the panel. False when the focus is elsewhere.
+function escapeInAnnotations() {
+  if (!annotationsOpen() || !elements.annotationsPane.contains(document.activeElement)) {
+    return false;
+  }
+  if (document.activeElement === elements.annotationsFilter && elements.annotationsFilter.value !== "") {
+    elements.annotationsFilter.value = "";
+    restartAnnotations();
+    return true;
+  }
+  closeAnnotations();
+  return true;
+}
+
+// The file or the project of the page changed: what the list holds is of
+// another. The panel closes, what is on its way is given up and the rows go.
+function forgetAnnotations() {
+  closeAnnotations();
+  abortAnnotationsRequest();
+  annotationsBox.exporter?.abort();
+  clearTimeout(annotationsBox.timer);
+  Object.assign(annotationsBox, {
+    image: null,
+    filter: "",
+    kind: "all",
+    offset: 0,
+    page: null,
+    failure: "",
+    loading: false,
+    timer: null,
+    exporter: null,
+  });
+  annotationsHistoryReset(annotationsBox.history);
+  annotationsBox.read += 1;
+  elements.annotationsFilter.value = "";
+  elements.annotationsKind.value = "all";
+  elements.annotationsList.replaceChildren();
+  elements.annotationsList.hidden = true;
+  elements.annotationsStatus.textContent = "";
+  elements.annotationsMessage.textContent = "";
+  elements.annotationsMessage.hidden = true;
+  elements.annotationsRetry.hidden = true;
+  elements.annotationsRange.textContent = "";
+}
+
+// A click or Enter on a row: the listing at the address of the note.
+function openAnnotation(index) {
+  const row = annotationsBox.page?.rows[index];
+  if (!row) {
+    return;
+  }
+  if (row.address === null) {
+    setBanner("This annotation names no address to go to.", "info");
+    return;
+  }
+  showAddress(row.address);
+}
+
+// Delete on a row: removes the note through the route that removes notes.
+// Only what the page can write again is offered: the server marks a row
+// deletable only when it is this server's own and the route that adds notes
+// takes it back exactly; the others say why. The server's own undo cannot
+// bring a removed note back, so the panel keeps the row in its history and
+// Ctrl+Z or Cmd+Z writes it again (see `restoreAnnotation`).
+async function deleteAnnotation(index) {
+  const row = annotationsBox.page?.rows[index];
+  if (!row || noteBox.busy || !needProject()) {
+    return;
+  }
+  const body = annotationBody(row);
+  if (body === null) {
+    setBanner("This annotation names no function to remove it from.", "info");
+    return;
+  }
+  if (!row.deletable) {
+    const why = stringDisplay(row.blocked) ?? "the page cannot write it again";
+    setBanner(`This ${row.kind} cannot be deleted here: ${why}.`, "info");
+    return;
+  }
+  const history = annotationsBox.history;
+  const generation = history.generation;
+  noteBox.busy = true;
+  try {
+    const response = await apiFetch(projectAnnotationsUrl(), {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const { message, code } = await refusalDetails(response);
+      setBanner(message);
+      if (annotationRefusalFollowUp(response.status, code) === "reread" && annotationsOpen()) {
+        // Gone already (another process removed it): drop the stale row.
+        await readAnnotations({ keepRows: true });
+      }
+      return;
+    }
+  } catch (error) {
+    setBanner("The server could not be reached.");
+    return;
+  } finally {
+    noteBox.busy = false;
+  }
+  if (history.generation === generation) {
+    annotationsHistoryPush(history, row);
+  }
+  setBanner(`Deleted the ${row.kind}. Press Ctrl+Z or Cmd+Z to write it again.`, "info");
+  // The refresh is awaited: the focus goes to the row that took the place.
+  await refreshNotes();
+  refreshFunctions();
+  const rows = elements.annotationsList.querySelectorAll(".annotations-row");
+  rows[Math.min(index, rows.length - 1)]?.focus({ preventScroll: true });
+}
+
+// What a refused delete says about the list: a 404 `annotation_not_found`
+// means another process removed the note, so the row on screen is stale and
+// the list is read again ("reread"); any other refusal changes nothing.
+function annotationRefusalFollowUp(status, code) {
+  return status === 404 && code === "annotation_not_found" ? "reread" : "none";
+}
+
+// What the panel does after an undo: `{ reread, focus }`. A conflict means
+// another writer's rename is on the server, so the list is read again to
+// show it. A restore reads the list itself (`refreshNotes`); `focus` is the
+// index in `rows` (the page after that read) of the row that came back, or
+// null when it is not on the page.
+function annotationsRestoreFollowUp(result, rows) {
+  if (result?.outcome === "conflict") {
+    return { reread: true, focus: null };
+  }
+  if (result?.outcome === "restored" && result.row) {
+    const same = (other) =>
+      other.object === result.row.object &&
+      other.kind === result.row.kind &&
+      other.value === result.row.value;
+    const index = rows.findIndex(same);
+    return { reread: false, focus: index >= 0 ? index : null };
+  }
+  return { reread: false, focus: null };
+}
+
+// The rename the function of `row` has now, as the annotations route lists
+// it: its text, or null when it has none. Throws when the answer is not one.
+async function currentRenameOf(row) {
+  const image = state.imageId;
+  const response = await apiFetch(
+    annotationsRequest(image, { object: row.object, kind: "rename", limit: 1 }),
+  );
+  const page = response.ok ? annotationsPage(await response.json()) : null;
+  if (page === null) {
+    throw new Error("the renames could not be read");
+  }
+  return page.rows.find((other) => other.object === row.object)?.value ?? null;
+}
+
+// Writes a deleted row again through the route that adds notes.
+async function writeAnnotationAgain(row) {
+  const body = annotationBody(row);
+  if (body === null) {
+    return { ok: false, message: "This annotation names no function to write it to." };
+  }
+  const response = await apiFetch(projectAnnotationsUrl(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return response.ok ? { ok: true } : { ok: false, message: await refusal(response) };
+}
+
+// Ctrl+Z or Cmd+Z: writes the newest note the panel deleted again, one note
+// for each press. A restore is not an undoable step of this chain: once the
+// panel's notes are all back, the next press is held (and says so) rather
+// than undoing the restore, until another note is written. True when the
+// press was the panel's, so that the undo of the server is not also run.
+async function restoreAnnotation() {
+  const history = annotationsBox.history;
+  if (!projectShown()) {
+    return false;
+  }
+  if (noteBox.busy) {
+    return history.stack.length > 0 || history.restored;
+  }
+  noteBox.busy = true;
+  let result;
+  try {
+    result = await annotationsHistoryUndo(history, {
+      currentRename: currentRenameOf,
+      write: writeAnnotationAgain,
+    });
+  } finally {
+    noteBox.busy = false;
+  }
+  switch (result.outcome) {
+    case "server":
+      return false;
+    case "stale":
+      return true;
+    case "hold":
+      setBanner(
+        "The deleted notes are back. Ctrl+Z does not undo a restore; delete a note again with Delete.",
+        "info",
+      );
+      return true;
+    case "conflict":
+      setBanner(result.message, "info");
+      // The other writer's rename shows in the list.
+      if (annotationsOpen()) {
+        await readAnnotations({ keepRows: true });
+      }
+      return true;
+    case "failed":
+      setBanner(`${result.message} Press Ctrl+Z or Cmd+Z to try again.`);
+      return true;
+    default:
+      break;
+  }
+  setBanner(`Wrote the ${result.row.kind} again.`, "info");
+  await refreshNotes();
+  refreshFunctions();
+  // The focus goes back to the row that was written again, as a delete
+  // puts it on the row that took the place.
+  const { focus } = annotationsRestoreFollowUp(result, annotationsBox.page?.rows ?? []);
+  if (focus !== null) {
+    const nodes = elements.annotationsList.querySelectorAll(".annotations-row");
+    nodes[focus]?.focus({ preventScroll: true });
+  }
+  return true;
+}
+
+// The export buttons: the whole list the filter and the kind show, not only
+// the page, as a file. The server answers every match in one request; the
+// buttons wait for it and closing the panel gives it up.
+async function exportAnnotations(format) {
+  const image = state.imageId;
+  if (!image || annotationsBox.exporter !== null || !projectShown()) {
+    return;
+  }
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  const token = { abort: () => controller?.abort() };
+  annotationsBox.exporter = token;
+  renderAnnotations();
+  let page = null;
+  try {
+    const response = await apiFetch(
+      annotationsRequest(image, {
+        filter: annotationsBox.filter,
+        kind: annotationsBox.kind,
+        all: true,
+      }),
+      controller ? { signal: controller.signal } : {},
+    );
+    page = response.ok ? annotationsPage(await response.json()) : null;
+  } catch (error) {
+    page = null;
+  }
+  // The panel was closed or the file or project changed meanwhile: nothing
+  // to save.
+  if (annotationsBox.exporter !== token || state.imageId !== image) {
+    return;
+  }
+  annotationsBox.exporter = null;
+  renderAnnotations();
+  if (page === null) {
+    setBanner("The annotations could not be read for the export.");
+    return;
+  }
+  const { rows, truncated } = page;
+  const project = state.project?.name ?? "";
+  const markdown = format === "md";
+  downloadText(
+    annotationsExportName(project, markdown ? "md" : "json"),
+    markdown
+      ? annotationsMarkdown(rows, { project, truncated })
+      : annotationsJson(rows, { project, truncated }),
+  );
+  setBanner(
+    `Exported ${rows.length} ${rows.length === 1 ? "annotation" : "annotations"} as ${markdown ? "Markdown" : "JSON"}${truncated ? "; the project holds more than the list keeps" : ""}.`,
+    "info",
+  );
+}
+
+function annotationRowOf(event) {
+  const node = event.target instanceof Element ? event.target.closest(".annotations-row") : null;
+  return node ? Number(node.dataset.index) : null;
+}
+
+function installAnnotationsHandlers() {
+  elements.annotationsButton.addEventListener("click", toggleAnnotations);
+  elements.annotationsClose.addEventListener("click", closeAnnotations);
+  elements.annotationsRetry.addEventListener("click", () => readAnnotations());
+  elements.annotationsFilter.addEventListener("input", () => {
+    clearTimeout(annotationsBox.timer);
+    annotationsBox.timer = window.setTimeout(restartAnnotations, 200);
+  });
+  elements.annotationsFilter.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      elements.annotationsList.querySelector(".annotations-row")?.focus();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      restartAnnotations();
+    }
+  });
+  elements.annotationsKind.addEventListener("change", restartAnnotations);
+  elements.annotationsPrevious.addEventListener("click", () =>
+    readAnnotations({ offset: Math.max(annotationsBox.offset - ANNOTATIONS_PAGE, 0) }),
+  );
+  elements.annotationsNext.addEventListener("click", () =>
+    readAnnotations({ offset: annotationsBox.offset + ANNOTATIONS_PAGE }),
+  );
+  elements.annotationsExportMd.addEventListener("click", () => exportAnnotations("md"));
+  elements.annotationsExportJson.addEventListener("click", () => exportAnnotations("json"));
+  elements.annotationsList.addEventListener("click", (event) => {
+    const index = annotationRowOf(event);
+    if (index === null) {
+      return;
+    }
+    if (event.target instanceof Element && event.target.closest(".annotations-remove")) {
+      deleteAnnotation(index);
+    } else {
+      openAnnotation(index);
+    }
+  });
+  elements.annotationsList.addEventListener("keydown", (event) => {
+    // The keys of a row are the row's; those of its delete button are the button's.
+    const onRow = event.target instanceof Element && event.target.classList.contains("annotations-row");
+    if (event.key === " " && onRow) {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const index = onRow ? annotationRowOf(event) : null;
+    const action = annotationsKeyAction(event.key, {
+      ctrl: event.ctrlKey,
+      alt: event.altKey,
+      meta: event.metaKey,
+    });
+    if (index === null || action === null) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const rows = [...elements.annotationsList.querySelectorAll(".annotations-row")];
+    if ("move" in action) {
+      const page = Math.max(Math.floor(elements.annotationsList.clientHeight / 56), 1);
+      const target = {
+        first: 0,
+        last: rows.length - 1,
+        "page-up": index - page,
+        "page-down": index + page,
+      }[action.move] ?? index + action.move;
+      rows[Math.min(Math.max(target, 0), rows.length - 1)]?.focus();
+    } else if (action.act === "open") {
+      openAnnotation(index);
+    } else {
+      deleteAnnotation(index);
+    }
+  });
+  window.addEventListener("resize", placeAnnotations);
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (event.target !== elements.annotationsList) {
+        placeAnnotations();
+      }
+    },
+    { capture: true, passive: true },
+  );
+}
+
 // --- Renames, comments and tags of the bound project.
 
 // True while the listing shows the image of the bound project: the only
@@ -12377,6 +13440,10 @@ async function refreshNotes() {
   // A rename shows in the list of references and the calls too.
   renderXrefs();
   renderCalls();
+  // And in the annotations panel, which lists the notes themselves.
+  if (annotationsOpen() && notes !== null) {
+    await readAnnotations({ keepRows: true });
+  }
 }
 
 const noteBox = { kind: "rename", target: null, opener: null, busy: false };
@@ -12435,16 +13502,20 @@ function closeNote() {
 }
 
 // The message of a refused note request, from the server's error body.
-async function refusal(response) {
+async function refusalDetails(response) {
   try {
     const payload = await response.json();
     if (payload && typeof payload.message === "string") {
-      return payload.message;
+      return { message: payload.message, code: typeof payload.code === "string" ? payload.code : "" };
     }
   } catch (error) {
     // No JSON body.
   }
-  return `The server answered ${response.status}.`;
+  return { message: `The server answered ${response.status}.`, code: "" };
+}
+
+async function refusal(response) {
+  return (await refusalDetails(response)).message;
 }
 
 async function submitNote() {
@@ -12477,6 +13548,7 @@ async function submitNote() {
   } finally {
     noteBox.busy = false;
   }
+  annotationsHistoryReset(annotationsBox.history);
   closeNote();
   setBanner(
     body.kind === "rename" ? `Renamed to ${body.value}.` : "Comment saved.",
@@ -12498,6 +13570,7 @@ async function undoNote() {
       return;
     }
     const undone = (await response.json()).annotation;
+    annotationsHistoryReset(annotationsBox.history);
     setBanner(
       undone && typeof undone.kind === "string"
         ? `Undid the ${undone.kind} "${undone.value}".`
@@ -14853,12 +15926,21 @@ function cancelLayers() {
     !imports &&
     escapeClosesReferences(busy) &&
     escapeInSections();
+  const annotations =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    !sections &&
+    escapeClosesReferences(busy) &&
+    escapeInAnnotations();
   const overview =
     !strings &&
     !found &&
     !functions &&
     !imports &&
     !sections &&
+    !annotations &&
     escapeClosesReferences(busy) &&
     escapeInOverview();
   const calls =
@@ -14867,6 +15949,7 @@ function cancelLayers() {
     !functions &&
     !imports &&
     !sections &&
+    !annotations &&
     !overview &&
     escapeClosesReferences(busy) &&
     escapeInCalls();
@@ -14876,6 +15959,7 @@ function cancelLayers() {
     !functions &&
     !imports &&
     !sections &&
+    !annotations &&
     !overview &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
@@ -15215,6 +16299,7 @@ async function restorePlace() {
       forgetFindInstructions();
       forgetImports();
       forgetSections();
+      forgetAnnotations();
       forgetOverview();
       updateFileSummary();
       refreshNotes();
@@ -15228,6 +16313,7 @@ async function restorePlace() {
   forgetFindInstructions();
   forgetImports();
   forgetSections();
+  forgetAnnotations();
   forgetOverview();
   forgetData();
   resetPalette();
@@ -16852,6 +17938,8 @@ export {
   findBytesRequest,
   findBytesPage,
   findBytesStatus,
+  findBytesAfterPage,
+  findBytesAfterStop,
   findBytesWhere,
   FIND_INSTRUCTIONS_PAGE,
   FIND_INSTRUCTIONS_MAX_QUERY,
@@ -16866,6 +17954,7 @@ export {
   findInstructionsContinues,
   findInstructionsLine,
   findInstructionsAfterPage,
+  findInstructionsAfterStop,
   findInstructionsProgress,
   findInstructionsSearching,
   findInstructionsProgressText,
@@ -16910,6 +17999,24 @@ export {
   sectionsAnswer,
   sectionsRequest,
   sectionsStatusText,
+  ANNOTATIONS_PAGE,
+  annotationBody,
+  annotationRowParts,
+  annotationsCountText,
+  annotationsExportName,
+  annotationsHistory,
+  annotationsHistoryPush,
+  annotationsHistoryReset,
+  annotationsHistoryUndo,
+  annotationsJson,
+  annotationsKeyAction,
+  annotationsMarkdown,
+  annotationRefusalFollowUp,
+  annotationsRestoreFollowUp,
+  annotationsNeedText,
+  annotationsPage,
+  annotationsRangeText,
+  annotationsRequest,
   overviewAnswer,
   overviewFacts,
   overviewNeedsRender,

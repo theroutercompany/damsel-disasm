@@ -95,18 +95,22 @@ fn swift_callees_print_readable_names() {
     let project = analyze_swift_sample(scratch.path());
     let lines = text_lines(&decompile(&project, "_main", "text"));
     let listing = lines.join("\n");
+    // The callee prints by its readable name; the arguments the call shows
+    // are checked by the decompiler's own tests.
     for expected in [
-        "DamselSwiftSample.publicAdd();",
-        "DamselSwiftSample.chooseValue();",
-        "DamselSwiftSample.internalMessage();",
-        "Swift.print();",
-        "Swift.Array.count.getter();",
-        "Swift.CommandLine.arguments.getter();",
-        "Swift._allocateUninitializedArray<A>();",
+        "DamselSwiftSample.publicAdd",
+        "DamselSwiftSample.chooseValue",
+        "DamselSwiftSample.internalMessage",
+        "Swift.print",
+        "Swift.Array.count.getter",
+        "Swift.CommandLine.arguments.getter",
+        "Swift._allocateUninitializedArray<A>",
     ] {
         assert!(
-            lines.iter().any(|line| line == expected),
-            "missing {expected:?} in\n{listing}"
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{expected}(")) && line.ends_with(");")),
+            "missing a call to {expected:?} in\n{listing}"
         );
     }
     // A default-argument thunk is not the function it belongs to.

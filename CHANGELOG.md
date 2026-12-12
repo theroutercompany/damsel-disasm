@@ -5,11 +5,31 @@ This project is still private. Public release notes are not published yet.
 GitHub prerelease conventions:
 - `nightly` is a mutable private prerelease lane used for continuous internal validation.
 - `beta` releases are semver-tagged private prereleases such as `v0.1.0-beta.1`.
+- stable releases are tagged `vX.Y.Z`; the `## [X.Y.Z]` section below is their release notes.
 - This changelog tracks user-visible changes that should survive beyond a single nightly.
 
 ## [Unreleased]
 
 ### Added
+- Decompiler: a direct call prints its arguments. The integer argument
+  registers (arm64 `x0`-`x7`, System V x86_64 `rdi`, `rsi`, `rdx`, `rcx`,
+  `r8`, `r9`) written in the same block since the previous call give the
+  arguments, in order up to the first register not written, marked
+  `/* inferred: N args */`; a constant shows as the constant and any other
+  value as the register. An import with a prototype in the new table of
+  about 60 libc, libSystem and Objective-C runtime functions (`printf`,
+  `puts`, `malloc`, `memcpy`, `strlen`, `fopen`, `objc_retain`,
+  `pthread_create`, ...; matched by exact C name, imports only) shows
+  exactly its fixed arity. A variadic call shows its fixed arguments and the
+  extra registers it sets (`/* + N variadic inferred */`); on Apple arm64
+  variadic arguments are on the stack, so the call shows the fixed ones and
+  `/* variadic args on stack not shown */` (the stores are not tracked, so
+  it does not say whether there are any). Registers written in another
+  block, or above a point where the code can be entered, are not used.
+  Floating-point and stack arguments are not shown. `IrFunction` gains
+  `architecture` (recorded by the lifter; stored IR without it reads as
+  arm64) and `IrCallTarget::Named` gains `origin` (symbol, Mach-O import,
+  ELF import; stored IR without it reads as symbol).
 - `decompile` folds the exact prologue and epilogue boilerplate into one
   line under the signature, `// elided: <reasons> (<N> instructions)`: the
   save and restore of callee-saved registers (arm64 `x19` to `x30`; x86_64
@@ -495,12 +515,48 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Commands and web UI routes no longer answer from a scan of the project
+  facts when the navigation index (`nav.db`) is missing, stale or damaged.
+  They build the index first and answer from it, or fail with an error
+  that names the index (the web UI answers 503 `index_busy` while another
+  process builds it). The scan could give other answers than the index
+  (a call graph `fn=` name held only by a second source was not found,
+  cross-references were listed twice, a string at an address was the
+  other source's) and used about 2.5 GB instead of 0.7 GB on a large
+  project. `DAMSEL_NAV_INDEX=auto` (the default) no longer falls back to
+  the facts. `DAMSEL_NAV_INDEX=off` reads the facts, and only the listings,
+  the call graph, `resolve`, `at`, `inspect`, `explain` and `summary`
+  honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
+  never read the facts when the index is unusable and do not take `off`.
+
+- Every command that builds or reads the navigation index now checks, before
+  it returns, that the project store it read is still there. A project that
+  is deleted (or emptied) while a command runs makes the command fail with
+  `project_not_found` and leaves no `nav.db` behind, instead of exiting 0 with
+  an index for a project that no longer exists (#398). The project store is
+  opened without creating it, and a path that is not a plain file (a `file:`
+  name, a trailing slash, a directory) is refused (#399). A refresh also
+  takes the transient `nav.db-shm` sizes SQLite itself leaves (3 bytes, or a
+  multiple of 4096), and `StoreError::ProjectNotFound` now displays its
+  message as it is.
 - Mach-O: an image whose undefined symbols use the special two-level
   library ordinals (`-undefined dynamic_lookup`, a bundle linked with
   `-bundle_loader`, or ordinal 0) now loads. Its imports name the library
   `flat-lookup`, `main-executable` or `self`, the same names the bind
   streams use, instead of failing the load with `import table parse error`
   (#535).
+- Mach-O: an image with classic binds and special library ordinals, in
+  which one symbol is both called and has its address stored in data, now
+  loads without an `indirect_symbols` diagnostic and keeps its stub names.
+  The symbol-table readers also agree that ordinal 0xfe names the 254th
+  library when that many are linked, unless the bind rows and chained
+  imports of the symbol name dynamic lookup. A flat-namespace image with
+  two slots per symbol now loads too, where it was rejected as ambiguous
+  (#550).
+- Mach-O: an import of an image with chained fixups from linked
+  libraries 128 to 240 is named after the library, not `ordinal(-N)` or
+  `weak-lookup`; only the values above 0xf0 are special ordinals, as in
+  dyld (#551).
 - Undoing a rename of a C++ function, or renaming a function to a C++
   name, keeps the navigation index fresh with the readable name. Before,
   it left the index stale, and the web UI and single-function lookups

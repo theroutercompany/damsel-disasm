@@ -65,6 +65,7 @@ jobs:
           test -f .github/workflows/blacksmith-real-cache-evidence.yml
           test -f .github/release-notes/nightly.md.tmpl
           test -f .github/release-notes/beta.md.tmpl
+          test -f .github/release-notes/stable.md.tmpl
           test -f bin/release-validate.sh
           test -f bin/disasm-external-compare.sh
           test -f bin/disassembler-v2-alpha-validate.sh
@@ -79,6 +80,7 @@ jobs:
           test -f bin/elf-evidence-package.sh
           test -f bin/function-recovery-audit.sh
           bash -n bin/release-validate.sh
+          bash -n bin/changelog-section.sh
           bash -n bin/disasm-external-compare.sh
           bash -n bin/disassembler-v2-alpha-validate.sh
           bash -n bin/disassembler-v2-alpha-validate-test.sh
@@ -109,6 +111,7 @@ jobs:
           push = triggers["push"] || {}
           tags = push["tags"] || []
           abort("release workflow missing beta tag pattern") unless tags.include?("v*-beta.*")
+          abort("release workflow missing stable tag pattern") unless tags.include?("v[0-9]+.[0-9]+.[0-9]+")
           jobs = release["jobs"] || {}
           %w[resolve-channel verify-release-inputs build-macos-arm64 package-artifact sign-and-notarize publish-release].each do |job|
             abort("missing release job #{job}") unless jobs.key?(job)
@@ -185,6 +188,29 @@ jobs:
           if bin/release-validate.sh --channel beta --tag "v9.9.9-beta.1" >/dev/null 2>&1; then
             echo "expected mismatched workspace version to fail" >&2
             exit 1
+          fi
+          if bin/release-validate.sh --channel stable --tag "v${workspace_version}-beta.1" >/dev/null 2>&1; then
+            echo "expected a beta tag to fail the stable channel" >&2
+            exit 1
+          fi
+          if bin/release-validate.sh --channel stable --tag "v9.9.9" >/dev/null 2>&1; then
+            echo "expected mismatched stable version to fail" >&2
+            exit 1
+          fi
+          # A stable release needs a changelog section; check the contract
+          # whenever the workspace version has one.
+          if bin/changelog-section.sh CHANGELOG.md "${workspace_version}" >/dev/null 2>&1; then
+            stable_env="$(mktemp)"
+            bin/release-validate.sh --channel stable --tag "v${workspace_version}" >"${stable_env}"
+            grep -q "^channel=stable$" "${stable_env}"
+            grep -q "^prerelease=false$" "${stable_env}"
+            grep -q "^artifact_name=damsel-v${workspace_version}-macos-arm64.tar.gz$" "${stable_env}"
+            rm -f "${stable_env}"
+          else
+            if bin/release-validate.sh --channel stable --tag "v${workspace_version}" >/dev/null 2>&1; then
+              echo "expected a stable tag without a changelog section to fail" >&2
+              exit 1
+            fi
           fi
       - name: Smoke render release notes
         run: |

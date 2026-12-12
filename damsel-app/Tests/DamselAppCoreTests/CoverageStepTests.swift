@@ -493,7 +493,7 @@ final class CoverageStepTests: XCTestCase {
         // The lists of the neighbouring commands are as they were.
         XCTAssertEqual(found("next function"), [.nextFunction])
         XCTAssertEqual(found("previous function"), [.previousFunction])
-        XCTAssertEqual(found("function"), [.nextFunction, .previousFunction, .renameFunction])
+        XCTAssertEqual(found("function"), [.exportFunctionListing, .nextFunction, .previousFunction, .renameFunction])
         XCTAssertEqual(found("next reference"), [.nextReference])
         XCTAssertEqual(found("previous reference"), [.previousReference])
         XCTAssertEqual(found("reference"), [.showReferences, .nextReference, .previousReference])

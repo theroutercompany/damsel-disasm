@@ -9,16 +9,21 @@ on:
         description: "Branch or commit to package for nightly recovery"
         required: false
         default: "main"
+      release_tag:
+        description: "Rebuild and publish an existing beta or stable tag (e.g. v1.0.0) instead of nightly"
+        required: false
+        default: ""
   push:
     tags:
       - "v*-beta.*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'nightly' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || 'nightly' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
 
 jobs:
   resolve-channel:
@@ -46,9 +51,14 @@ jobs:
         uses: actions/checkout@v4
       - name: Resolve checkout ref
         id: checkout-ref
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${RELEASE_TAG_INPUT}" ]]; then
+            git fetch --depth=1 origin "refs/tags/${RELEASE_TAG_INPUT}:refs/tags/${RELEASE_TAG_INPUT}"
+            echo "value=$(git rev-parse "refs/tags/${RELEASE_TAG_INPUT}^{commit}")" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             echo "value=${{ github.event.inputs.ref }}" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             echo "value=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
@@ -58,15 +68,28 @@ jobs:
       - name: Resolve run date
         id: run-date
         run: echo "value=$(date -u +"%Y-%m-%dT%H:%M:%SZ")" >> "$GITHUB_OUTPUT"
+      - name: Check out the tag being rebuilt
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '' }}
+        run: git checkout --detach "${{ steps.checkout-ref.outputs.value }}"
       - name: Resolve release metadata
         id: meta
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
         run: |
           set -euo pipefail
           chmod +x bin/release-validate.sh
+          tag=""
           if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            bin/release-validate.sh --channel beta --tag "${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          else
+            tag="${GITHUB_REF_NAME}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${RELEASE_TAG_INPUT}" ]]; then
+            tag="${RELEASE_TAG_INPUT}"
+          fi
+          if [[ -z "$tag" ]]; then
             bin/release-validate.sh --channel nightly >> "$GITHUB_OUTPUT"
+          elif [[ "$tag" == *-beta.* ]]; then
+            bin/release-validate.sh --channel beta --tag "$tag" >> "$GITHUB_OUTPUT"
+          else
+            bin/release-validate.sh --channel stable --tag "$tag" >> "$GITHUB_OUTPUT"
           fi
 
   verify-release-inputs:
@@ -101,8 +124,8 @@ jobs:
       - name: Re-run channel validation
         run: |
           set -euo pipefail
-          if [[ "${{ needs.resolve-channel.outputs.channel }}" == "beta" ]]; then
-            bin/release-validate.sh --channel beta --tag "${{ needs.resolve-channel.outputs.release_tag }}" >/tmp/release.env
+          if [[ "${{ needs.resolve-channel.outputs.channel }}" != "nightly" ]]; then
+            bin/release-validate.sh --channel "${{ needs.resolve-channel.outputs.channel }}" --tag "${{ needs.resolve-channel.outputs.release_tag }}" >/tmp/release.env
           else
             bin/release-validate.sh --channel nightly >/tmp/release.env
           fi
@@ -446,3 +469,24 @@ jobs:
             --verify-tag \
             --latest=false \
             --prerelease
+      - name: Publish stable release
+        if: ${{ needs.resolve-channel.outputs.channel == 'stable' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve-channel.outputs.workspace_version }}
+        run: |
+          set -euo pipefail
+          if gh release view "${{ needs.resolve-channel.outputs.release_tag }}" >/dev/null 2>&1; then
+            echo "stable release already exists for tag ${{ needs.resolve-channel.outputs.release_tag }}" >&2
+            exit 1
+          fi
+          # The changelog section for this version is the body of the notes.
+          bin/changelog-section.sh CHANGELOG.md "${VERSION}" > dist/changelog-section.md
+          cat dist/changelog-section.md >> dist/release-notes.md
+          gh release create "${{ needs.resolve-channel.outputs.release_tag }}" \
+            "dist/final/${{ needs.resolve-channel.outputs.artifact_name }}" \
+            "dist/final/${{ needs.resolve-channel.outputs.checksum_name }}" \
+            --title "${{ needs.resolve-channel.outputs.release_name }}" \
+            --notes-file dist/release-notes.md \
+            --verify-tag \
+            --latest

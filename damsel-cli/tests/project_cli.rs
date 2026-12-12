@@ -452,7 +452,7 @@ fn decompile_command_renders_pseudocode_with_provenance() {
     assert_eq!(body["pseudocode"]["name"], "_main");
     let lines = body["pseudocode"]["lines"].as_array().unwrap();
     let texts: Vec<&str> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
-    assert!(texts.iter().any(|t| t.trim() == "_exported_sum();"));
+    assert!(texts.iter().any(|t| t.trim().starts_with("_exported_sum(")));
     assert!(texts.iter().any(|t| *t == "return;"));
     // cset now models as a conditional-set assignment (6.14) — the
     // adrp unknown from earlier versions is also gone.
@@ -1986,10 +1986,11 @@ fn diff_pseudocode_surfaces_real_changes() {
         .collect();
     assert!(texts.iter().any(|t| t.contains("w8 + 0x5")), "{texts:#?}");
     assert!(texts.iter().any(|t| t.contains("w8 + 0x7")), "{texts:#?}");
-    // exported_sum: helper(1) became helper(2).
+    // exported_sum: helper(1) became helper(2): the argument register's
+    // write and the call that shows it both change.
     let sum = by_name("_exported_sum");
-    assert_eq!(sum["added"], 1);
-    assert_eq!(sum["removed"], 1);
+    assert_eq!(sum["added"], 2);
+    assert_eq!(sum["removed"], 2);
     // main: the 11-compare became 12.
     let main = by_name("_main");
     assert_eq!(main["added"], 2);

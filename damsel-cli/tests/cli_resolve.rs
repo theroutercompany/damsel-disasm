@@ -610,7 +610,8 @@ fn check_row(label: &str, project: &Project, row: &Row) {
 }
 
 /// Every expression form resolves to the expected place on Mach-O and on
-/// ELF, with the navigation index and after it is deleted.
+/// ELF, with the navigation index and after it is deleted (the command
+/// builds it again).
 #[test]
 fn resolver_table() {
     for (label, project, rows) in tables() {
@@ -625,7 +626,10 @@ fn resolver_table() {
         for row in rows {
             check_row(&format!("{label}, no index"), &project, row);
         }
-        assert!(!project.index_file().exists(), "{label}: no index is built");
+        assert!(
+            project.index_file().exists(),
+            "{label}: the first command builds the index again"
+        );
     }
 
     // A name made of hex digits that no function has is not an address.
@@ -698,26 +702,25 @@ fn index_and_fact_answers_are_the_same_bytes() {
     }
 }
 
-/// A missing index is never built by the three commands, and never an
-/// error.
+/// A missing index is built by the three commands, a file that is no index
+/// is replaced by one, and neither is an error.
 #[test]
-fn resolve_never_creates_the_index() {
+fn resolve_builds_a_missing_index_and_replaces_a_damaged_one() {
     let project = Project::fixture("arm64-symbolized");
-    project.remove_index();
     for command in [
         vec!["resolve", "_main+4"],
         vec!["at", "0x1000004b8"],
         vec!["inspect", "_main"],
     ] {
+        project.remove_index();
         let done = project.text(command[0], &command[1..]);
         assert_eq!(done.code, Some(0), "{command:?}: {done:?}");
-        assert!(!project.index_file().exists(), "{command:?} built an index");
+        assert!(project.index_file().exists(), "{command:?} built no index");
     }
-    // A file that is no index is left alone and not an error either.
     std::fs::write(project.index_file(), b"not a database").expect("write");
     let done = project.json("resolve", &["_main"]).json();
     assert_eq!(done["address"], "0x1000004b8");
-    assert_eq!(
+    assert_ne!(
         std::fs::read(project.index_file()).expect("read"),
         b"not a database"
     );
@@ -843,6 +846,7 @@ fn at_reports_location() {
             "offset": "0x0",
             "encoding": "utf8",
             "len": 17,
+            "byte_len": 17,
             "class": null,
             "value": "hello from damsel",
         })
@@ -1083,12 +1087,12 @@ fn inspect_report() {
     assert_eq!(
         main["strings"]["items"],
         json!([
-            { "address": "0x1000005d0", "encoding": "utf8", "len": 6, "class": null,
+            { "address": "0x1000005d0", "encoding": "utf8", "len": 6, "byte_len": 6, "class": null,
               "value": "damsel" },
             // A string with a newline in it is a string a reader wants.
-            { "address": "0x1000005d7", "encoding": "utf8", "len": 11, "class": "format",
+            { "address": "0x1000005d7", "encoding": "utf8", "len": 11, "byte_len": 11, "class": "format",
               "value": "stderr: %s\n" },
-            { "address": "0x1000005e3", "encoding": "utf8", "len": 17, "class": null,
+            { "address": "0x1000005e3", "encoding": "utf8", "len": 17, "byte_len": 17, "class": null,
               "value": "hello, damsel (6)" },
         ])
     );
@@ -1149,7 +1153,7 @@ fn inspect_report() {
         // No binary: the strings have no value.
         assert_eq!(
             capped["strings"]["items"][0],
-            json!({ "address": "0x8000", "encoding": "utf8", "len": 5, "class": null,
+            json!({ "address": "0x8000", "encoding": "utf8", "len": 5, "byte_len": 5, "class": null,
                     "value": null })
         );
         let all = run(&[
@@ -2027,8 +2031,8 @@ fn nav_index_mode_is_honoured() {
             assert_eq!(same, reference, "{command:?} with {mode:?}");
         }
     }
-    // `require` without a usable index is a store error, `off` and
-    // `auto` read the facts.
+    // `require` without a usable index is a store error and builds none,
+    // `off` reads the facts, `auto` builds the index.
     project.remove_index();
     for command in commands {
         let mut args = vec![command[0], project.arg.as_str()];
@@ -2040,16 +2044,21 @@ fn nav_index_mode_is_honoured() {
             "{command:?}: {missing:?}"
         );
         assert!(!project.index_file().exists(), "{command:?} built an index");
-        for mode in ["off", "auto"] {
-            let done = run_with_index(mode, &args);
-            assert_eq!(done.code, Some(0), "{command:?} with {mode}: {done:?}");
-        }
+        let done = run_with_index("off", &args);
+        assert_eq!(done.code, Some(0), "{command:?} with off: {done:?}");
+        assert!(!project.index_file().exists(), "{command:?} built an index");
+        let done = run_with_index("auto", &args);
+        assert_eq!(done.code, Some(0), "{command:?} with auto: {done:?}");
+        assert!(project.index_file().exists(), "{command:?}: auto builds it");
+        project.remove_index();
     }
     std::fs::write(project.index_file(), b"not a database").expect("write");
     let broken = run_with_index("require", &["resolve", &project.arg, "_main"]);
     assert_eq!(broken.code, Some(1), "{broken:?}");
     let off = run_with_index("off", &["resolve", &project.arg, "_main"]);
     assert_eq!(off.code, Some(0), "{off:?}");
+    let auto = run_with_index("auto", &["resolve", &project.arg, "_main"]);
+    assert_eq!(auto.code, Some(0), "{auto:?}");
 }
 
 /// A project of `count` functions `fn_0000000`, `fn_0000001`, ... written

@@ -277,7 +277,14 @@ fn foreign_index_file(files: &[(std::ffi::OsString, PathBuf)]) -> Option<String>
         }
         match kind {
             NavFileKind::Index => false,
-            NavFileKind::Empty => name != "nav.db-shm" && len.is_some_and(|len| len > 0),
+            NavFileKind::Empty if name == "nav.db-shm" => {
+                // SQLite's shared memory is whole regions of 32 KiB. A
+                // process stopped while the file is made leaves 3 bytes
+                // (the first connection truncates it) or a multiple of
+                // 4096 (the file is being extended): SQLite's own states.
+                len.is_some_and(|len| len != 3 && len % 4096 != 0)
+            }
+            NavFileKind::Empty => len.is_some_and(|len| len > 0),
             // Reported under `nav.db` itself.
             NavFileKind::Other => false,
         }
@@ -387,19 +394,6 @@ impl<'a> OrphanIndexCleanup<'a> {
         }
     }
 
-    /// A guard that does nothing until [`Self::arm`]: for a command that
-    /// must declare it before the connections it has to outlive.
-    pub(crate) fn idle(project_dir: &'a Path) -> Self {
-        Self {
-            project_dir,
-            committed: true,
-        }
-    }
-
-    pub(crate) fn arm(&mut self) {
-        self.committed = false;
-    }
-
     pub(crate) fn committed(&mut self) {
         self.committed = true;
     }
@@ -411,6 +405,79 @@ impl Drop for OrphanIndexCleanup<'_> {
             remove_orphan_index(self.project_dir);
         }
     }
+}
+
+/// The guard of a command that can build the navigation index of a
+/// project it has open. An `analyze --refresh` or `batch` beside it can
+/// delete the store at any time, and an index built after that sits in a
+/// directory that holds no project, where it has no store to belong to.
+///
+/// Declare it before the store and before anything that holds the index,
+/// so that it is dropped after both have closed. [`Self::arm`] it once the
+/// store has opened: before that, the command has written nothing. After
+/// the index is open, [`Self::check`] fails with `project_not_found` when
+/// the store is gone or empty by then. On every way out of an armed guard
+/// the index files are removed if there is no store, and nothing is done
+/// beside a store.
+pub(crate) struct IndexGuard {
+    project_dir: PathBuf,
+    /// The project as the command was given it, for the message.
+    project: PathBuf,
+    armed: bool,
+}
+
+impl IndexGuard {
+    pub(crate) fn new(project_dir: &Path, project: &Path) -> Self {
+        Self {
+            project_dir: project_dir.to_path_buf(),
+            project: project.to_path_buf(),
+            armed: false,
+        }
+    }
+
+    pub(crate) fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    pub(crate) fn check(&self) -> Result<(), CliRunError> {
+        require_store(&self.project_dir, &self.project)
+    }
+}
+
+impl Drop for IndexGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_orphan_index(&self.project_dir);
+        }
+    }
+}
+
+/// Fails with `project_not_found`, as for a project that was gone at the
+/// start, when `project_dir` holds no store or an empty one.
+fn require_store(project_dir: &Path, project: &Path) -> Result<(), CliRunError> {
+    if holds_no_store(project_dir) {
+        return Err(CliRunError::command(
+            "project_not_found",
+            format!("no project database found for `{}`", project.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// [`super::demangle::open_index`] for a caller that cannot hold an
+/// [`IndexGuard`] across the life of the index: the index is closed and
+/// removed here when the store is gone once it is open.
+pub(crate) fn open_index_unless_orphaned(
+    store: &damsel_project::StoreHandle,
+    project_dir: &Path,
+) -> Result<(damsel_project::nav::Nav, damsel_project::nav::NavStatus), CliRunError> {
+    let opened = super::demangle::open_index(store).map_err(map_store_error)?;
+    if let Err(error) = require_store(project_dir, project_dir) {
+        drop(opened);
+        remove_orphan_index(project_dir);
+        return Err(error);
+    }
+    Ok(opened)
 }
 
 /// Removes a file; one that is already gone counts as removed.
@@ -605,6 +672,34 @@ fn is_image(opened: &Option<OpenedValues>) -> bool {
     )
 }
 
+/// Whether a string fact's encoding is UTF-16 little-endian, whose
+/// recorded length counts 16-bit units.
+pub(crate) fn is_utf16le(encoding: &str) -> bool {
+    encoding == "utf16le"
+}
+
+/// The length of a string fact in bytes: its recorded length is in bytes
+/// for `utf8` and in 16-bit units for `utf16le`.
+pub(crate) fn string_byte_len(encoding: &str, len: u64) -> u64 {
+    if is_utf16le(encoding) {
+        len.saturating_mul(2)
+    } else {
+        len
+    }
+}
+
+/// UTF-16LE text from `bytes`, a trailing odd byte ignored and unpaired
+/// surrogates shown as U+FFFD.
+pub(crate) fn utf16le_text(bytes: &[u8]) -> String {
+    char::decode_utf16(
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+    )
+    .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect()
+}
+
 /// The string values of a project's target, for the listings that print or
 /// search them. The target is opened when the first value is asked for and
 /// not before, so a listing that needs no value never reads it.
@@ -634,6 +729,28 @@ impl StringValues {
             OpenedValues::MachO(reader) => reader.read_c_string(address, len),
             OpenedValues::Image(image) => image.read_c_string_at_address(address, len),
         }
+    }
+
+    /// The text of a string fact: `len` is its recorded length, in bytes
+    /// for `utf8` and in 16-bit units for `utf16le`, and `encoding` is the
+    /// fact's own. A UTF-16 string is read from `len` units at `address`
+    /// (an ELF target has none), with unpaired surrogates shown as
+    /// U+FFFD and the same filter as for utf8 text (no control characters,
+    /// not blank); any other encoding is read as [`Self::value`] does.
+    pub(crate) fn text(&self, address: u64, encoding: &str, len: usize) -> Option<String> {
+        if !is_utf16le(encoding) {
+            return self.value(address, len);
+        }
+        let wanted = len.checked_mul(2).filter(|wanted| *wanted > 0)?;
+        let bytes = match self.opened().as_ref()? {
+            OpenedValues::Elf(_) => return None,
+            OpenedValues::MachO(reader) => reader.read_bytes(address, wanted)?,
+            OpenedValues::Image(image) => image
+                .bytes_for_virtual_range(address, wanted)
+                .map(|(_, data)| data.to_vec())?,
+        };
+        let text = utf16le_text(&bytes);
+        damsel_core::is_reader_string(&text).then_some(text)
     }
 
     /// Whether the target gave a Mach-O or shared-cache image, or `None`
@@ -681,12 +798,27 @@ pub(crate) fn map_store_error(error: damsel_project::StoreError) -> CliRunError 
         damsel_project::StoreError::ProjectNotFound(p) => {
             CliRunError::command("project_not_found", p)
         }
+        damsel_project::StoreError::Sqlite(error) if names_nav_table(&error.to_string()) => CliRunError {
+            code: "store_error",
+            message: format!(
+                "the navigation index is damaged: {error}; run `damsel index --force` to rebuild it"
+            ),
+            details: None,
+        },
         other => CliRunError {
             code: "store_error",
             message: other.to_string(),
             details: None,
         },
     }
+}
+
+/// True for a SQLite error about a missing table or column of the
+/// navigation index (`nav_*`): the index opened and its key matched, but
+/// what it holds is not what this build wrote.
+fn names_nav_table(text: &str) -> bool {
+    (text.starts_with("no such table:") || text.starts_with("no such column:"))
+        && text.contains("nav_")
 }
 
 pub(crate) fn project_json(value: serde_json::Value) -> String {

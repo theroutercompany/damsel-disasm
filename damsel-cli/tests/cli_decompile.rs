@@ -1196,7 +1196,7 @@ fn exported_sum_prologue_and_epilogue_fold_into_one_line() {
         "{texts:#?}"
     );
     // The spills and the call stay.
-    assert!(texts.contains(&"_helper();"), "{texts:#?}");
+    assert!(texts.contains(&"_helper(0x1 /* inferred: 1 args */);"), "{texts:#?}");
     let elided: Vec<(u64, &str)> = body["pseudocode"]["elided"]
         .as_array()
         .unwrap()
