@@ -1575,7 +1575,7 @@ fn the_help_says_what_is_not_seen_of_memory_mapped_twice_and_of_a_pair_that_is_k
         "memory that is writable at one address and executable at another at the same time",
         // A program that kills damsel and gdb is not prevented from leaving
         // its processes.
-        "a program that kills both `damsel` and gdb leaves its processes running",
+        "kills both `damsel` and gdb leaves its processes running",
         // A cut log exits 0 although the run ended as gdb_stopped.
         "except when the log was cut",
     ] {
