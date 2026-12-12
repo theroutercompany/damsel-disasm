@@ -627,7 +627,7 @@ code,
   min-height: 32px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--rule);
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--font-mono);
   font-size: 0.8rem;
 }
 
@@ -2255,6 +2255,115 @@ body[data-density="compact"] #instruction-rows .label-row td {
   font-size: 0.75rem;
   font-weight: 400;
   text-overflow: ellipsis;
+}
+
+/* The sections panel is the function list's panel with a table in the
+   scroll area. */
+.sections-list[hidden] {
+  display: none;
+}
+
+.sections-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+}
+
+.sections-table th {
+  position: sticky;
+  top: 0;
+  padding: 4px 6px;
+  background: var(--background-weak);
+  border-bottom: 1px solid var(--border-weak);
+  color: var(--text-muted);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.sections-table td {
+  padding: 4px 6px;
+  border-bottom: 1px dotted var(--border-weak);
+  vertical-align: top;
+}
+
+.sections-row {
+  cursor: pointer;
+}
+
+.sections-row:hover {
+  background: var(--interactive-softer);
+}
+
+.sections-row:focus-visible {
+  outline: none;
+  background: var(--highlight);
+  box-shadow: inset 0 0 0 1px var(--interactive);
+}
+
+.sections-table span {
+  display: block;
+}
+
+.sections-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sections-segment,
+.sections-file-size,
+.sections-end {
+  color: var(--text-muted);
+}
+
+.sections-row[data-backing="unreadable"] .sections-file-size {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.sections-row[data-backing="zero-fill"] .sections-file-size {
+  font-style: italic;
+}
+
+.sections-note {
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+.sections-start,
+.sections-end,
+.sections-flags,
+.sections-entropy {
+  font-family: var(--font-mono);
+}
+
+.sections-flags {
+  letter-spacing: 0.08em;
+}
+
+.sections-bar {
+  width: 100%;
+  min-width: 3rem;
+  height: 6px;
+  margin-top: 3px;
+  border-radius: 3px;
+  background: var(--border-weak);
+  overflow: hidden;
+}
+
+.sections-bar-fill {
+  height: 100%;
+  background: var(--interactive);
+}
+
+.sections-row[data-entropy="packed"] .sections-bar-fill {
+  background: var(--warning);
+}
+
+.sections-packed {
+  margin-top: 2px;
+  color: var(--warning);
+  font-weight: 600;
 }
 
 @media (max-width: 80rem) {
