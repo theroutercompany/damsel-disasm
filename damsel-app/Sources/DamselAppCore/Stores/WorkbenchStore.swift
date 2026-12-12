@@ -261,6 +261,10 @@ public final class WorkbenchStore: ObservableObject {
     }
     /// The rows of the last answer, with the pages that Load More added.
     @Published public private(set) var importsState = ImportsState()
+    // MARK: Sections navigator state (issue 553)
+    /// The sections of the image and the summary of its file, as the
+    /// server last answered.
+    @Published public private(set) var sectionsState = SectionsState()
     // MARK: Calls panel state (issue 402)
     /// True while the Calls panel shows in the inspector.
     @Published public private(set) var showsCallsPanel = false
@@ -345,6 +349,10 @@ public final class WorkbenchStore: ObservableObject {
     /// The pause and the request of the newest filter of the Imports
     /// navigator.
     private(set) var importsTask: Task<Void, Never>?
+    /// Counts the requests of the Sections navigator, and the images and
+    /// projects that were shown. An answer for an older count is dropped
+    /// (issue 553).
+    private var sectionsRequestID = 0
     /// Waits for the typing to rest before the filter is asked for. A test
     /// puts a wait in its place that it ends itself.
     var importsDelay: @MainActor @Sendable () async -> Void = {
@@ -4848,6 +4856,8 @@ public final class WorkbenchStore: ObservableObject {
         resetFindBytes()
         // So do the imports.
         resetImports()
+        // So do the sections.
+        resetSections()
         // So does the summary of the function.
         resetFunctionSummary()
         // So do the bytes of the Data section.
@@ -6389,6 +6399,73 @@ extension WorkbenchStore {
         importsTask = nil
         importsRequestID += 1
         importsState = ImportsState()
+    }
+}
+
+// MARK: - Sections (issue 553)
+
+@MainActor
+extension WorkbenchStore {
+    /// Asks for the sections when the list shows and nothing was asked for
+    /// since the image was shown.
+    public func loadSectionsIfNeeded() async {
+        guard loadedImage != nil, sectionsState.load == .idle else {
+            return
+        }
+        await loadSections()
+    }
+
+    /// Asks for the sections. The rows stay until the answer. An answer
+    /// that arrives after a newer request, or after another image was
+    /// shown, is dropped. A refusal shows the message of the server and
+    /// keeps the rows that were listed.
+    public func loadSections() async {
+        sectionsRequestID += 1
+        let requestID = sectionsRequestID
+        guard let imageId = loadedImage?.imageId else {
+            sectionsState = SectionsState()
+            sectionsState.load = .failed(SectionsList.noImageMessage)
+            return
+        }
+        sectionsState.load = .loading
+        await bootstrap()
+        guard requestID == sectionsRequestID, loadedImage?.imageId == imageId else {
+            return
+        }
+        guard let client else {
+            sectionsState.load = .failed(SectionsList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.imageSections(imageId: imageId)
+            guard requestID == sectionsRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            sectionsState.sections = answer.sections
+            sectionsState.file = answer.file
+            sectionsState.load = .loaded
+        } catch {
+            guard requestID == sectionsRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            sectionsState.load = .failed(error.localizedDescription)
+        }
+    }
+
+    /// A click on a row: goes to the start of the section on the jump
+    /// path, so Back returns. A section with no size is opened too. Returns
+    /// false when the jump did not happen.
+    @discardableResult
+    public func openSection(_ entry: SectionEntry) async -> Bool {
+        await jumpReportingResult(to: entry.address)
+    }
+
+    /// Empties the Sections navigator for another image or project. A
+    /// request that is still on its way is dropped. The navigator that was
+    /// chosen stays.
+    fileprivate func resetSections() {
+        sectionsRequestID += 1
+        sectionsState = SectionsState()
     }
 }
 
