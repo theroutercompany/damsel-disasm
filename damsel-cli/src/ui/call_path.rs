@@ -1561,6 +1561,96 @@ mod tests {
         assert!(!init(0x1120));
     }
 
+    /// A static x86_64 ELF with no symbols whose `.eh_frame` is one CIE of
+    /// `cie` bytes (its augmentation string never ends) followed by 16-byte
+    /// FDEs up to `total` bytes. The code: a function at the entry that
+    /// calls a second one.
+    fn crafted_unwind_image(cie: usize, total: usize) -> ServedImage {
+        const BASE: u64 = 0x40_0000;
+        const TEXT: usize = 0x100;
+        const FRAME: usize = 0x200;
+        let mut frame = vec![0u8; total];
+        frame[0..4].copy_from_slice(&((cie - 4) as u32).to_le_bytes());
+        frame[8] = 1;
+        frame[9] = b'z';
+        frame[10..cie].fill(b'A');
+        let mut at = cie;
+        while at + 16 <= total {
+            frame[at..at + 4].copy_from_slice(&12u32.to_le_bytes());
+            frame[at + 4..at + 8].copy_from_slice(&((at + 4) as u32).to_le_bytes());
+            let field = BASE as i64 + FRAME as i64 + at as i64 + 8;
+            let begin = (BASE as i64 + TEXT as i64 - field) as i32;
+            frame[at + 8..at + 12].copy_from_slice(&begin.to_le_bytes());
+            frame[at + 12..at + 16].copy_from_slice(&0x10u32.to_le_bytes());
+            at += 16;
+        }
+        let names = b"\0.text\0.eh_frame\0.shstrtab\0";
+        let names_at = FRAME + total;
+        let headers_at = (names_at + names.len()).next_multiple_of(8);
+        let mut file = vec![0u8; headers_at + 4 * 64];
+        file[TEXT..TEXT + 11].copy_from_slice(&[0xe8, 5, 0, 0, 0, 0xc3, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+        file[FRAME..FRAME + total].copy_from_slice(&frame);
+        file[names_at..names_at + names.len()].copy_from_slice(names);
+        file[0..16].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+        put(16, &2u16.to_le_bytes());
+        put(18, &62u16.to_le_bytes());
+        put(20, &1u32.to_le_bytes());
+        put(24, &(BASE + TEXT as u64).to_le_bytes());
+        put(32, &64u64.to_le_bytes());
+        put(40, &(headers_at as u64).to_le_bytes());
+        put(52, &64u16.to_le_bytes());
+        put(54, &56u16.to_le_bytes());
+        put(56, &1u16.to_le_bytes());
+        put(58, &64u16.to_le_bytes());
+        put(60, &4u16.to_le_bytes());
+        put(62, &3u16.to_le_bytes());
+        let end = (names_at + names.len()) as u64;
+        // The one PT_LOAD: the whole file, readable and executable.
+        put(64, &1u32.to_le_bytes());
+        put(68, &5u32.to_le_bytes());
+        put(80, &BASE.to_le_bytes());
+        put(88, &BASE.to_le_bytes());
+        put(96, &end.to_le_bytes());
+        put(104, &end.to_le_bytes());
+        put(112, &0x1000u64.to_le_bytes());
+        let mut section = |number: usize, name: u32, kind: u32, flags: u64, offset: usize, size: usize| {
+            let at = headers_at + number * 64;
+            put(at, &name.to_le_bytes());
+            put(at + 4, &kind.to_le_bytes());
+            put(at + 8, &flags.to_le_bytes());
+            let address = if flags & 2 != 0 { BASE + offset as u64 } else { 0 };
+            put(at + 16, &address.to_le_bytes());
+            put(at + 24, &(offset as u64).to_le_bytes());
+            put(at + 32, &(size as u64).to_le_bytes());
+            put(at + 48, &1u64.to_le_bytes());
+        };
+        section(1, 1, 1, 6, TEXT, 0x10);
+        section(2, 7, 1, 2, FRAME, total);
+        section(3, 17, 3, 0, names_at, names.len());
+        ServedImage::from_bytes("crafted".into(), file).expect("load crafted image")
+    }
+
+    #[test]
+    fn a_crafted_unwind_table_does_not_stall_the_resolve_step() {
+        // One 512 KB CIE whose augmentation never ends, then 16-byte FDEs:
+        // the parser reads the CIE again for every FDE.
+        let image = crafted_unwind_image(512 * 1024, 1 << 20);
+        let mut builder = IndexBuilder::new(&image, MAX_INDEX_INSTRUCTIONS);
+        while !builder.advance(&image, STEP_INSTRUCTIONS, None) {}
+        let started = std::time::Instant::now();
+        let index = builder.finish(&image);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(300),
+            "the resolve step took {took:?}"
+        );
+        // The paths are still answered, from the entry and the call.
+        assert!(index.nodes.contains(&0x40_0100), "{:x?}", index.nodes);
+        assert!(index.nodes.contains(&0x40_010a), "{:x?}", index.nodes);
+        assert_eq!(index.edges(), 1);
+    }
+
     #[test]
     fn the_request_is_read_with_its_defaults_and_refusals() {
         let query = |pairs: &[(&str, &str)]| -> HashMap<String, String> {

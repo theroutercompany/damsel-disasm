@@ -314,22 +314,77 @@ test("call_path_round_gives_up_on_a_server_whose_progress_is_not_real", async ()
   assert.deepEqual(run([40, 50, 40, 60, 40, 70, 40], 100).slice(0, 6), [null, null, null, null, null, null]);
 });
 
-test("call_path_round_caps_the_asks_even_when_each_answer_moves", async () => {
+test("call_path_round_caps_the_asks_at_a_safety_value_far_above_an_honest_build", async () => {
   const { callPathRound, callPathAnswer, callPathContinues } = await loadApp();
   assert.equal(typeof callPathRound, "function");
+  // Honest progress with two stalled answers between each: the cap is the
+  // only thing that stops it, and it is not 200.
   let tally;
-  let verdict = null;
   let asked = 0;
-  while (verdict === null && asked < 1000) {
+  let done = 0;
+  const total = 1000000;
+  while (tally?.stop !== "rounds" && asked < 20000) {
     asked += 1;
-    tally = callPathRound(tally, callPathAnswer(building({}, { done: asked, total: 1000000 })));
-    verdict = tally.stop;
+    if (asked % 3 === 1) {
+      done += 1000;
+    }
+    tally = callPathRound(tally, callPathAnswer(building({}, { done: Math.min(done, total), total })));
+    if (tally.stop === "stalled") {
+      break;
+    }
   }
-  assert.equal(verdict, "rounds");
-  assert.equal(asked, 200);
+  assert.equal(tally.stop, "rounds");
+  assert.equal(asked, 5000);
   const now = { ticket: 4, current: 4, image: "7", shown: "7", stalls: 0 };
-  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 199 }), true);
-  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 200 }), false);
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 4999 }), true);
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 5000 }), false);
+});
+
+test("an_honest_slow_build_of_a_thousand_small_real_steps_completes", async () => {
+  const { callPathRound, callPathAnswer } = await loadApp();
+  const total = 1999999;
+  const step = 1999; // total / 1000, rounded down
+  let tally;
+  let steps = 0;
+  for (let done = step; ; done = Math.min(done + step, total)) {
+    steps += 1;
+    tally = callPathRound(tally, callPathAnswer(building({}, { done, total })));
+    assert.equal(tally.stop, null, `gave up at step ${steps}`);
+    if (done === total) {
+      break;
+    }
+  }
+  assert.ok(steps > 1000, `${steps} steps`);
+});
+
+test("a_server_that_creeps_forward_by_one_is_given_up_on_quickly", async () => {
+  const { callPathRound, callPathAnswer } = await loadApp();
+  let tally;
+  let asked = 0;
+  while (tally?.stop === undefined || tally.stop === null) {
+    asked += 1;
+    assert.ok(asked < 1100, "never gave up");
+    tally = callPathRound(tally, callPathAnswer(building({}, { done: asked, total: 1000000 })));
+  }
+  assert.equal(tally.stop, "stalled");
+  assert.ok(asked <= 1003, `${asked} rounds`);
+});
+
+test("an_answer_whose_total_changes_is_no_progress", async () => {
+  const { callPathRound, callPathAnswer } = await loadApp();
+  let tally;
+  const verdicts = [];
+  for (const [done, total] of [
+    [100, 10000],
+    [500, 20000],
+    [900, 30000],
+    [1300, 40000],
+    [1700, 50000],
+  ]) {
+    tally = callPathRound(tally, callPathAnswer(building({}, { done, total })));
+    verdicts.push(tally.stop);
+  }
+  assert.deepEqual(verdicts, [null, null, "stalled", "stalled", "stalled"]);
 });
 
 test("a_path_longer_than_the_cap_is_drawn_with_an_elision", async () => {
@@ -369,4 +424,15 @@ test("the_index_budget_does_not_promise_shorter_paths_when_the_shortest_has_no_c
     callPathStatusText(callPathAnswer(answer([none], { complete: false, stopped: "budget" }))),
     /other paths may exist/,
   );
+});
+
+test("a_path_the_server_elided_is_drawn_with_its_elision", async () => {
+  const { callPathAnswer, callPathVisibleSteps } = await loadApp();
+  const steps = Array.from({ length: 200 }, (_, at) => step(`0x${(at + 1).toString(16)}`, "f", `0x${(at + 1).toString(16)}`));
+  const kept = callPathAnswer(answer([{ length: 5000, origin: "entry", steps, elided: 4801 }]));
+  assert.equal(kept.paths[0].length, 5000);
+  const visible = callPathVisibleSteps(kept.paths[0].steps, kept.paths[0].elided);
+  assert.equal(visible.hidden, 4801);
+  assert.equal(visible.head.length, 100);
+  assert.equal(visible.tail.length, 100);
 });
