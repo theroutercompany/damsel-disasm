@@ -16,6 +16,7 @@ mod ingest;
 mod loader;
 mod object_file;
 mod peek;
+mod plt;
 mod string_tables;
 mod strings;
 mod walker;
