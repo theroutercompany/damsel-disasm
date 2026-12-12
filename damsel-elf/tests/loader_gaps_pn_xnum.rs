@@ -77,3 +77,25 @@ fn extended_program_header_count_is_read_on_the_path_without_sections_too() {
         reference.bytes_from_vaddr(first_load.address, 16)
     );
 }
+
+const E_PHENTSIZE: usize = 0x36;
+
+/// Without section headers the program headers are read through `object`,
+/// as with them: an entry size other than 56 is refused. The loader used to
+/// read such a file with a 56-byte stride.
+#[test]
+fn a_file_without_sections_and_a_wrong_program_header_entry_size_is_malformed() {
+    let name = "elf-x86_64-dynamic";
+    let plain = without_section_count(fixture(name));
+    load_bytes(Some(name.into()), plain.clone()).expect("the unchanged file loads");
+
+    for size in [0u16, 32, 55, 57, 64] {
+        let mut bytes = plain.clone();
+        bytes[E_PHENTSIZE..E_PHENTSIZE + 2].copy_from_slice(&size.to_le_bytes());
+        let error = load_bytes(Some(name.into()), bytes).expect_err("refused");
+        assert!(
+            matches!(error, damsel_elf::ElfError::Malformed(_)),
+            "e_phentsize {size}: {error:?}"
+        );
+    }
+}

@@ -515,7 +515,7 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
-- Loader gaps (#564). The ELF loader looks an address up in its load table
+- Loader gaps (#564, #590). The ELF loader looks an address up in its load table
   by search, not by scan: reading every section of an object file with
   65,000 sections by address took 19 s in a debug build. A file whose
   `e_phnum` is `PN_XNUM` (0xffff, the count in `sh_info` of section 0) has
@@ -524,7 +524,10 @@ GitHub prerelease conventions:
   and `ElfSymbol::version_default` tells `foo@@V2` from `foo@V1`. The Mach-O
   loader places each section against an index of the segments: opening a
   file with 60,000 segments took 78 s in a debug build and now takes under
-  a second. The web panels do not use the new ELF facts yet.
+  a second. The web panels do not use the new ELF facts yet. An ELF file
+  without section headers is now refused as malformed when its `e_phentsize`
+  is not 56; it used to load with a 56-byte stride (the same file with
+  section headers was already refused).
 - Commands and web UI routes no longer answer from a scan of the project
   facts when the navigation index (`nav.db`) is missing, stale or damaged.
   They build the index first and answer from it, or fail with an error
@@ -539,6 +542,7 @@ GitHub prerelease conventions:
   honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
   never read the facts when the index is unusable and do not take `off`.
 
+- Every command that builds or reads the navigation index now checks, before
   it returns, that the project store it read is still there. A project that
   is deleted (or emptied) while a command runs makes the command fail with
   `project_not_found` and leaves no `nav.db` behind, instead of exiting 0 with

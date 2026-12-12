@@ -708,13 +708,17 @@ fn collect_sections<'a>(
         .collect()
 }
 
-static SEGMENT_INDEX_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    // Per thread: the loader does not fan out, so a load counts on the thread
+    // that called it, and tests in one binary do not see each other's probes.
+    static SEGMENT_INDEX_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-/// How many searches of a [`SegmentIndex`] this process has made. For tests
-/// of the open's cost, which should not depend on the clock.
+/// How many searches of a [`SegmentIndex`] the calling thread has made. For
+/// tests of the open's cost, which should not depend on the clock.
 #[doc(hidden)]
 pub fn segment_index_probes() -> u64 {
-    SEGMENT_INDEX_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+    SEGMENT_INDEX_PROBES.with(std::cell::Cell::get)
 }
 
 /// The segments of a file by address, for the questions each section asks
@@ -755,7 +759,7 @@ impl Cover {
 
     /// The largest end of the ranges that hold `address`.
     fn end_holding(&self, address: u64) -> Option<u128> {
-        SEGMENT_INDEX_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SEGMENT_INDEX_PROBES.with(|probes| probes.set(probes.get() + 1));
         let at = self.starts.partition_point(|&start| start <= address);
         let end = *self.max_ends.get(at.checked_sub(1)?)?;
         (end > u128::from(address)).then_some(end)
