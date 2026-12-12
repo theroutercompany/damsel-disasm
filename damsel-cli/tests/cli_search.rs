@@ -909,7 +909,11 @@ fn a_name_over_the_input_cap_stays_raw_quickly() {
     let long = format!("_$s17DamselSwiftSample4100{}yS2iF", "a".repeat(4100));
     assert!(long.len() > 4096);
     rename(project, "_helper", &long);
-    rename(project, "_exported_sum", "_$s17DamselSwiftSample9publicAddyS2iF");
+    rename(
+        project,
+        "_exported_sum",
+        "_$s17DamselSwiftSample9publicAddyS2iF",
+    );
     let no_tool = scratch_dir("over-cap-empty-path");
     for args in [
         &["functions", project][..],

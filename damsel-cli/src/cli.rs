@@ -8,6 +8,7 @@ use crate::commands::binary::{
     handle_kernelcache, handle_swift,
 };
 use crate::commands::cache::{CacheArgs, handle_cache_command};
+use crate::commands::callgraph::{CallgraphArgs, handle_callgraph};
 use crate::commands::common::{CliRunError, CliRunOutcome};
 use crate::commands::compare::{
     DiffArgs, MatchArgs, TimelineArgs, handle_diff, handle_match, handle_timeline,
@@ -20,7 +21,6 @@ use crate::commands::dynamic::{
     DebugArgs, EmulateArgs, FridaArgs, TraceArgs, handle_debug, handle_emulate, handle_frida,
     handle_trace,
 };
-use crate::commands::callgraph::{CallgraphArgs, handle_callgraph};
 use crate::commands::explain::{ExplainArgs, handle_explain};
 use crate::commands::graph::{QueryArgs, handle_query};
 use crate::commands::hexdump::{HexdumpArgs, handle_hexdump};

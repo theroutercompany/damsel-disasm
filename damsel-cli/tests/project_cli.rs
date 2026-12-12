@@ -653,7 +653,11 @@ fn decompile_elf_object_file_absolute_symbol_is_no_function() {
         .args(["--function", "elf-object.c"])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("function_not_found"),
         "{}",

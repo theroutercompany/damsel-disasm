@@ -130,7 +130,10 @@ impl PaneName {
     }
 
     fn step(&self, by: usize) -> PaneName {
-        let at = Self::ALL.iter().position(|pane| *pane == self.0).unwrap_or(0);
+        let at = Self::ALL
+            .iter()
+            .position(|pane| *pane == self.0)
+            .unwrap_or(0);
         PaneName(Self::ALL[(at + by) % Self::ALL.len()])
     }
 }
@@ -724,14 +727,13 @@ fn choice<T: Copy>(command: &str, word: &str, table: &[(&str, T)], expected: &st
 
 fn parse_kind(tail: &str) -> Parsed<XrefKind> {
     let word = tail.strip_prefix("kind=");
-    word.and_then(XrefKind::new)
-        .ok_or_else(|| {
-            ParseError::new(
-                "xrefs",
-                "kind= and one of call, branch, indirect_call, indirect_branch, data, \
+    word.and_then(XrefKind::new).ok_or_else(|| {
+        ParseError::new(
+            "xrefs",
+            "kind= and one of call, branch, indirect_call, indirect_branch, data, \
                  import, import_binding, stub, stub_helper or relocation_evidence",
-            )
-        })
+        )
+    })
 }
 
 fn parse_xrefs(rest: &str) -> Parsed<Command> {
@@ -958,10 +960,7 @@ fn parse_line(line: &str, palette: bool) -> Result<Option<Command>, ParseError> 
             _ => match PaneName::new(rest) {
                 Some(pane) => Command::Focus(FocusArg::Pane(pane)),
                 None => {
-                    return Err(ParseError::new(
-                        word,
-                        "next, prev, navigator, main or side",
-                    ));
+                    return Err(ParseError::new(word, "next, prev, navigator, main or side"));
                 }
             },
         },

@@ -72,7 +72,11 @@ pub(crate) enum ObserveCommand {
         #[arg(long = "timeline", value_name = "N", default_value_t = super::observe_trace::DEFAULT_TIMELINE)]
         timeline: usize,
         /// The program to run and its arguments, after `--`
-        #[arg(last = true, value_name = "PROGRAM", required_unless_present = "import")]
+        #[arg(
+            last = true,
+            value_name = "PROGRAM",
+            required_unless_present = "import"
+        )]
         program: Vec<std::ffi::OsString>,
     },
 }
@@ -321,9 +325,9 @@ pub(crate) fn private_group(gid: u32, uid: u32, passwd: &str, group: &str) -> bo
         return false;
     }
     let only_the_user = named.all(|entry| entry[0] == user[0] && entry[3].trim().is_empty());
-    let others_primary = users.iter().any(|fields| {
-        fields[2].parse::<u32>() != Ok(uid) && fields[3].parse::<u32>() == Ok(gid)
-    });
+    let others_primary = users
+        .iter()
+        .any(|fields| fields[2].parse::<u32>() != Ok(uid) && fields[3].parse::<u32>() == Ok(gid));
     only_the_user && !others_primary
 }
 
@@ -510,7 +514,9 @@ pub(crate) struct OpenedProject<S> {
 
 /// Open the navigation index of the project at `project_dir`. This
 /// builds the index when it is missing or stale.
-pub(crate) fn open_project(project_dir: &Path) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
+pub(crate) fn open_project(
+    project_dir: &Path,
+) -> Result<OpenedProject<damsel_project::nav::Nav>, String> {
     use damsel_project::{Create, open_store};
 
     let meta = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
@@ -1236,8 +1242,7 @@ mod tests {
 
         // The project directory itself is never open to others, sticky
         // or not: another user could add files beside the store.
-        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o1777))
-            .expect("chmod");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
         assert!(!trusted_dir(&project, Some(own)));
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
@@ -1249,8 +1254,14 @@ mod tests {
         assert!(trusted_dir(&project, Some(own)));
         assert!(!trusted_dir(&link, Some(own)));
         let text = link.to_str().expect("utf-8");
-        assert!(!trusted_dir(std::path::Path::new(&format!("{text}/")), Some(own)));
-        assert!(!trusted_dir(std::path::Path::new(&format!("{text}/.")), Some(own)));
+        assert!(!trusted_dir(
+            std::path::Path::new(&format!("{text}/")),
+            Some(own)
+        ));
+        assert!(!trusted_dir(
+            std::path::Path::new(&format!("{text}/.")),
+            Some(own)
+        ));
         std::fs::remove_dir_all(&base).expect("remove");
     }
 
@@ -1291,7 +1302,10 @@ mod tests {
             std::os::unix::fs::symlink(base.join("kept"), &swapped).expect("link");
             assert!(!trusted_dir(&swapped.join("lib.so.damsel"), Some(own)));
             assert!(!trusted_dir(&other.join("lib.so.damsel"), Some(own)));
-            assert!(!trusted_dir(std::path::Path::new("relative/dir"), Some(own)));
+            assert!(!trusted_dir(
+                std::path::Path::new("relative/dir"),
+                Some(own)
+            ));
         }
 
         // A real path that is not UTF-8 would not survive the text the
@@ -1746,8 +1760,7 @@ mod tests {
         let project = base.join("app.damsel");
         std::fs::create_dir_all(&project).expect("create");
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o775))
-            .expect("chmod");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o775)).expect("chmod");
         let metadata = std::fs::metadata(&project).expect("metadata");
         let (own, gid) = (metadata.uid(), metadata.gid());
         if !trusted_dir(&base, Some(own)) {

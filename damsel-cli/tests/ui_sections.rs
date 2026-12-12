@@ -113,6 +113,21 @@ impl UiServer {
         answer["imageId"].as_str().expect("image id").to_string()
     }
 
+    /// Opens a file by its path and answers the id of the image.
+    fn open_path(&self, path: &Path) -> String {
+        let response = self
+            .client()
+            .post(self.url("/api/images/open"))
+            .json(&json!({ "path": path.to_str().expect("UTF-8 path") }))
+            .send()
+            .expect("open request");
+        let status = response.status();
+        let text = response.text().expect("open body");
+        assert_eq!(status, StatusCode::OK, "open {path:?}: {text}");
+        let answer: Value = serde_json::from_str(&text).expect("open answer");
+        answer["imageId"].as_str().expect("image id").to_string()
+    }
+
     fn sections(&self, image: &str) -> Response {
         self.client()
             .get(self.url(&format!("/api/images/{image}/sections")))
@@ -149,6 +164,14 @@ fn section<'a>(answer: &'a Value, name: &str, segment: Option<&str>) -> &'a Valu
         .unwrap_or_else(|| panic!("no section {name} in {answer}"))
 }
 
+/// A byte count the route sends as "0x.." text.
+fn hex(value: &Value) -> u64 {
+    let text = value
+        .as_str()
+        .unwrap_or_else(|| panic!("not a hex string: {value}"));
+    u64::from_str_radix(text.strip_prefix("0x").expect("0x prefix"), 16).expect("hex digits")
+}
+
 /// Facts that hold for every section of every image.
 fn check_every_section(answer: &Value) {
     let sections = answer["sections"].as_array().expect("sections array");
@@ -156,8 +179,8 @@ fn check_every_section(answer: &Value) {
     for entry in sections {
         let address = entry["address"].as_str().expect("address is a string");
         assert!(address.starts_with("0x"), "{entry}");
-        let size = entry["size"].as_u64().expect("size");
-        let file_size = entry["fileSize"].as_u64().expect("fileSize");
+        let size = hex(&entry["size"]);
+        let file_size = hex(&entry["fileSize"]);
         assert!(file_size <= size, "{entry}");
         assert!(entry["sampled"].is_boolean(), "{entry}");
         match entry["entropy"].as_f64() {
@@ -169,7 +192,7 @@ fn check_every_section(answer: &Value) {
         }
     }
     let file = &answer["file"];
-    assert!(file["size"].as_u64().expect("file size") > 0);
+    assert!(hex(&file["size"]) > 0);
     let entropy = file["entropy"].as_f64().expect("file entropy");
     assert!((0.0..=8.0).contains(&entropy));
     assert_eq!(file["sampled"], false);
@@ -186,8 +209,8 @@ fn macho_sections_say_their_permissions_sizes_and_entropy() {
 
     let text = section(&answer, "__text", Some("__TEXT"));
     assert_eq!(text["address"], "0x1000005b8");
-    assert_eq!(text["size"], 0x128);
-    assert_eq!(text["fileSize"], 0x128);
+    assert_eq!(text["size"], "0x128");
+    assert_eq!(text["fileSize"], "0x128");
     assert_eq!(text["read"], true);
     assert_eq!(text["write"], false);
     assert_eq!(text["execute"], true);
@@ -210,8 +233,8 @@ fn macho_zero_fill_section_has_no_file_bytes_and_no_entropy() {
     check_every_section(&answer);
 
     let bss = section(&answer, "__bss", Some("__DATA"));
-    assert_eq!(bss["size"], 0x1000);
-    assert_eq!(bss["fileSize"], 0);
+    assert_eq!(bss["size"], "0x1000");
+    assert_eq!(bss["fileSize"], "0x0");
     assert!(bss["entropy"].is_null(), "{bss}");
     assert_eq!(bss["write"], true);
 }
@@ -236,8 +259,8 @@ fn elf_text_is_executable_and_not_writable() {
 
     let text = section(&answer, ".text", None);
     assert_eq!(text["address"], "0x2012c0");
-    assert_eq!(text["size"], 0x11d);
-    assert_eq!(text["fileSize"], 0x11d);
+    assert_eq!(text["size"], "0x11d");
+    assert_eq!(text["fileSize"], "0x11d");
     assert_eq!(text["read"], true);
     assert_eq!(text["write"], false);
     assert_eq!(text["execute"], true);
@@ -252,8 +275,8 @@ fn elf_bss_is_writable_and_has_no_file_bytes() {
     let answer = server.sections_ok(&image);
 
     let bss = section(&answer, ".bss", None);
-    assert_eq!(bss["size"], 4);
-    assert_eq!(bss["fileSize"], 0);
+    assert_eq!(bss["size"], "0x4");
+    assert_eq!(bss["fileSize"], "0x0");
     assert!(bss["entropy"].is_null(), "{bss}");
     assert_eq!(bss["write"], true);
     assert_eq!(bss["execute"], false);
@@ -266,6 +289,285 @@ fn elf_aarch64_sections_are_listed() {
     let answer = server.sections_ok(&image);
     check_every_section(&answer);
     assert_eq!(section(&answer, ".text", None)["execute"], true);
+}
+
+// --- Built images: bounded work, huge sizes, unreadable bytes, permissions.
+
+const LOAD: u32 = 1;
+const GNU_RELRO: u32 = 0x6474_e552;
+const SHT_PROGBITS: u32 = 1;
+const SHT_NOBITS: u32 = 8;
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+
+/// (type, flags, offset, address, file size, memory size)
+type Program = (u32, u32, u64, u64, u64, u64);
+/// (type, flags, address, offset, size)
+type Header = (u32, u64, u64, u64, u64);
+
+/// A little-endian x86_64 ELF64 whose file starts with `data` and holds the
+/// given program headers, and a section header for each entry of `sections`
+/// (all named `.s`).
+fn elf64(data: &[u8], programs: &[Program], sections: &[Header]) -> Vec<u8> {
+    let names = b"\0.s\0.shstrtab\0";
+    let mut file = vec![0u8; 64 + 56 * programs.len()];
+    file.extend_from_slice(data);
+    while file.len() % 8 != 0 {
+        file.push(0);
+    }
+    let names_at = file.len() as u64;
+    file.extend_from_slice(names);
+    while file.len() % 8 != 0 {
+        file.push(0);
+    }
+    let headers_at = file.len() as u64;
+    let mut header = |name: u32, kind: u32, flags: u64, address: u64, offset: u64, size: u64| {
+        file.extend_from_slice(&name.to_le_bytes());
+        file.extend_from_slice(&kind.to_le_bytes());
+        file.extend_from_slice(&flags.to_le_bytes());
+        file.extend_from_slice(&address.to_le_bytes());
+        file.extend_from_slice(&offset.to_le_bytes());
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&1u64.to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes());
+    };
+    header(0, 0, 0, 0, 0, 0);
+    header(4, 3, 0, 0, names_at, names.len() as u64);
+    for (kind, flags, address, offset, size) in sections {
+        header(1, *kind, *flags, *address, *offset, *size);
+    }
+    let mut out = b"\x7fELF".to_vec();
+    out.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    out.extend_from_slice(&62u16.to_le_bytes()); // x86_64
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // entry
+    out.extend_from_slice(&64u64.to_le_bytes()); // program headers
+    out.extend_from_slice(&headers_at.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&64u16.to_le_bytes());
+    out.extend_from_slice(&56u16.to_le_bytes());
+    out.extend_from_slice(&(programs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&64u16.to_le_bytes());
+    out.extend_from_slice(&(sections.len() as u16 + 2).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    for (kind, flags, offset, address, file_size, memory_size) in programs {
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&address.to_le_bytes());
+        out.extend_from_slice(&address.to_le_bytes());
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&memory_size.to_le_bytes());
+        out.extend_from_slice(&0x1000u64.to_le_bytes());
+    }
+    file[..out.len()].copy_from_slice(&out);
+    file
+}
+
+/// A directory removed when the test ends (the server reads its file again
+/// on each request).
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes `bytes` to a file of its own and opens it.
+fn open_built(server: &UiServer, tag: &str, bytes: &[u8]) -> (String, TempDir) {
+    let dir = std::env::temp_dir().join(format!("damsel-ui-sections-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("image.elf");
+    std::fs::write(&path, bytes).expect("write image");
+    (server.open_path(&path), TempDir(dir))
+}
+
+#[test]
+fn many_sections_over_one_large_range_cost_one_pass() {
+    // 2,000 section headers over the same 4 MiB: measured per section that
+    // is 8 GiB of reading.
+    const LEN: usize = 4 << 20;
+    let data: Vec<u8> = (0..LEN)
+        .map(|at| (at.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let base = 64 + 56;
+    let headers: Vec<Header> = (0..2000)
+        .map(|_| (SHT_PROGBITS, SHF_ALLOC, 0x1000, base as u64, LEN as u64))
+        .collect();
+    let bytes = elf64(
+        &data,
+        &[(
+            LOAD,
+            5,
+            0,
+            0x1000 - base as u64,
+            (base + LEN) as u64,
+            (base + LEN) as u64,
+        )],
+        &headers,
+    );
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "overlap", &bytes);
+
+    let started = Instant::now();
+    let answer = server.sections_ok(&image);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(2),
+        "2,000 overlapping sections took {took:?}"
+    );
+    let sections = answer["sections"].as_array().expect("sections");
+    assert!(sections.len() >= 2000, "{}", sections.len());
+    for entry in sections {
+        assert!(
+            entry["entropy"].is_number() || entry["sampled"] == true,
+            "a row with neither entropy nor a sample flag: {entry}"
+        );
+    }
+}
+
+#[test]
+fn a_size_past_two_to_the_53_is_sent_exactly() {
+    let data = vec![7u8; 4096];
+    let huge = (1u64 << 60) + 1;
+    let bytes = elf64(
+        &data,
+        &[(LOAD, 5, 0, 0x1000 - 120, 4096 + 120, 4096 + 120)],
+        &[
+            (SHT_PROGBITS, SHF_ALLOC, 0x1000, 120, 64),
+            (SHT_PROGBITS, SHF_ALLOC, 0x1000, 120, huge),
+        ],
+    );
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "huge", &bytes);
+    let answer = server.sections_ok(&image);
+    let sizes: Vec<u64> = answer["sections"]
+        .as_array()
+        .expect("sections")
+        .iter()
+        .map(|entry| hex(&entry["size"]))
+        .collect();
+    assert!(sizes.contains(&huge), "{sizes:?}");
+    assert!(sizes.contains(&64), "{sizes:?}");
+}
+
+#[test]
+fn what_the_file_does_not_hold_is_told_apart() {
+    let data = vec![0x41u8; 8192];
+    let base = 64 + 56 * 2;
+    let load_address = 0x10000u64;
+    let bytes = elf64(
+        &data,
+        // 8 KiB in the file, 16 KiB in memory; the last page is zero-fill.
+        &[
+            (
+                LOAD,
+                6,
+                0,
+                load_address - base as u64,
+                (base + 8192) as u64,
+                (base + 16384) as u64,
+            ),
+            (GNU_RELRO, 4, 0, load_address - base as u64, 4096, 4096),
+        ],
+        &[
+            // In the file, and in the RELRO range.
+            (
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE,
+                load_address,
+                base as u64,
+                256,
+            ),
+            // In the file, past RELRO.
+            (
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE,
+                load_address + 0x2000 - 0x100,
+                (base + 0x2000 - 0x100) as u64,
+                256,
+            ),
+            // Zero-fill inside the segment.
+            (
+                SHT_NOBITS,
+                SHF_ALLOC | SHF_WRITE,
+                load_address + 0x3000,
+                0,
+                256,
+            ),
+            // Outside every segment.
+            (SHT_PROGBITS, SHF_ALLOC, 0x90000, base as u64, 256),
+        ],
+    );
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "backing", &bytes);
+    let answer = server.sections_ok(&image);
+    let rows = answer["sections"].as_array().expect("sections");
+    let by_address = |address: &str| {
+        rows.iter()
+            .find(|entry| entry["address"] == address)
+            .unwrap_or_else(|| panic!("no section at {address} in {answer}"))
+    };
+
+    let relro = by_address("0x10000");
+    assert_eq!(relro["fileBacked"], "file");
+    assert_eq!(relro["write"], false, "{relro}");
+    assert!(
+        relro["note"]
+            .as_str()
+            .expect("a note")
+            .contains("relocation"),
+        "{relro}"
+    );
+
+    let plain = by_address("0x11f00");
+    assert_eq!(plain["fileBacked"], "file");
+    assert_eq!(plain["write"], true);
+    assert!(plain["note"].is_null(), "{plain}");
+
+    let zero = by_address("0x13000");
+    assert_eq!(zero["fileBacked"], "zero-fill");
+    assert!(zero["entropy"].is_null());
+
+    let outside = by_address("0x90000");
+    assert_eq!(outside["fileBacked"], "unreadable");
+    assert!(outside["entropy"].is_null());
+    assert_eq!(outside["fileSize"], "0x0");
+}
+
+#[test]
+fn macho_zero_fill_and_file_sections_say_how_they_are_backed() {
+    let server = UiServer::spawn();
+    let image = server.open("bss-flat-sample");
+    let answer = server.sections_ok(&image);
+    assert_eq!(
+        section(&answer, "__bss", Some("__DATA"))["fileBacked"],
+        "zero-fill"
+    );
+    assert_eq!(
+        section(&answer, "__text", Some("__TEXT"))["fileBacked"],
+        "file"
+    );
+}
+
+#[test]
+fn an_object_file_section_has_the_protections_of_its_one_segment() {
+    let server = UiServer::spawn();
+    let image = server.open("hello-dwarf.o");
+    let answer = server.sections_ok(&image);
+    for entry in answer["sections"].as_array().expect("sections") {
+        assert!(
+            entry["read"].is_boolean()
+                && entry["write"].is_boolean()
+                && entry["execute"].is_boolean(),
+            "no protections for a section of an object file: {entry}"
+        );
+    }
+    assert_eq!(section(&answer, "__text", None)["execute"], true);
 }
 
 // --- Errors and the checks every image route has.
