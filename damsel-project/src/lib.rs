@@ -31,7 +31,7 @@ pub use address::AddressSpaceId;
 pub use address::names;
 pub use annotations::{
     ANNOTATION_FACT_KIND, ANNOTATION_PASS, AnnotationKind, AnnotationRecord, NewAnnotation, StoredAnnotation,
-    list_annotations, put_annotation, put_annotations, remove_annotation, undo_last_annotation,
+    list_annotations, put_annotation, put_annotations, put_annotations_of_actors, remove_annotation, undo_last_annotation,
 };
 pub use callgraph::{CallGraph, FunctionBounds};
 pub use facts::{AnalysisFact, Confidence, FactKind, FactProvenance};

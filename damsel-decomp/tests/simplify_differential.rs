@@ -612,6 +612,7 @@ fn run(arch: Arch, statements: &[IrStatement], seed: u64) -> Run {
         }],
         instruction_count: statements.len(),
         unknown_count: 0,
+        mnemonics: Default::default(),
     };
     let mut rng = Rng::new(seed ^ 0x5eed);
     let mut window = vec![0u8; WINDOW];

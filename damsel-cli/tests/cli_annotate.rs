@@ -1881,3 +1881,42 @@ fn import_refuses_an_actor_over_the_value_limit() {
     assert_eq!(run.code, Some(1));
     assert!(run.err.contains("limit_exceeded"), "{}", run.err);
 }
+
+// ---------------------------------------------------------------------
+// A bulk write is all or nothing across actors
+// ---------------------------------------------------------------------
+
+#[test]
+fn import_with_a_failing_second_actor_stores_nothing() {
+    let project = project("import-atomic");
+    assert!(annotate_as("seed", &project, &["--function", "_helper", "--comment", "kept"]).ok());
+    let index = run(&["index", project.to_str().unwrap(), "--format", "json"]);
+    assert!(index.ok(), "{}", index.err);
+    let before = listed(&project);
+    let file = write_file(
+        project.parent().unwrap(),
+        "two-actors.jsonl",
+        format!(
+            "{{\"address\":\"{MAIN}\",\"kind\":\"comment\",\"value\":\"first\",\"actor\":\"alice\"}}\n\
+             {{\"address\":\"{HELPER}\",\"kind\":\"tag\",\"value\":\"second\",\"actor\":\"bob\"}}\n"
+        )
+        .as_bytes(),
+    );
+    let failed = run_with(
+        &[("DAMSEL_DEBUG_FAIL_ANNOTATION_ACTOR", "bob")],
+        &[
+            "annotate",
+            project.to_str().unwrap(),
+            "--import",
+            file.to_str().unwrap(),
+            "--apply",
+        ],
+    );
+    assert_eq!(failed.code, Some(1), "{}", failed.err);
+    assert_eq!(listed(&project), before, "the failed import stored rows");
+    assert!(failed.err.contains("write_failed"), "{}", failed.err);
+    assert!(failed.err.contains("nothing was written"), "{}", failed.err);
+    let index = run(&["index", project.to_str().unwrap(), "--format", "json"]);
+    assert!(index.ok(), "{}", index.err);
+    assert_eq!(index.json()["status"], "fresh", "{}", index.out);
+}

@@ -552,13 +552,40 @@ pub struct IrBlock {
     pub terminator_site: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrFunction {
     pub entry_address: u64,
     pub blocks: Vec<IrBlock>,
     pub instruction_count: usize,
     pub unknown_count: usize,
+    /// Mnemonic of each lifted instruction, by address. Recorded by the
+    /// lifters; not serialized, so IR read back from storage has none.
+    #[serde(default, skip_serializing)]
+    pub mnemonics: std::collections::BTreeMap<u64, String>,
 }
+
+/// Equality is that of the IR itself: the mnemonics are provenance, kept
+/// out of the serialized form, so IR read back from storage equals the
+/// lift it came from.
+impl PartialEq for IrFunction {
+    fn eq(&self, other: &Self) -> bool {
+        // Destructured so that a field added later is a compile error
+        // here until it is compared or left out on purpose.
+        let Self {
+            entry_address,
+            blocks,
+            instruction_count,
+            unknown_count,
+            mnemonics: _,
+        } = self;
+        *entry_address == other.entry_address
+            && *blocks == other.blocks
+            && *instruction_count == other.instruction_count
+            && *unknown_count == other.unknown_count
+    }
+}
+
+impl Eq for IrFunction {}
 
 /// Destination prefix of the statement that stands for an instruction
 /// without effect on the modelled body (pointer authentication, branch
@@ -569,7 +596,7 @@ const ELIDED_PREFIX: &str = "_elided:";
 /// instruction's address to a name no register has. Passes treat it as a
 /// write to an unused name; the renderer leaves it out of the body and
 /// lists the instruction as elided.
-fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
+pub(crate) fn elided_marker(mnemonic: &str, site: u64) -> IrStatement {
     IrStatement::Assign {
         destination: format!("{ELIDED_PREFIX}{mnemonic}"),
         expression: IrExpr::Value(IrValue::Const(site)),

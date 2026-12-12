@@ -82,8 +82,10 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
         names
     };
 
+    let mut mnemonics = std::collections::BTreeMap::new();
     for original in instructions {
         let lower = original.mnemonic.to_ascii_lowercase();
+        mnemonics.insert(original.address, lower.clone());
         let op = sem::strip_prefixes(&lower);
         let site = original.address;
 
@@ -237,6 +239,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
         blocks,
         instruction_count: instructions.len(),
         unknown_count,
+        mnemonics,
     }
 }
 

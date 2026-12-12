@@ -194,7 +194,12 @@ fn longest_fixed_run(bytes: &[Option<u8>]) -> Option<(usize, usize)> {
 /// fewer than its size where the end has no file bytes (`.bss`).
 pub(super) struct SearchSection<'a> {
     pub(super) name: &'a str,
+    /// Where the part searched starts: a section that an earlier one
+    /// overlaps is searched in the parts the earlier one does not hold.
     pub(super) address: u64,
+    /// Where the whole section the part is cut from starts, which is where
+    /// the functions of the section may start.
+    pub(super) section_address: u64,
     pub(super) bytes: &'a [u8],
 }
 
@@ -315,7 +320,7 @@ type Piece = (usize, u64, usize);
 /// order, so that each address is in one part. A section that overlaps an
 /// earlier one keeps only what the earlier ones do not hold, which may be
 /// several parts.
-fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
+pub(super) fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
     // The ranges taken so far, by start; they do not overlap.
     let mut taken: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     let mut pieces = Vec::new();
@@ -352,15 +357,17 @@ fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
 
 /// The function that holds `address` where `starts` (see
 /// `ServedImage::function_starts`) knows one: the last start at or before
-/// it, that is in the same section and, where it has a size, covers it.
-fn function_of<'a>(
+/// it, that is in the same section (the whole section, not the part of it
+/// searched) and, where it has a size, covers it.
+pub(super) fn function_of<'a>(
     starts: &'a [(u64, u64, String)],
     address: u64,
     section: &SearchSection<'_>,
 ) -> Option<&'a (u64, u64, String)> {
     let below = starts.partition_point(|(start, _, _)| *start <= address);
     let (start, size, _) = starts.get(below.checked_sub(1)?)?;
-    let covers = *start >= section.address && (*size == 0 || address < start.saturating_add(*size));
+    let covers =
+        *start >= section.section_address && (*size == 0 || address < start.saturating_add(*size));
     covers.then(|| &starts[below - 1])
 }
 
@@ -444,6 +451,7 @@ pub(super) async fn image_find_bytes(
         .map(|(index, address, size)| SearchSection {
             name: &listed[index].0,
             address,
+            section_address: listed[index].1,
             bytes: image.bytes_at(address, size),
         })
         .collect();
@@ -489,6 +497,7 @@ mod tests {
         SearchSection {
             name,
             address,
+            section_address: address,
             bytes,
         }
     }
@@ -749,6 +758,29 @@ mod tests {
         // A symbol of another section does not hold the address.
         assert_eq!(name(0x0fff), None);
         assert_eq!(function_of(&[], 0x1000, &sections[0]), None);
+    }
+
+    #[test]
+    fn a_function_of_the_section_holds_an_address_in_a_later_part_of_it() {
+        // A section cut by an overlap: the part from 0x1040 on is searched,
+        // the function that starts at 0x1000 is in the same section.
+        let text = [0u8; 0x40];
+        let part = SearchSection {
+            name: ".text",
+            address: 0x1040,
+            section_address: 0x1000,
+            bytes: &text,
+        };
+        let starts = vec![
+            (0x0f00, 0, "other_section".to_string()),
+            (0x1000, 0, "first".to_string()),
+        ];
+        assert_eq!(
+            function_of(&starts, 0x1050, &part).map(|found| found.2.as_str()),
+            Some("first")
+        );
+        // The symbol of another section still does not hold it.
+        assert_eq!(function_of(&starts[..1], 0x1050, &part), None);
     }
 
     #[test]
