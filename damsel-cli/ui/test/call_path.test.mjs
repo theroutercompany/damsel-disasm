@@ -317,24 +317,14 @@ test("call_path_round_gives_up_on_a_server_whose_progress_is_not_real", async ()
 test("call_path_round_caps_the_asks_at_a_safety_value_far_above_an_honest_build", async () => {
   const { callPathRound, callPathAnswer, callPathContinues } = await loadApp();
   assert.equal(typeof callPathRound, "function");
-  // Honest progress with two stalled answers between each: the cap is the
-  // only thing that stops it, and it is not 200.
-  let tally;
-  let asked = 0;
-  let done = 0;
+  // The tally says "rounds" at the safety value, which is not 200.
   const total = 1000000;
-  while (tally?.stop !== "rounds" && asked < 20000) {
-    asked += 1;
-    if (asked % 3 === 1) {
-      done += 1000;
-    }
-    tally = callPathRound(tally, callPathAnswer(building({}, { done: Math.min(done, total), total })));
-    if (tally.stop === "stalled") {
-      break;
-    }
-  }
+  let tally = { best: 0, total, stalls: 0, rounds: 4998 };
+  tally = callPathRound(tally, callPathAnswer(building({}, { done: 5000, total })));
+  assert.equal(tally.stop, null);
+  tally = callPathRound(tally, callPathAnswer(building({}, { done: 10000, total })));
+  assert.equal(tally.rounds, 5000);
   assert.equal(tally.stop, "rounds");
-  assert.equal(asked, 5000);
   const now = { ticket: 4, current: 4, image: "7", shown: "7", stalls: 0 };
   assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 4999 }), true);
   assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 5000 }), false);
@@ -384,7 +374,8 @@ test("an_answer_whose_total_changes_is_no_progress", async () => {
     tally = callPathRound(tally, callPathAnswer(building({}, { done, total })));
     verdicts.push(tally.stop);
   }
-  assert.deepEqual(verdicts, [null, null, "stalled", "stalled", "stalled"]);
+  // The first answer sets the total; the three that change it stop the page.
+  assert.deepEqual(verdicts, [null, null, null, "stalled", "stalled"]);
 });
 
 test("a_path_longer_than_the_cap_is_drawn_with_an_elision", async () => {
@@ -428,7 +419,7 @@ test("the_index_budget_does_not_promise_shorter_paths_when_the_shortest_has_no_c
 
 test("a_path_the_server_elided_is_drawn_with_its_elision", async () => {
   const { callPathAnswer, callPathVisibleSteps } = await loadApp();
-  const steps = Array.from({ length: 200 }, (_, at) => step(`0x${(at + 1).toString(16)}`, "f", `0x${(at + 1).toString(16)}`));
+  const steps = Array.from({ length: 200 }, (_, at) => step(`0x${(at + 1).toString(16)}`, "f", at === 199 ? null : `0x${(at + 1).toString(16)}`));
   const kept = callPathAnswer(answer([{ length: 5000, origin: "entry", steps, elided: 4801 }]));
   assert.equal(kept.paths[0].length, 5000);
   const visible = callPathVisibleSteps(kept.paths[0].steps, kept.paths[0].elided);

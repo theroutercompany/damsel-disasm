@@ -11422,9 +11422,10 @@ const CALL_PATH_ORIGINS = ["from", "entry", "main", "init", "export", "root"];
 // the page asks again by itself; it gives up after this many answers that
 // moved no further (a server that does not progress).
 const CALL_PATH_MAX_STALLS = 3;
-// ...and after this many answers in all, however they move (a server that
-// creeps forward for ever).
-const CALL_PATH_MAX_ROUNDS = 200;
+// ...and after this many answers in all, however they move: a safety value
+// far above what an honest build takes (it takes at most about a thousand
+// answers that each move the build on, see `callPathRound`).
+const CALL_PATH_MAX_ROUNDS = 5000;
 // The most steps drawn for one path: the first and the last half of them,
 // with a line for the calls between.
 const CALL_PATH_MAX_STEPS = 200;
@@ -11491,8 +11492,10 @@ function callPathAnswer(payload, maxPaths = CALL_PATH_MAX) {
     if (steps.includes(null)) {
       return null;
     }
+    const elided = Number.isSafeInteger(raw.elided) && raw.elided > 0 ? raw.elided : 0;
     paths.push({
-      length: steps.length - 1,
+      length: steps.length - 1 + elided,
+      elided,
       origin: CALL_PATH_ORIGINS.includes(raw.origin) ? raw.origin : "from",
       steps,
     });
@@ -11543,22 +11546,29 @@ function callPathContinues(answer, { ticket, current, image, shown, stalls = 0, 
 
 // Weighs one answer of a build in progress. `tally` is what the answers
 // before it left (`undefined` for the first); the result is the new tally
-// `{ best, stalls, rounds, stop }`. An answer moves the build on only when
-// its `done` is a count that is above the highest `done` so far and does not
-// pass `total`: a `done` that falls back, repeats or runs past `total` is no
-// progress, so a server that alternates or lies cannot keep the page asking.
-// `stop` is `"stalled"` after `CALL_PATH_MAX_STALLS` answers in a row that
-// moved nothing, `"rounds"` after `CALL_PATH_MAX_ROUNDS` answers, else null.
+// `{ best, total, stalls, rounds, stop }`. An answer moves the build on only
+// when its `total` is the one of the first answer (a total that changes is
+// no progress) and its `done` is a count that rises above the highest `done`
+// so far by at least a thousandth of `total` (at least 1) and does not pass
+// `total`: a `done` that falls back, repeats, creeps or runs past `total` is
+// no progress, so a server that alternates, creeps or lies cannot keep the
+// page asking. `stop` is `"stalled"` after `CALL_PATH_MAX_STALLS` answers in
+// a row that moved nothing, `"rounds"` after `CALL_PATH_MAX_ROUNDS` answers,
+// else null.
 function callPathRound(tally, answer) {
-  const before = tally ?? { best: -1, stalls: 0, rounds: 0 };
+  const first = tally === undefined || tally === null;
+  const before = first ? { best: -1, total: undefined, stalls: 0, rounds: 0 } : tally;
   const { done, total } = answer?.index ?? {};
-  const real =
-    Number.isSafeInteger(done) && done >= 0 && (total === null || total === undefined || done <= total);
-  const moved = real && done > before.best;
+  const sum = total === null || total === undefined ? null : total;
+  const real = Number.isSafeInteger(done) && done >= 0 && (sum === null || done <= sum);
+  const same = first || sum === before.total;
+  const least = sum === null ? 1 : Math.max(1, Math.floor(sum / 1000));
+  const moved = real && same && (first ? done >= 0 : done - before.best >= least);
   const stalls = moved ? 0 : before.stalls + 1;
   const rounds = before.rounds + 1;
   return {
     best: moved ? done : before.best,
+    total: first ? sum : before.total,
     stalls,
     rounds,
     stop: stalls >= CALL_PATH_MAX_STALLS ? "stalled" : rounds >= CALL_PATH_MAX_ROUNDS ? "rounds" : null,
@@ -11567,16 +11577,19 @@ function callPathRound(tally, answer) {
 
 // The steps of a path as they are drawn: `{ head, hidden, tail }`. A path of
 // up to `CALL_PATH_MAX_STEPS` steps is all `head`; a longer one keeps half
-// the cap at each end and says how many it leaves out.
-function callPathVisibleSteps(steps) {
-  if (steps.length <= CALL_PATH_MAX_STEPS) {
+// the cap at each end and says how many it leaves out. `elided` is the
+// number of steps the server left out between the two ends it sent: they
+// are hidden too, and the steps sent are split at the middle.
+function callPathVisibleSteps(steps, elided = 0) {
+  if (steps.length <= CALL_PATH_MAX_STEPS && elided === 0) {
     return { head: steps, hidden: 0, tail: [] };
   }
-  const half = CALL_PATH_MAX_STEPS / 2;
+  const kept = Math.min(steps.length, CALL_PATH_MAX_STEPS);
+  const half = Math.floor(kept / 2);
   return {
     head: steps.slice(0, half),
-    hidden: steps.length - CALL_PATH_MAX_STEPS,
-    tail: steps.slice(steps.length - half),
+    hidden: steps.length - kept + elided,
+    tail: steps.slice(steps.length - (kept - half)),
   };
 }
 
@@ -11791,7 +11804,7 @@ function callPathItem(path, at, answer) {
     .join(" · ");
   const steps = document.createElement("ol");
   steps.className = "call-path-steps";
-  const visible = callPathVisibleSteps(path.steps);
+  const visible = callPathVisibleSteps(path.steps, path.elided);
   const drawn = [...visible.head];
   if (visible.hidden > 0) {
     drawn.push(null, ...visible.tail);

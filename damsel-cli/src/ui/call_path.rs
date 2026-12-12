@@ -66,17 +66,24 @@
 //!   "found": true,
 //!   "paths": [{ "length": 2, "origin": "entry" | "main" | "init" | "export" | "root" | "from",
 //!               "steps": [{ "address": "0x..", "name": "_main", "site": "0x.." },
-//!                         { "address": "0x..", "name": null, "site": null }] }],
+//!                         { "address": "0x..", "name": null, "site": null }],
+//!               "elided": 0 }],
 //!   "more": false, "target_is": null | "entry" | "export",
 //!   "complete": true, "stopped": null, "edges_visited": 12,
 //!   "index": { "functions": 3, "edges": 2, "decoded": 40, "complete": true,
-//!              "done": 160, "total": 160 },
+//!              "done": 160, "total": 160,
+//!              "unwind": "none" | "read" | "partial" | "skipped" },
 //!   "indirect_calls": "not_followed" }
 //! ```
 //!
 //! A step is a function; `site` is the address of the call in it that
 //! reaches the next step (the lowest of its calls to that function), null
-//! on the last step. `name` is null for a function with no symbol.
+//! on the last step. `name` is null for a function with no symbol. A path
+//! of over 200 steps sends its first 100 and last 100, and `elided` counts
+//! the steps between (`length` is the whole path's). `index.unwind` says
+//! what was made of `.eh_frame` (the function starts of a stripped image):
+//! `"skipped"` when a CIE is far longer than a real one or the table is too
+//! costly to read, and the nearest-symbol start is used instead.
 //! `target_is` says the target is itself an entry point (`"entry"`: the
 //! entry, `main` or a constructor) or a dynamic export (`"export"`); with
 //! `from=entry` such a target is a path of no calls only when it is the
@@ -1138,6 +1145,19 @@ fn stub_name(image: &ServedImage, address: u64) -> Option<String> {
     }
 }
 
+/// The most steps of a path sent: this many at each end.
+const PATH_STEPS_EACH_END: usize = 100;
+
+/// The steps of a path of `count` that are sent: the first and the last
+/// [`PATH_STEPS_EACH_END`], and how many lie between (and are left out).
+fn kept_steps(count: usize) -> (impl Fn(&usize) -> bool, usize) {
+    let elided = count.saturating_sub(2 * PATH_STEPS_EACH_END);
+    (
+        move |at: &usize| *at < PATH_STEPS_EACH_END || *at >= count - PATH_STEPS_EACH_END.min(count),
+        elided,
+    )
+}
+
 /// The JSON of a search.
 fn answer(
     stored: &StoredImageHandle,
@@ -1159,10 +1179,12 @@ fn answer(
         .paths
         .iter()
         .map(|path| {
+            let (kept, elided) = kept_steps(path.nodes.len());
             let steps: Vec<serde_json::Value> = path
                 .nodes
                 .iter()
                 .enumerate()
+                .filter(|(at, _)| kept.contains(at))
                 .map(|(at, node)| {
                     let address = index.nodes[*node as usize];
                     json!({
@@ -1174,7 +1196,12 @@ fn answer(
                 .collect();
             let flags = index.flags[path.nodes[0] as usize];
             let origin = origin_of(flags, resolved.source.is_some());
-            json!({ "length": path.sites.len(), "origin": origin, "steps": steps })
+            json!({
+                "length": path.sites.len(),
+                "origin": origin,
+                "steps": steps,
+                "elided": elided,
+            })
         })
         .collect();
     let stopped = if found.cut {
@@ -1772,6 +1799,23 @@ mod tests {
         long[0..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         long[4..12].copy_from_slice(&((1u64 << 40) + 8).to_le_bytes());
         assert_eq!(safe_unwind_prefix(&long), Some((0, false)));
+    }
+
+    #[test]
+    fn a_long_path_sends_its_two_ends_and_the_count_between() {
+        let (kept, elided) = kept_steps(200_000);
+        let sent: Vec<usize> = (0..200_000).filter(|at| kept(at)).collect();
+        assert_eq!(elided, 199_800);
+        assert_eq!(sent.len(), 200);
+        assert_eq!((sent[0], sent[99], sent[100], sent[199]), (0, 99, 199_900, 199_999));
+        for count in [0, 1, 5, 200] {
+            let (kept, elided) = kept_steps(count);
+            assert_eq!((0..count).filter(|at| kept(at)).count(), count);
+            assert_eq!(elided, 0);
+        }
+        let (kept, elided) = kept_steps(201);
+        assert_eq!((0..201).filter(|at| kept(at)).count(), 200);
+        assert_eq!(elided, 1);
     }
 
     #[test]
