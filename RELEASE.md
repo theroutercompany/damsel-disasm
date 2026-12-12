@@ -63,6 +63,8 @@ If a tag's run fails for a reason outside the code (most often: no macOS
 arm64 runner was acquired), run the `release` workflow by hand with the
 `release_tag` input set to the existing tag (`v1.0.0`, `v1.0.0-beta.2`). It
 builds and publishes that tag's commit on its beta or stable channel.
+A stable rebuild marks that release as the latest one, so rebuild an older
+stable tag only before a newer one exists.
 
 ## Operator Flow
 

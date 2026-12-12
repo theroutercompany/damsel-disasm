@@ -481,12 +481,7 @@ jobs:
             exit 1
           fi
           # The changelog section for this version is the body of the notes.
-          awk -v head="## [${VERSION}]" '
-            index($0, head) == 1 { on = 1; next }
-            on && /^## \[/ { exit }
-            on { print }
-          ' CHANGELOG.md > dist/changelog-section.md
-          test -s dist/changelog-section.md
+          bin/changelog-section.sh CHANGELOG.md "${VERSION}" > dist/changelog-section.md
           cat dist/changelog-section.md >> dist/release-notes.md
           gh release create "${{ needs.resolve-channel.outputs.release_tag }}" \
             "dist/final/${{ needs.resolve-channel.outputs.artifact_name }}" \

@@ -80,6 +80,7 @@ jobs:
           test -f bin/elf-evidence-package.sh
           test -f bin/function-recovery-audit.sh
           bash -n bin/release-validate.sh
+          bash -n bin/changelog-section.sh
           bash -n bin/disasm-external-compare.sh
           bash -n bin/disassembler-v2-alpha-validate.sh
           bash -n bin/disassembler-v2-alpha-validate-test.sh
@@ -198,7 +199,7 @@ jobs:
           fi
           # A stable release needs a changelog section; check the contract
           # whenever the workspace version has one.
-          if grep -qF "## [${workspace_version}]" CHANGELOG.md; then
+          if bin/changelog-section.sh CHANGELOG.md "${workspace_version}" >/dev/null 2>&1; then
             stable_env="$(mktemp)"
             bin/release-validate.sh --channel stable --tag "v${workspace_version}" >"${stable_env}"
             grep -q "^channel=stable$" "${stable_env}"

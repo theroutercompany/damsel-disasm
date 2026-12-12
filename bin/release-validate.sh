@@ -85,6 +85,7 @@ require_file "$root/bin/disasm-external-compare.sh"
 require_file "$root/bin/disassembler-v2-alpha-validate.sh"
 require_file "$root/bin/disassembler-v2-alpha-validate-test.sh"
 require_file "$root/bin/release-package.sh"
+require_file "$root/bin/changelog-section.sh"
 require_file "$root/bin/render-release-notes.sh"
 require_file "$root/bin/shared-cache-evidence-audit.sh"
 require_file "$root/bin/shared-cache-evidence-audit-test.sh"
@@ -125,8 +126,8 @@ elif [[ "$channel" == "stable" ]]; then
     echo "stable tag must be exactly v${version}; got: $tag" >&2
     exit 1
   fi
-  if ! grep -qF "## [${version}]" "$root/CHANGELOG.md"; then
-    echo "CHANGELOG.md has no '## [${version}]' section for the stable release notes" >&2
+  if ! "$root/bin/changelog-section.sh" "$root/CHANGELOG.md" "$version" >/dev/null; then
+    echo "a stable release needs a non-empty '## [${version}]' section in CHANGELOG.md" >&2
     exit 1
   fi
   display_version="$version"
