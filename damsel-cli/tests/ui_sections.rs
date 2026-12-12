@@ -312,12 +312,12 @@ fn elf64(data: &[u8], programs: &[Program], sections: &[Header]) -> Vec<u8> {
     let names = b"\0.s\0.shstrtab\0";
     let mut file = vec![0u8; 64 + 56 * programs.len()];
     file.extend_from_slice(data);
-    while file.len() % 8 != 0 {
+    while !file.len().is_multiple_of(8) {
         file.push(0);
     }
     let names_at = file.len() as u64;
     file.extend_from_slice(names);
-    while file.len() % 8 != 0 {
+    while !file.len().is_multiple_of(8) {
         file.push(0);
     }
     let headers_at = file.len() as u64;

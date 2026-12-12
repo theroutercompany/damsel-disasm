@@ -293,18 +293,17 @@ fn macho_protections(slice: &[u8]) -> MachoProtections {
                 std::str::from_utf8(name),
                 word(at + INITPROT),
                 word(at + FLAGS),
-            ) {
-                if !found.segments.iter().any(|(known, _)| known == name) {
-                    found.segments.push((
-                        name.to_string(),
-                        Protection {
-                            read: init & 1 != 0,
-                            write: init & 2 != 0,
-                            execute: init & 4 != 0,
-                            read_only_after_fixups: flags & SG_READ_ONLY != 0,
-                        },
-                    ));
-                }
+            ) && !found.segments.iter().any(|(known, _)| known == name)
+            {
+                found.segments.push((
+                    name.to_string(),
+                    Protection {
+                        read: init & 1 != 0,
+                        write: init & 2 != 0,
+                        execute: init & 4 != 0,
+                        read_only_after_fixups: flags & SG_READ_ONLY != 0,
+                    },
+                ));
             }
         }
         at += size;
