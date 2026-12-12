@@ -449,7 +449,8 @@ final class CoverageNavigatorTests: XCTestCase {
     }
 
     /// A click on a range goes to its first address on the jump path, and
-    /// Back returns.
+    /// Back returns. On arm64 the address is rounded up to a multiple of 4
+    /// inside the range (0x1000004a6 goes to 0x1000004a8).
     @MainActor
     func testJumpToTheStartOfARangeAndBackReturns() async throws {
         let servers = CoverageServers()
@@ -464,12 +465,12 @@ final class CoverageNavigatorTests: XCTestCase {
 
         XCTAssertTrue(opened)
         XCTAssertEqual(gap.start, 0x1000004a6)
-        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004a6)
+        XCTAssertEqual(store.selectedInstruction?.address, 0x1000004a8)
         XCTAssertEqual(store.backAddressRoutes, [Self.helper])
 
         await store.navigateBack()
         XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
-        XCTAssertEqual(store.forwardAddressRoutes, [0x1000004a6])
+        XCTAssertEqual(store.forwardAddressRoutes, [0x1000004a8])
         XCTAssertEqual(store.coverageDetail?.gaps.count, 3, "Back keeps the ranges")
         XCTAssertEqual(store.projectCoverageSections.count, 3, "Back keeps the sections")
     }
