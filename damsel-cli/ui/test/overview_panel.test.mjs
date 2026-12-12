@@ -334,7 +334,9 @@ test("the_panel_asks_with_an_abortable_request_and_writes_text_only", async () =
     );
   }
   // The strings of the binary go through the one display helper.
-  assert.match(bodyOf(script, "overviewFacts"), /stringDisplay\(/);
+  assert.match(bodyOf(script, "overviewShown"), /stringDisplay\(/);
+  assert.match(bodyOf(script, "overviewFacts"), /overviewShown\(/);
+  assert.match(bodyOf(script, "overviewStatusText"), /overviewShown\(/);
 });
 
 test("the_page_has_the_panel_and_its_button", async () => {
@@ -377,7 +379,8 @@ test("a_huge_answer_is_cut_per_item_and_per_list_before_it_is_shown", async () =
     assert.ok(items.length <= 200, `${id}: ${items.length} items`);
     assert.equal(items.length + more, 1000, `${id}: the rest is counted`);
     for (const item of items) {
-      assert.ok(item.length <= 300, `${id}: an item of ${item.length} characters`);
+      // 256 characters of the file, each at most `\u{10ffff}` once written out.
+      assert.ok(item.length <= 256 * 10 + 1, `${id}: an item of ${item.length} characters`);
       assert.match(item, /…/);
     }
   }

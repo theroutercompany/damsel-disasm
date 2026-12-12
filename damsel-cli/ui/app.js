@@ -10197,7 +10197,35 @@ function overviewAnswer(answer) {
   };
 }
 
-const OVERVIEW_LIBRARY_MARKS = { weak: " (weak)", reexport: " (re-exported)", upward: " (upward)" };
+// A library kind is the server's text: it is looked up as an own key only
+// (`constructor` and `__proto__` are no kinds).
+const OVERVIEW_LIBRARY_MARKS = new Map([
+  ["weak", " (weak)"],
+  ["reexport", " (re-exported)"],
+  ["upward", " (upward)"],
+]);
+// A name or path shown in the panel is cut at this many characters, and a
+// list shows this many items and counts the rest: a crafted file can hold a
+// thousand names of kilobytes each.
+const OVERVIEW_ITEM_CHARACTERS = 256;
+const OVERVIEW_ITEMS_SHOWN = 200;
+
+// `text` as the panel shows it: cut first (so that the hidden characters of
+// a long name are not all written out), then escaped by `stringDisplay`.
+function overviewShown(text) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  if (text.length <= OVERVIEW_ITEM_CHARACTERS) {
+    return stringDisplay(text);
+  }
+  let end = OVERVIEW_ITEM_CHARACTERS;
+  // Not between the two halves of a surrogate pair.
+  if (/[\ud800-\udbff]/.test(text[end - 1])) {
+    end -= 1;
+  }
+  return stringDisplay(text.slice(0, end), true);
+}
 
 // The facts of an answer, in the order the panel lists them: `{ id, label,
 // text, unknown, address, items }`. `text` is "unknown" where the image did
@@ -10208,7 +10236,7 @@ const OVERVIEW_LIBRARY_MARKS = { weak: " (weak)", reexport: " (re-exported)", up
 function overviewFacts(answer) {
   const elf = answer.format === "ELF";
   const macho = answer.format === "Mach-O";
-  const shown = (text) => (text === null ? null : stringDisplay(text));
+  const shown = (text) => (text === null ? null : overviewShown(text));
   const row = (id, label, text, extra = {}) => ({
     id,
     label,
@@ -10216,13 +10244,17 @@ function overviewFacts(answer) {
     unknown: text === null,
     address: null,
     items: null,
+    more: 0,
     ...extra,
   });
   const count = (value) => (value === null ? null : String(value));
   const yesNo = (value, yes, no) => (value === null ? null : value ? yes : no);
-  const listRow = (id, label, items, cut) =>
-    row(id, label, items.length === 0 ? "none" : `${items.length}${cut ? "+ (list cut)" : ""}`, {
-      items,
+  // `items` are the names as the answer holds them; the row shows the first
+  // OVERVIEW_ITEMS_SHOWN of them (each cut) and counts the rest in `more`.
+  const listRow = (id, label, names, cut) =>
+    row(id, label, names.length === 0 ? "none" : `${names.length}${cut ? "+ (list cut)" : ""}`, {
+      items: names.slice(0, OVERVIEW_ITEMS_SHOWN).map((name) => name()),
+      more: Math.max(0, names.length - OVERVIEW_ITEMS_SHOWN),
     });
   const facts = [
     row("format", "Format", shown(answer.format)),
@@ -10254,8 +10286,8 @@ function overviewFacts(answer) {
       "libraries",
       "Libraries",
       answer.libraries.map(
-        (library) =>
-          `${stringDisplay(library.name)}${library.weak ? OVERVIEW_LIBRARY_MARKS.weak : (OVERVIEW_LIBRARY_MARKS[library.kind] ?? "")}`,
+        (library) => () =>
+          `${overviewShown(library.name)}${library.weak ? OVERVIEW_LIBRARY_MARKS.get("weak") : (OVERVIEW_LIBRARY_MARKS.get(library.kind) ?? "")}`,
       ),
       answer.librariesTruncated,
     ),
@@ -10263,12 +10295,12 @@ function overviewFacts(answer) {
       "rpaths",
       "Run paths",
       answer.rpaths.map(
-        (entry) => `${stringDisplay(entry.path)}${entry.kind === "runpath" ? " (runpath)" : ""}`,
+        (entry) => () => `${overviewShown(entry.path)}${entry.kind === "runpath" ? " (runpath)" : ""}`,
       ),
       answer.rpathsTruncated,
     ),
     row("stripped", "Stripped", yesNo(answer.stripped, "yes", "no")),
-    row("symbols", "Symbols", count(answer.symbols)),
+    row("symbols", "Symbols kept", count(answer.symbols)),
     row("sections", "Sections", count(answer.counts.sections)),
     row("segments", "Segments", count(answer.counts.segments)),
     row("functions", "Functions known", count(answer.counts.functions)),
@@ -10299,7 +10331,20 @@ const overviewBox = {
   loading: false,
   controller: null,
   opener: null,
+  // What the list was last built from: `{ answer, failure, loading }`.
+  built: null,
 };
+
+// Whether the list has to be built again: not when it was built from the
+// very answer (and the same state) the box holds now.
+function overviewNeedsRender(built, box) {
+  return (
+    built === null ||
+    built.answer !== box.answer ||
+    built.failure !== box.failure ||
+    built.loading !== box.loading
+  );
+}
 
 function overviewOpen() {
   return !elements.overviewPane.hidden;
@@ -10343,6 +10388,12 @@ function overviewRow(fact) {
       entry.textContent = item;
       list.append(entry);
     }
+    if (fact.more > 0) {
+      const rest = document.createElement("li");
+      rest.className = "overview-more";
+      rest.textContent = `${fact.more} more not shown`;
+      list.append(rest);
+    }
     value.append(list);
   }
   row.append(label, value);
@@ -10353,11 +10404,18 @@ function overviewStatusText(answer) {
   if (answer === null) {
     return "";
   }
-  return [answer.format, answer.architecture].filter((part) => part !== null).join(" · ");
+  return [answer.format, answer.architecture]
+    .filter((part) => part !== null)
+    .map((part) => overviewShown(part))
+    .join(" · ");
 }
 
 function renderOverview() {
   const box = overviewBox;
+  if (!overviewNeedsRender(box.built, box)) {
+    return;
+  }
+  box.built = { answer: box.answer, failure: box.failure, loading: box.loading };
   const hasFailure = box.failure !== "";
   elements.overviewMessage.hidden = !hasFailure;
   elements.overviewMessage.textContent = box.failure;
@@ -10481,7 +10539,7 @@ function escapeInOverview() {
 function forgetOverview() {
   closeOverview();
   abortOverviewRequest();
-  Object.assign(overviewBox, { image: null, answer: null, failure: "", loading: false });
+  Object.assign(overviewBox, { image: null, answer: null, failure: "", loading: false, built: null });
   elements.overviewList.replaceChildren();
   elements.overviewList.hidden = true;
   elements.overviewList.scrollTop = 0;
@@ -16123,6 +16181,8 @@ export {
   sectionsStatusText,
   overviewAnswer,
   overviewFacts,
+  overviewNeedsRender,
+  overviewStatusText,
   overviewRequest,
   functionsPage,
   functionsRequest,

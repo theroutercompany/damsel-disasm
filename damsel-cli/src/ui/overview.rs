@@ -12,11 +12,11 @@
 //!
 //! The server answers one request at a time, so the work is bounded: the
 //! load commands are walked up to `MAX_COMMANDS` of them, each list is cut at
-//! `MAX_LIST` entries (and says so) and each text at `MAX_TEXT` bytes. The
+//! `MAX_LIST` entries (and says so) and each text at `MAX_TEXT` (1024) bytes. The
 //! answer is built once per stored image and kept with it
 //! (`StoredImageHandle::overview`).
 
-use super::image::ServedImage;
+use super::image::{ServedImage, elf_regions};
 use super::imports::import_count;
 use super::{ApiError, AppState, lookup_image};
 use axum::Json;
@@ -29,10 +29,12 @@ use std::collections::HashSet;
 /// The most entries of a list (libraries, rpaths) the answer holds.
 const MAX_LIST: usize = 1000;
 /// The most bytes of a name, a path or the interpreter the answer holds.
-const MAX_TEXT: usize = 4096;
+const MAX_TEXT: usize = 1024;
 /// The most load commands read from a Mach-O file. Real images have a few
 /// dozen; the limit keeps a hostile header from costing a walk of the file.
 const MAX_COMMANDS: u32 = 1 << 16;
+/// The size of a `dylib_command` before its name: the least name offset.
+const DYLIB_NAME_MIN: usize = 24;
 
 /// `0x..` text for an address: a 64-bit value is not exact as a JSON number.
 fn hex(value: u64) -> String {
@@ -99,7 +101,8 @@ struct MachoCommands {
     /// be read.
     code_signature: Option<bool>,
     /// `(platform, minimum OS, SDK)` as `LC_BUILD_VERSION` or an older
-    /// `LC_VERSION_MIN_*` gives them.
+    /// `LC_VERSION_MIN_*` gives them. An image with several (a zippered one
+    /// has two `LC_BUILD_VERSION`) gives the first one only.
     build: Option<(&'static str, String, Option<String>)>,
 }
 
@@ -183,7 +186,8 @@ fn macho_commands(slice: &[u8]) -> MachoCommands {
                 // dylib_command: the name starts at the offset in its field.
                 let name = word(at + 8)
                     .map(|offset| offset as usize)
-                    .filter(|offset| (12..size).contains(offset))
+                    // The name follows the 24 bytes of the dylib_command.
+                    .filter(|offset| (DYLIB_NAME_MIN..size).contains(offset))
                     .map(|offset| text_of(&body[offset..]));
                 match (command, name) {
                     (LC_ID_DYLIB, name) => {
@@ -212,6 +216,7 @@ fn macho_commands(slice: &[u8]) -> MachoCommands {
                 let (Some(platform), Some(minos), Some(sdk)) =
                     (word(at + 8), word(at + 12), word(at + 16))
                 else {
+                    complete = false;
                     break;
                 };
                 found.build = Some((
@@ -227,6 +232,7 @@ fn macho_commands(slice: &[u8]) -> MachoCommands {
                 if size >= 16 && found.build.is_none() =>
             {
                 let (Some(version), Some(sdk)) = (word(at + 8), word(at + 12)) else {
+                    complete = false;
                     break;
                 };
                 let platform = match command {
@@ -368,15 +374,20 @@ fn elf_file_type(
     relocatable: bool,
     position_independent: bool,
     interpreter: bool,
-    _soname: bool,
+    soname: bool,
 ) -> &'static str {
     if relocatable {
         "object file"
     } else if position_independent {
-        if interpreter {
-            "PIE executable"
-        } else {
-            "shared object"
+        // The loader keeps no `DF_1_PIE`, so the two are told apart by what
+        // they name: a shared library has a SONAME (libc names an
+        // interpreter too); a PIE executable has an interpreter and no
+        // SONAME. With neither (a static PIE, a library linked without a
+        // SONAME) the file does not say.
+        match (interpreter, soname) {
+            (_, true) => "shared object",
+            (true, false) => "PIE executable",
+            (false, false) => "shared object or PIE",
         }
     } else {
         "executable"
@@ -463,7 +474,7 @@ fn elf_overview(image: &ElfImage, served: &ServedImage) -> Value {
         "stripped": has_headers.then_some(!has_symtab),
         "symbols": has_headers.then(|| image.symbols.iter().filter(|symbol| !symbol.dynamic).count()),
         "counts": {
-            "sections": image.sections.len(),
+            "sections": elf_regions(image).len(),
             "segments": image.segments.len(),
             "functions": (!functions.is_empty()).then_some(functions.len()),
             "imports": import_count(served),
@@ -504,8 +515,9 @@ fn overview_answer(image: &ServedImage) -> Value {
 /// `format` is `ELF` or `Mach-O` (the page does not open a dyld shared
 /// cache). Addresses are `"0x.."` text. A fact the image does not give is
 /// `null`; the page says "unknown". `fileType` is `executable`,
-/// `PIE executable`, `shared object` (an ELF `ET_DYN` with no interpreter),
-/// `object file`, `dylib`, `bundle` and the other Mach-O file types.
+/// `PIE executable` (an ELF `ET_DYN` with an interpreter and no `DT_SONAME`),
+/// `shared object` (an `ET_DYN` with a `DT_SONAME`), `shared object or PIE`
+/// (an `ET_DYN` with neither: the file does not say), `object file`, `dylib`, `bundle` and the other Mach-O file types.
 /// `entryPoint` is null for an object file and for an image with none;
 /// `imageBase` is the lowest `PT_LOAD` address (ELF) or the `__TEXT`
 /// address (Mach-O), null for an object file. `buildId.kind` is
@@ -517,15 +529,17 @@ fn overview_answer(image: &ServedImage) -> Value {
 /// `interpreter` is the `PT_INTERP` text, null when the image has none and
 /// `""` when it has one whose text the file does not hold. `stripped` is
 /// true for an ELF with section headers and no `.symtab`, and for a Mach-O
-/// with no local symbol definitions; `symbols` counts the `.symtab` entries
-/// (ELF) or the symbols of the image (Mach-O). `counts.functions` is the
+/// with no local symbol definitions; `symbols` is the number of symbols the loader
+/// kept: for an ELF those it took from `.symtab` (not the dynamic ones; not
+/// the raw count of the table), for a Mach-O all of the image's.
+/// `counts.sections` is the number of rows of the sections route. `counts.functions` is the
 /// number of `LC_FUNCTION_STARTS` entries (Mach-O) or of defined symbols in
 /// executable sections (ELF), null when there are none: the image does not
 /// say how many functions it has. `codeSignature`, `minimumOs` (`{ platform,
 /// version }`) and `sdk` are Mach-O facts; null for an ELF.
 ///
 /// Lists are cut at 1000 entries (`librariesTruncated`, `rpathsTruncated`)
-/// and each text at 4096 bytes. The answer is built by the first request and
+/// and each text at 1024 bytes. The answer is built by the first request and
 /// kept with the image.
 pub(super) async fn image_overview(
     State(state): State<AppState>,

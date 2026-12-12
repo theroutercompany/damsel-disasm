@@ -2423,6 +2423,11 @@ body[data-density="compact"] #instruction-rows .label-row td {
   padding: 1px 0;
 }
 
+.overview-items .overview-more {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 .overview-go {
   padding: 0;
   border: 0;
