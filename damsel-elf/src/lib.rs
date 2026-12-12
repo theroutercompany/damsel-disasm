@@ -17,6 +17,7 @@ mod loader;
 mod object_file;
 mod peek;
 mod plt;
+mod string_tables;
 mod strings;
 mod walker;
 
@@ -29,6 +30,7 @@ pub use strings::{ElfStringsError, ElfStringsOutcome, harvest_elf_strings, read_
 pub use eh_frame::{FdeEntry, parse_eh_frame};
 pub use loader::{ElfError, Result, load, load_bytes};
 pub use peek::{ElfStringReader, MAX_HEADER_PREFIX, looks_like_elf};
+pub use string_tables::tolerate_string_tables;
 
 /// Synthetic ELF fixture builders (deterministic in-process bytes).
 ///

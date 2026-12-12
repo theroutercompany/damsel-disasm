@@ -2901,3 +2901,64 @@ html.graph-open {
     padding: 8px;
   }
 }
+
+.data-inspector[hidden] {
+  display: none;
+}
+
+.data-endian,
+.data-copy,
+.data-link {
+  font: inherit;
+  cursor: pointer;
+}
+
+.data-endian {
+  margin: 0 0 8px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-weak);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.data-status {
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.data-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+}
+
+.data-value {
+  overflow-wrap: anywhere;
+}
+
+.data-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+  text-transform: none;
+}
+
+.data-copy {
+  padding: 0 4px;
+  border: 1px solid var(--border-weak);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.68rem;
+}
+
+.data-note,
+.data-short {
+  color: var(--text-muted);
+}

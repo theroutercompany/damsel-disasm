@@ -436,6 +436,11 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Undoing a rename of a C++ function, or renaming a function to a C++
+  name, keeps the navigation index fresh with the readable name. Before,
+  it left the index stale, and the web UI and single-function lookups
+  read the whole project on every request until the next index build
+  (on a large binary, a UI search went from 4 ms to 0.4 s).
 - Lifting arm64 or x86_64 code that ends at the top of the address space
   (the last instruction ends at 2^64) no longer panics in a debug build
   or wraps to address 0 in a release build. The last block ends there
