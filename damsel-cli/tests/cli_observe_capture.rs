@@ -1617,6 +1617,66 @@ fn memory_made_executable_by_mprotect_beside_a_writable_attachment_is_noted_in_b
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_segment_with_id_zero_gets_the_note_too() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // The first segment of an IPC namespace has id 0, and the memory map
+    // shows that id as the inode: a fresh namespace makes that certain.
+    let (report, _) = capture("shmrev0", &[], &["shmrev0"]);
+    if report["exit_status"] == 77 {
+        eprintln!("skipped: the program may not make an IPC namespace here");
+        return;
+    }
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let notes = notes_of(&report, "shared_writable_and_executable");
+    assert_eq!(notes.len(), 1, "{report:#}");
+    assert_eq!(notes[0]["syscall"], "shmat", "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mapping_made_writable_again_by_mprotect_beside_an_executable_one_is_noted() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("wlate", &[], &["wlate"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    assert_eq!(
+        report["captures"].as_array().expect("captures").len(),
+        1,
+        "{report:#}"
+    );
+    let notes = notes_of(&report, "shared_writable_and_executable");
+    assert_eq!(notes.len(), 1, "{report:#}");
+    assert_eq!(notes[0]["syscall"], "mprotect", "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn past_the_table_a_written_segment_attached_read_only_and_made_executable_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, out) = capture("capro", &[], &["capro", "2100"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    assert_eq!(
+        notes_of(&report, "writable_history_full").len(),
+        1,
+        "{report:#}"
+    );
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{report:#}");
+    assert_eq!(captures[0]["syscall"], "mprotect", "{report:#}");
+    let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+    assert_eq!(&bytes[..written_code().len()], written_code());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_program_that_holds_many_attachments_still_gets_the_note_for_a_segment_attached_both_ways() {
     if !tools_here() {
         return;

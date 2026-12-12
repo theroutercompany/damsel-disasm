@@ -68,6 +68,14 @@
  *   shmcapdt N, shmheld N N segments attached and detached before one that is
  *                         written and attached RX; N segments held attached
  *                         before the shmrev case
+ *   shmrev0               shmrev in a fresh IPC namespace, where the segment has
+ *                         id 0 (and so inode 0 in the memory map); exit 77 when
+ *                         the program may not make one
+ *   wlate                 attached RW and written, made R, attached R+X, the
+ *                         first made RW again by mprotect and other code
+ *                         written (43): the capture holds the first code
+ *   capro N               N segments attached RW and detached before one that
+ *                         is written, detached, attached R only and made R+X
  *   execold, execnew     RW page made R at an address, execve of itself; the
  *                         new program maps a read-only file page at the same
  *                         address and makes it RX (not a flip)
@@ -85,6 +93,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -104,9 +113,13 @@ extern char **environ;
 #if defined(__x86_64__)
 /* mov eax, 42 ; ret */
 static const unsigned char CODE[] = {0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3};
+/* mov eax, 43 ; ret */
+static const unsigned char CODE43[] = {0xb8, 0x2b, 0x00, 0x00, 0x00, 0xc3};
 #elif defined(__aarch64__)
 /* mov w0, #42 ; ret */
 static const unsigned char CODE[] = {0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
+/* mov w0, #43 ; ret */
+static const unsigned char CODE43[] = {0x60, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
 #else
 #error "unsupported architecture"
 #endif
@@ -592,6 +605,55 @@ static int many_attached_then_exec_and_writable(int count) {
     return shared_exec_then_writable() == 42 ? 0 : 1;
 }
 
+/* shmrev in a fresh IPC namespace: its first segment has id 0, which the
+ * memory map shows as inode 0. */
+static int shared_exec_then_writable_in_new_namespace(void) {
+    if (unshare(CLONE_NEWIPC) != 0 && unshare(CLONE_NEWUSER | CLONE_NEWIPC) != 0) return 77;
+    return shared_exec_then_writable() == 42 ? 0 : 1;
+}
+
+/* Attached RW and written, made R, attached R+X (the capture), the first made
+ * RW again by mprotect and other code written, run from the second. */
+static int writable_again_by_mprotect(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *writable = shmat(id, NULL, 0);
+    if (writable == (void *)-1) return 2;
+    memcpy(writable, CODE, sizeof CODE);
+    if (mprotect(writable, size, PROT_READ) != 0) return 3;
+    char *run = shmat(id, NULL, SHM_RDONLY | SHM_EXEC);
+    if (run == (void *)-1) return 4;
+    shmctl(id, IPC_RMID, NULL);
+    if (mprotect(writable, size, PROT_READ | PROT_WRITE) != 0) return 5;
+    memcpy(writable, CODE43, sizeof CODE43);
+    return call(run) == 43 ? 0 : 1;
+}
+
+/* COUNT segments attached RW and detached again, then one more: attached
+ * RW, written, detached, attached R only and made R+X by mprotect. */
+static int many_segments_then_read_only(int count) {
+    long size = page_size();
+    for (int i = 0; i < count; i++) {
+        int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+        if (id < 0) return 9;
+        char *segment = shmat(id, NULL, 0);
+        shmctl(id, IPC_RMID, NULL);
+        if (segment == (void *)-1 || shmdt(segment) != 0) return 9;
+    }
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 9;
+    char *segment = shmat(id, NULL, 0);
+    if (segment == (void *)-1) return 2;
+    memcpy(segment, CODE, sizeof CODE);
+    shmdt(segment);
+    char *run = shmat(id, NULL, SHM_RDONLY);
+    shmctl(id, IPC_RMID, NULL);
+    if (run == (void *)-1) return 3;
+    if (mprotect(run, size, PROT_READ | PROT_EXEC) != 0) return 4;
+    return call(run) == 42 ? 0 : 1;
+}
+
 static int shrink_tail(void) {
     long size = page_size();
     char *page = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -715,6 +777,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "shmro2late") == 0) return shared_made_exec_with_writable_other() == 42 ? 0 : 1;
     if (strcmp(mode, "shmcapdt") == 0 && argc > 2) return many_segments_then_one(atoi(argv[2]));
     if (strcmp(mode, "shmheld") == 0 && argc > 2) return many_attached_then_exec_and_writable(atoi(argv[2]));
+    if (strcmp(mode, "shmrev0") == 0) return shared_exec_then_writable_in_new_namespace();
+    if (strcmp(mode, "wlate") == 0) return writable_again_by_mprotect();
+    if (strcmp(mode, "capro") == 0 && argc > 2) return many_segments_then_read_only(atoi(argv[2]));
     if (strcmp(mode, "execold") == 0) return exec_old();
     if (strcmp(mode, "execnew") == 0) return read_only_at(HINT);
     if (strcmp(mode, "shrinktail") == 0) return shrink_tail();
