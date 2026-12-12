@@ -1846,3 +1846,48 @@ fn a_name_target_fails_the_same_way_with_and_without_the_index() {
     assert_eq!(summary[0], summary[1]);
     assert_eq!(summary[2], summary[1]);
 }
+
+/// A damaged name index is an error for a name target, as it is for every
+/// other reader of the index: it is not read around through the function
+/// summaries. The page of `nav_function_name` is overwritten, so only the
+/// lookup by name can see the damage.
+#[test]
+fn a_damaged_name_index_is_an_error_for_a_name_target() {
+    let project = loops();
+    let built = project.text(Mode::Default, "index", &[]);
+    assert_eq!(built.code, Some(0), "{built:?}");
+    let index = project.dir.join("nav.db");
+    for side in ["nav.db-wal", "nav.db-shm"] {
+        let _ = std::fs::remove_file(project.dir.join(side));
+    }
+    let (page, page_size): (i64, i64) = {
+        let conn = rusqlite::Connection::open(&index).unwrap();
+        let page = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'nav_function_name'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let size = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        (page, size)
+    };
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&index).unwrap();
+        file.seek(SeekFrom::Start(((page - 1) * page_size) as u64))
+            .unwrap();
+        file.write_all(&vec![0xAA; page_size as usize]).unwrap();
+    }
+    for (command, rest) in [
+        ("query", ["--callers-of", "_leaf"]),
+        ("callgraph", ["--root", "_leaf"]),
+    ] {
+        let failed = project.text(Mode::Default, command, &rest);
+        assert_eq!(failed.code, Some(1), "{command}: {failed:?}");
+        assert!(failed.stderr.contains("store_error"), "{command}: {failed:?}");
+        assert!(failed.stdout.is_empty(), "{command}: {failed:?}");
+    }
+}
