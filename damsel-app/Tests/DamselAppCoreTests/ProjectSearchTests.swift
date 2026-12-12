@@ -228,7 +228,7 @@ final class ProjectSearchTests: XCTestCase {
     }
 
     func testNavigatorHasASearchChoice() {
-        XCTAssertEqual(ProjectNavigator.allCases.map(\.title), ["Functions", "Strings", "Search", "Coverage"])
+        XCTAssertEqual(ProjectNavigator.allCases.map(\.title), ["Functions", "Strings", "Search", "Coverage", "Bytes"])
         XCTAssertEqual(ProjectNavigator.search.rawValue, "search")
     }
 
