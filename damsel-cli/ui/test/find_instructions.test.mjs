@@ -297,3 +297,86 @@ test("find_instructions_hint_says_how_immediates_and_operands_are_written", asyn
   assert.match(FIND_INSTRUCTIONS_HINT, /#0x/);
   assert.match(FIND_INSTRUCTIONS_HINT, /\*/);
 });
+
+test("find_instructions_a_page_that_goes_on_leaves_the_live_status_alone", async () => {
+  const { findInstructionsAfterPage, findInstructionsLine, findInstructionsSearching } = await loadApp();
+  const sections = [{ name: ".text", address: "0x1000", size: "0x100000", executable: true }];
+  const box = {
+    loading: true,
+    query: { q: "svc", section: "" },
+    rows: [],
+    next: null,
+    complete: false,
+    stopped: "budget",
+    message: "",
+    wanted: 100,
+    continuations: 0,
+  };
+  // The live region as the render writes it: only a change is a write.
+  let written = 0;
+  let status = "";
+  const render = () => {
+    const line = findInstructionsLine(box, sections);
+    if (line !== status) {
+      status = line;
+      written += 1;
+    }
+  };
+  render();
+  assert.equal(status, findInstructionsSearching());
+  const writesAtStart = written;
+  for (let page = 1; page <= 16; page += 1) {
+    const step = findInstructionsAfterPage(box, {
+      matches: [],
+      next: `0x${(0x1000 + page * 0x1000).toString(16)}`,
+      complete: false,
+      stopped: "budget",
+    }, true);
+    Object.assign(box, step.box);
+    render();
+    assert.equal(step.continues, true);
+    assert.equal(box.loading, true, "the search is still on its way between its requests");
+  }
+  assert.equal(written, writesAtStart, "no write to the live region between requests");
+  // The end of the search is the one more write.
+  const last = findInstructionsAfterPage(box, { matches: [], next: null, complete: true, stopped: null }, true);
+  Object.assign(box, last.box);
+  render();
+  assert.equal(last.continues, false);
+  assert.equal(box.loading, false);
+  assert.equal(written, writesAtStart + 1);
+  assert.equal(status, "No instruction found.");
+});
+
+test("find_instructions_a_page_rests_when_the_search_does_not_go_on", async () => {
+  const { findInstructionsAfterPage, FIND_INSTRUCTIONS_MAX_CONTINUATIONS, FIND_INSTRUCTIONS_PAGE } =
+    await loadApp();
+  const box = { rows: [], wanted: FIND_INSTRUCTIONS_PAGE, continuations: 0, loading: true };
+  const budget = { matches: [], next: "0x2000", complete: false, stopped: "budget" };
+  assert.equal(findInstructionsAfterPage(box, budget, true).continues, true);
+  // The panel was closed: nothing goes on.
+  const closed = findInstructionsAfterPage(box, budget, false);
+  assert.equal(closed.continues, false);
+  assert.equal(closed.box.loading, false);
+  // The cap of requests by itself.
+  const capped = findInstructionsAfterPage(
+    { ...box, continuations: FIND_INSTRUCTIONS_MAX_CONTINUATIONS },
+    budget,
+    true,
+  );
+  assert.equal(capped.continues, false);
+  assert.equal(capped.box.loading, false);
+  // A full page rests at the limit.
+  const full = findInstructionsAfterPage(
+    box,
+    {
+      matches: Array.from({ length: FIND_INSTRUCTIONS_PAGE }, (_, i) => ({ address: `0x${i + 1}` })),
+      next: "0x3000",
+      complete: false,
+      stopped: "limit",
+    },
+    true,
+  );
+  assert.equal(full.continues, false);
+  assert.equal(full.box.rows.length, FIND_INSTRUCTIONS_PAGE);
+});
