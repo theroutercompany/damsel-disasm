@@ -129,6 +129,11 @@ fn image_imports(image: &ServedImage) -> Vec<ImportRow> {
     }
 }
 
+/// How many imports the image has: the `total` of the imports route.
+pub(super) fn import_count(image: &ServedImage) -> usize {
+    image_imports(image).len()
+}
+
 /// The rows whose name contains `needle` (any case; all rows for an empty
 /// one), by name and then by address.
 fn filtered_sorted(mut rows: Vec<ImportRow>, needle: &str) -> Vec<ImportRow> {

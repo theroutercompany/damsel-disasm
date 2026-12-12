@@ -3,7 +3,7 @@
 
 use damsel_core::{
     Annotation, Architecture, ControlFlowClass, DecodeError, DecodedInstruction,
-    DisassemblyLimit, DisassemblyOptions, Reference,
+    DisassemblyLimit, DisassemblyOptions, ImportBindingSource, Reference, StubKind,
 };
 
 /// A loaded ELF64 image. Owns its bytes (mirroring `BinaryImage`) so
@@ -26,6 +26,12 @@ pub struct ElfImage {
     /// Object file: no relocation was applied at all (see
     /// `object_file`), so every instruction holds the file's fields.
     pub(crate) unrelocated: bool,
+    /// The dynamic section binds every slot at load (`-z now`).
+    pub(crate) bind_now: bool,
+    /// The named PLT entries, found on first use (`crate::plt`).
+    pub(crate) plt: std::sync::Arc<std::sync::OnceLock<Vec<crate::plt::PltEntry>>>,
+    /// Bytes of PLT code decoded by the scan so far (`crate::plt`).
+    pub(crate) plt_decoded: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// ELF class/machine identity summary.
     pub architecture: Architecture,
     /// `ET_EXEC` (static-position) or `ET_DYN` (PIE / shared object).
@@ -201,9 +207,51 @@ impl ElfImage {
             .map(|(field, _)| *field)
     }
 
+    /// How many bytes of PLT code the name scan has decoded so far: none
+    /// before the first name lookup, and no more after later ones (the
+    /// scan is cached). For tests of the scan's bounds.
+    #[doc(hidden)]
+    pub fn plt_decoded_bytes(&self) -> u64 {
+        self.plt_decoded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The names of the places that direct calls and branches go to; see
     /// [`ElfTargetNames`].
     pub fn target_names(&self) -> ElfTargetNames<'_> {
+        let plt = self.plt_entries();
+        let mut stubs: Vec<ElfStub> = plt
+            .iter()
+            .map(|entry| ElfStub {
+                address: entry.address,
+                name: entry.name.clone(),
+                section: Some(entry.section.clone()),
+                pointer: Some((
+                    entry.slot,
+                    self.sections
+                        .iter()
+                        .find(|s| {
+                            s.allocated
+                                && entry.slot >= s.address
+                                && entry.slot - s.address < s.size
+                        })
+                        .map(|s| s.name.clone()),
+                )),
+                kind: if entry.lazy && !self.bind_now {
+                    StubKind::Lazy
+                } else {
+                    StubKind::NonLazy
+                },
+            })
+            .chain(self.externals.iter().map(|external| ElfStub {
+                address: external.address,
+                name: external.name.clone(),
+                section: None,
+                pointer: None,
+                kind: StubKind::NonLazy,
+            }))
+            .collect();
+        stubs.sort_by_key(|stub| stub.address);
+        stubs.dedup_by_key(|stub| stub.address);
         let mut by_address: Vec<(u64, &str)> = self
             .symbols
             .iter()
@@ -219,7 +267,7 @@ impl ElfImage {
         // in table order stays.
         by_address.sort_by_key(|(address, _)| *address);
         by_address.dedup_by_key(|(address, _)| *address);
-        ElfTargetNames { by_address }
+        ElfTargetNames { by_address, stubs }
     }
 
     /// Control-flow class of a lower-case mnemonic from [`Self::decode`].
@@ -288,11 +336,32 @@ impl ElfImage {
 pub struct ElfTargetNames<'a> {
     /// Sorted by address; one name per address.
     by_address: Vec<(u64, &'a str)>,
+    /// The imports that calls reach through the PLT or an object file's
+    /// external slot; sorted by address.
+    stubs: Vec<ElfStub>,
+}
+
+/// An import's place that calls go to: a PLT entry of a linked image, or
+/// the external slot of an object file.
+#[derive(Debug, Clone)]
+struct ElfStub {
+    address: u64,
+    name: String,
+    /// The section of a PLT entry.
+    section: Option<String>,
+    /// The GOT slot of a PLT entry and its section.
+    pointer: Option<(u64, Option<String>)>,
+    kind: StubKind,
 }
 
 impl ElfTargetNames<'_> {
     /// The name of the function or external at `address`.
     pub fn name_at(&self, address: u64) -> Option<&str> {
+        // An import's name comes first at its address, so that a stub
+        // reference and the target symbol of the same call agree.
+        if let Some(stub) = self.stub_at(address) {
+            return Some(&stub.name);
+        }
         let at = self
             .by_address
             .binary_search_by_key(&address, |(address, _)| *address)
@@ -300,9 +369,19 @@ impl ElfTargetNames<'_> {
         Some(self.by_address[at].1)
     }
 
+    fn stub_at(&self, address: u64) -> Option<&ElfStub> {
+        let at = self
+            .stubs
+            .binary_search_by_key(&address, |stub| stub.address)
+            .ok()?;
+        Some(&self.stubs[at])
+    }
+
     /// Give each instruction a target-symbol annotation for every call or
     /// branch target that has a name, as a Mach-O disassembly has: the
-    /// pseudocode names a callee from it.
+    /// pseudocode names a callee from it. A target that is an import (a
+    /// PLT entry, an object file's external) also gets a stub reference
+    /// with the import's name, as a call into a Mach-O stub has.
     pub fn annotate(&self, instructions: &mut [DecodedInstruction]) {
         for instruction in instructions {
             let targets: Vec<u64> = instruction
@@ -317,6 +396,23 @@ impl ElfTargetNames<'_> {
                 let Some(name) = self.name_at(target) else {
                     continue;
                 };
+                if let Some(stub) = self.stub_at(target) {
+                    let reference = Reference::Stub {
+                        stub_address: target,
+                        section: stub.section.clone(),
+                        pointer_section: stub.pointer.as_ref().and_then(|(_, s)| s.clone()),
+                        pointer_address: stub.pointer.as_ref().map(|(slot, _)| *slot),
+                        helper_address: None,
+                        binding_ordinal: None,
+                        stub_kind: stub.kind.clone(),
+                        dylib: None,
+                        name: Some(stub.name.clone()),
+                        source: ImportBindingSource::Stub,
+                    };
+                    if !instruction.references.contains(&reference) {
+                        instruction.references.push(reference);
+                    }
+                }
                 let annotation = Annotation::TargetSymbol {
                     address: target,
                     name: name.to_string(),

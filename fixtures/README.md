@@ -24,6 +24,9 @@ Fixture inventory (checked in under `fixtures/bin`):
 - `elf-object-x86_64.o`: x86_64 ELF relocatable object (ET_REL, `gcc -c`
   output, never linked) used for object-file layout and call relocations.
 - `elf-object-arm64.o`: the same source as an arm64 ELF relocatable object.
+- `elf-plt-x86_64`, `elf-plt-x86_64-ibt`, `elf-plt-aarch64`: dynamically
+  linked ELF64 PIE executables whose calls go through a PLT (lazy `.plt`;
+  `.plt` plus `.plt.sec` with IBT), used for PLT import names.
 - `dynamic-lookup-classic`, `dynamic-lookup-chained`: arm64 Mach-O linked
   with `-undefined dynamic_lookup`, so their undefined symbols carry the
   two-level library ordinal 0xfe (`DYNAMIC_LOOKUP_ORDINAL`); the first
@@ -96,6 +99,24 @@ Sources:
     1ubuntu1); no arm64 GCC cross compiler was at hand.
   Another compiler or version lays the code out differently, and the tests
   name exact addresses and bytes: rebuild only to change the fixture, and
+  update the tests and the manifest hashes with it.
+
+- `src/elf-plt.c` and `src/elf-plt-stub.c` build the three dynamically linked
+  ELF64 fixtures with a PLT (`elf-plt-x86_64`, `elf-plt-x86_64-ibt`,
+  `elf-plt-aarch64`). They are built on a Linux host from `fixtures/src`
+  with clang 18.1.3 and LLD 18.1.3 (Ubuntu 1ubuntu1), checked in as built,
+  and rebuilt by `fixtures/build-fixtures.sh --elf` with the commands below. `elf-plt-stub.c` is first linked into a throwaway shared object
+  `libstub.so` (the linker needs one to bind the imports `printf`, `puts`,
+  `abort` and `exit` to; it is not checked in), then, for each target:
+  - `clang --target=<arch>-linux-gnu -O1 -fno-builtin -fno-stack-protector
+    -fPIC -fno-ident -nostdlib -fuse-ld=lld -shared -Wl,--build-id=none
+    -Wl,-soname,libstub.so elf-plt-stub.c -o libstub.so`
+  - `clang --target=<arch>-linux-gnu -O1 -fno-builtin -fno-stack-protector
+    -fPIE -fno-ident -nostdlib -fuse-ld=lld -Wl,--build-id=none -pie
+    elf-plt.c libstub.so -o ../bin/elf-plt-<arch>`, with
+    `-fcf-protection=full` added for `elf-plt-x86_64-ibt` (an IBT PLT:
+    `.plt` plus `.plt.sec`).
+  The tests name exact addresses: rebuild only to change the fixture, and
   update the tests and the manifest hashes with it.
 
 Script usage:

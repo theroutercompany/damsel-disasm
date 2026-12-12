@@ -337,6 +337,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     .unwrap_or_default();
     // The segment list reads the table through `object`, which resolves
     // an extended header count (PN_XNUM) and a missing table (e_phoff 0).
+    let bind_now = crate::walker::dynamic_binds_now(bytes.as_slice(), &raw_segments);
     let table: Vec<crate::walker::RawSegment> = header
         .program_headers(endian, bytes.as_slice())
         .map_err(|e| ElfError::Malformed(e.to_string()))?
@@ -358,6 +359,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         &dynsym_by_index,
         &mut problems,
     );
+    if !relocatable && let Some(note) = crate::plt::ceiling_problem(&relocations, &sections) {
+        problems.push(note);
+    }
 
     // Build-id: section notes first, PT_NOTE fallback (object skips
     // segment notes when sections exist).
@@ -403,6 +407,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         relocated,
         unapplied,
         unrelocated,
+        bind_now,
+        plt: Default::default(),
+        plt_decoded: Default::default(),
         is_relocatable: relocatable,
         externals,
         architecture,
@@ -496,6 +503,9 @@ fn build_segment_only(
         relocated: None,
         unapplied: Vec::new(),
         unrelocated: false,
+        bind_now: crate::walker::dynamic_binds_now(bytes, &raw),
+        plt: Default::default(),
+        plt_decoded: Default::default(),
         is_relocatable: header.e_type(endian) == object::elf::ET_REL,
         externals: Vec::new(),
         architecture,
