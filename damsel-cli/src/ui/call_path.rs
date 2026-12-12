@@ -250,9 +250,9 @@ fn constructors(image: &ServedImage) -> Vec<u64> {
                 .map(|slot| {
                     let at = section.address.wrapping_add(slot as u64 * 8);
                     relative.get(&at).copied().unwrap_or_else(|| {
-                        bytes
-                            .get(slot * 8..slot * 8 + 8)
-                            .map_or(0, |word| u64::from_le_bytes(word.try_into().expect("8 bytes")))
+                        bytes.get(slot * 8..slot * 8 + 8).map_or(0, |word| {
+                            u64::from_le_bytes(word.try_into().expect("8 bytes"))
+                        })
                     })
                 })
                 .collect::<Vec<_>>()
