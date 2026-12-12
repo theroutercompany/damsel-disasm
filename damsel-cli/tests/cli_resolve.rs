@@ -846,6 +846,7 @@ fn at_reports_location() {
             "offset": "0x0",
             "encoding": "utf8",
             "len": 17,
+            "byte_len": 17,
             "class": null,
             "value": "hello from damsel",
         })
@@ -1086,12 +1087,12 @@ fn inspect_report() {
     assert_eq!(
         main["strings"]["items"],
         json!([
-            { "address": "0x1000005d0", "encoding": "utf8", "len": 6, "class": null,
+            { "address": "0x1000005d0", "encoding": "utf8", "len": 6, "byte_len": 6, "class": null,
               "value": "damsel" },
             // A string with a newline in it is a string a reader wants.
-            { "address": "0x1000005d7", "encoding": "utf8", "len": 11, "class": "format",
+            { "address": "0x1000005d7", "encoding": "utf8", "len": 11, "byte_len": 11, "class": "format",
               "value": "stderr: %s\n" },
-            { "address": "0x1000005e3", "encoding": "utf8", "len": 17, "class": null,
+            { "address": "0x1000005e3", "encoding": "utf8", "len": 17, "byte_len": 17, "class": null,
               "value": "hello, damsel (6)" },
         ])
     );
@@ -1152,7 +1153,7 @@ fn inspect_report() {
         // No binary: the strings have no value.
         assert_eq!(
             capped["strings"]["items"][0],
-            json!({ "address": "0x8000", "encoding": "utf8", "len": 5, "class": null,
+            json!({ "address": "0x8000", "encoding": "utf8", "len": 5, "byte_len": 5, "class": null,
                     "value": null })
         );
         let all = run(&[

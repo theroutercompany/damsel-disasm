@@ -613,8 +613,14 @@ fn print_pseudocode_text(
 ) {
     if addresses {
         let column = |line: &damsel_decomp::PseudocodeLine| {
-            line.source_addresses
-                .last()
+            // The fold line names its instructions in address order; the
+            // first is the prologue, the place the function starts.
+            let address = if line.kind == "elided" {
+                line.source_addresses.first()
+            } else {
+                line.source_addresses.last()
+            };
+            address
                 .map(|address| format!("{address:#x}"))
                 .unwrap_or_default()
         };

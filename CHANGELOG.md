@@ -10,6 +10,26 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- `decompile` folds the exact prologue and epilogue boilerplate into one
+  line under the signature, `// elided: <reasons> (<N> instructions)`: the
+  save and restore of callee-saved registers (arm64 `x19` to `x30`; x86_64
+  `rbx`, `rbp`, `r12` to `r15`), the `sp` adjustments around them (`stp ...,
+  [sp, #-N]!`, `sub sp, sp, #N`, `push`, `pop`, `leave`) and the frame
+  pointer setup. A pair folds only when it is exact: the register is not
+  read or written before its save, every return restores it from the same
+  slot, and nothing else reads or writes that slot (a read through a copy
+  of `sp` counts); otherwise the lines stay. The `sp` adjustments fold only
+  when every visible line that names `sp` sees the same `sp`; the frame
+  pointer setup stays (`fp = (sp + 0x10);`) while a visible line names the
+  frame pointer. The rule for the addresses: a folded instruction's address
+  is on the fold line (its `source_addresses`, kind `elided`) and in the
+  `elided` array with its real mnemonic and a reason (`callee-saved
+  register save`, `callee-saved register restore`, `stack frame setup`,
+  `stack frame teardown`, `frame pointer setup`), and never on a body line.
+  `<N>` counts the instructions the fold line names, which are the `elided`
+  entries with those reasons; pointer authentication and other entries
+  without a line are in `elided` but not in `<N>`. `--addresses` shows the
+  first folded address on the fold line.
 - ELF: the PLT entries of a linked x86_64 or aarch64 image are named from
   their imports. Each entry (`.plt`, `.plt.sec`, `.plt.got`) is matched to
   the dynamic relocation (`JUMP_SLOT`, `GLOB_DAT`) of the GOT slot its code
@@ -488,6 +508,17 @@ GitHub prerelease conventions:
   the call graph, `resolve`, `at`, `inspect`, `explain` and `summary`
   honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
   never read the facts when the index is unusable and do not take `off`.
+
+- Every command that builds or reads the navigation index now checks, before
+  it returns, that the project store it read is still there. A project that
+  is deleted (or emptied) while a command runs makes the command fail with
+  `project_not_found` and leaves no `nav.db` behind, instead of exiting 0 with
+  an index for a project that no longer exists (#398). The project store is
+  opened without creating it, and a path that is not a plain file (a `file:`
+  name, a trailing slash, a directory) is refused (#399). A refresh also
+  takes the transient `nav.db-shm` sizes SQLite itself leaves (3 bytes, or a
+  multiple of 4096), and `StoreError::ProjectNotFound` now displays its
+  message as it is.
 - Mach-O: an image whose undefined symbols use the special two-level
   library ordinals (`-undefined dynamic_lookup`, a bundle linked with
   `-bundle_loader`, or ordinal 0) now loads. Its imports name the library

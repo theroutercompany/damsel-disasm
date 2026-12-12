@@ -8,8 +8,8 @@
 //! leaves that text out.
 
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, ProjectImageSource, analyzer_version, load_project_image,
-    map_store_error, project_image_source, project_json, resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
+    project_image_source, project_json, resolve_project_dir, string_byte_len,
 };
 use super::demangle::display_name;
 use super::listing_source::{IndexMode, index_error};
@@ -71,14 +71,20 @@ pub(crate) struct InspectArgs {
 
 pub(crate) fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError> {
     let project_dir = resolve_project_dir(project)?;
+    let store = open_in(&project_dir)?;
+    Ok((project_dir, store))
+}
+
+/// The store of the project in `project_dir`, as [`resolve_project_dir`]
+/// named it.
+pub(crate) fn open_in(project_dir: &Path) -> Result<StoreHandle, CliRunError> {
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
-    let store = damsel_project::open_store(
+    damsel_project::open_store(
         &project_dir.join("project.db"),
         damsel_project::Create::Existing,
         &meta_for_open,
     )
-    .map_err(map_store_error)?;
-    Ok((project_dir, store))
+    .map_err(map_store_error)
 }
 
 /// The typed error of a failed resolution. `function` is true where the
@@ -273,37 +279,15 @@ pub(crate) fn handle_resolve(
     Ok(())
 }
 
-/// The bytes of the analyzed binary, for the text of strings. A binary
-/// that is missing or cannot be loaded gives no text.
-struct TargetBytes {
-    elf: Option<damsel_elf::ElfImage>,
-    macho: Option<damsel_core::BinaryImage>,
-}
-
-impl TargetBytes {
-    fn load(project_dir: &Path) -> Self {
-        let elf = match project_image_source(project_dir) {
-            Ok(Some(ProjectImageSource::File(path))) => damsel_elf::load(path).ok(),
-            _ => None,
-        };
-        let macho = match elf {
-            Some(_) => None,
-            None => load_project_image(project_dir).ok(),
-        };
-        Self { elf, macho }
-    }
-
-    fn text(&self, string: &NavString) -> Option<String> {
-        let len = usize::try_from(string.len).ok()?.saturating_add(1);
-        self.macho
-            .as_ref()
-            .and_then(|image| image.read_c_string_at_address(string.address, len))
-            .or_else(|| {
-                self.elf
-                    .as_ref()
-                    .and_then(|image| damsel_elf::read_elf_c_string(image, string.address, len))
-            })
-    }
+/// The text of a string, read from the analyzed binary by the one reader
+/// of string values. A binary that is missing or cannot be loaded gives no
+/// text.
+fn string_text(values: &StringValues, string: &NavString) -> Option<String> {
+    values.text(
+        string.address,
+        &string.encoding,
+        usize::try_from(string.len).ok()?,
+    )
 }
 
 pub(crate) fn handle_at(
@@ -322,9 +306,12 @@ pub(crate) fn handle_at(
         ));
     };
     let string = resolver.string_at(address).map_err(map_store_error)?;
-    let value = string
-        .as_ref()
-        .and_then(|found| TargetBytes::load(&project_dir).text(&found.string));
+    let value = string.as_ref().and_then(|found| {
+        string_text(
+            &StringValues::new(project_image_source(&project_dir).ok().flatten(), true),
+            &found.string,
+        )
+    });
     let kind = match string {
         Some(_) => "string",
         None => resolved.kind.as_str(),
@@ -337,6 +324,7 @@ pub(crate) fn handle_at(
                 "offset": hex(*offset),
                 "encoding": string.encoding,
                 "len": string.len,
+                "byte_len": string_byte_len(&string.encoding, string.len),
                 "class": string.class,
                 "value": value,
             }),
@@ -515,8 +503,9 @@ pub(crate) fn handle_inspect(
 
     // The binary is read only when a string is about to be printed.
     let strings: Vec<&NavString> = neighbours.strings.iter().take(args.limit).collect();
-    let bytes = (!strings.is_empty()).then(|| TargetBytes::load(&project_dir));
-    let text = |string: &NavString| bytes.as_ref().and_then(|bytes| bytes.text(string));
+    let values = (!strings.is_empty())
+        .then(|| StringValues::new(project_image_source(&project_dir).ok().flatten(), true));
+    let text = |string: &NavString| values.as_ref().and_then(|values| string_text(values, string));
 
     if output_settings.format == output::OutputFormat::Json {
         let list = |total: usize, items: Vec<Value>| json!({ "total": total, "truncated": total > items.len(), "items": items });
@@ -550,6 +539,7 @@ pub(crate) fn handle_inspect(
                         "address": hex(string.address),
                         "encoding": string.encoding,
                         "len": string.len,
+                        "byte_len": string_byte_len(&string.encoding, string.len),
                         "class": string.class,
                         "value": text(string),
                     }))

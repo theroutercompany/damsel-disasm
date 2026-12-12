@@ -4,12 +4,12 @@
 //! the function that holds the address, cross references). Where the
 //! decoder does not know something, the output says nothing about it.
 
-use super::common::{CliRunError, map_store_error, project_json};
+use super::common::{CliRunError, IndexGuard, map_store_error, project_json, resolve_project_dir};
 use super::disasm::project::{FunctionNames, Target, apply_names, check_code, load_target};
 use super::disasm::{DisasmFlagArgs, execute_disassembly};
 use super::hexdump::hex_string;
 use super::listing_source::{IndexMode, open_index};
-use super::resolve::{open, resolve_error};
+use super::resolve::{open_in, resolve_error};
 use crate::output::{self, line_safe};
 use clap::Args;
 use damsel_core::{
@@ -505,8 +505,13 @@ pub(crate) fn handle_explain(
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let mode = IndexMode::from_env()?;
-    let (project_dir, store) = open(&args.project)?;
+    let project_dir = resolve_project_dir(&args.project)?;
+    // See `IndexGuard`: declared before the store and the resolver.
+    let mut guard = IndexGuard::new(&project_dir, &args.project);
+    let store = open_in(&project_dir)?;
+    guard.arm();
     let resolver = open_resolver(&store, mode)?;
+    guard.check()?;
     let resolved = resolver
         .resolve(&args.place, NameSpace::All)
         .map_err(|error| resolve_error(error, false, &args.place))?;

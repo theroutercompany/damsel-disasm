@@ -1,6 +1,7 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, StringValues, analyzer_version, map_store_error,
-    parse_address, project_image_source, project_json, resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, IndexGuard, StringValues, analyzer_version,
+    map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
+    string_byte_len,
 };
 use super::demangle::{display_from_index, display_name, display_names, report_listing_renders};
 use super::listing_source::{
@@ -113,6 +114,8 @@ pub(crate) fn handle_search(
     };
 
     let project_dir = resolve_project_dir(&project)?;
+    // See `IndexGuard`: declared before the store and the index source.
+    let mut guard = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -120,7 +123,9 @@ pub(crate) fn handle_search(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    guard.arm();
     let source = ListingSource::open(&store, mode)?;
+    guard.check()?;
 
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct Row {
@@ -337,6 +342,8 @@ pub(crate) fn handle_strings(
     let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
+    // See `IndexGuard`: declared before the store and the index source.
+    let mut guard = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -344,7 +351,9 @@ pub(crate) fn handle_strings(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    guard.arm();
     let listing = ListingSource::open(&store, mode)?;
+    guard.check()?;
     // With a filter on the values every row of the class is read; without,
     // only the page.
     let value_filters = name_filter.is_some() || min_len.is_some();
@@ -367,7 +376,7 @@ pub(crate) fn handle_strings(
         .into_iter()
         .filter_map(|row| {
             let (address, len) = (row.address, row.len);
-            let value = values.value(address, len);
+            let value = values.text(address, &row.encoding, len);
             if let Some(min) = min_len {
                 let chars = value.as_deref().map(|v| v.chars().count()).unwrap_or(len);
                 if chars < min {
@@ -403,7 +412,10 @@ pub(crate) fn handle_strings(
                 serde_json::json!({
                     "address": format!("{:#x}", row.address),
                     "encoding": row.encoding,
+                    // `bytes` is the recorded length: bytes for utf8, 16-bit
+                    // units for utf16le. `byte_len` is always bytes.
                     "bytes": row.len,
+                    "byte_len": string_byte_len(&row.encoding, row.len as u64),
                     "class": row.class,
                     "value": value,
                 })
@@ -472,6 +484,8 @@ pub(crate) fn handle_xrefs(
     }
     let mode = IndexMode::from_env()?;
     let project_dir = resolve_project_dir(&project)?;
+    // See `IndexGuard`: declared before the store and the index source.
+    let mut guard = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -479,8 +493,11 @@ pub(crate) fn handle_xrefs(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    guard.arm();
 
-    let page = ListingSource::open(&store, mode)?.xrefs(&XrefQuery {
+    let source = ListingSource::open(&store, mode)?;
+    guard.check()?;
+    let page = source.xrefs(&XrefQuery {
         to,
         from,
         keep: keep_kinds.as_deref(),
@@ -568,6 +585,8 @@ pub(crate) fn handle_functions(
     let mode = IndexMode::from_env()?;
 
     let project_dir = resolve_project_dir(&project)?;
+    // See `IndexGuard`: declared before the store and the index source.
+    let mut guard = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -575,7 +594,10 @@ pub(crate) fn handle_functions(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
-    let page = ListingSource::open(&store, mode)?.functions(&FunctionQuery {
+    guard.arm();
+    let source = ListingSource::open(&store, mode)?;
+    guard.check()?;
+    let page = source.functions(&FunctionQuery {
         filter: matcher.as_ref(),
         literal,
         limit,

@@ -13,8 +13,8 @@
 //! when the facts are chosen.
 
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
-    resolve_project_dir, resolve_query_target,
+    AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
+    project_json, resolve_project_dir, resolve_query_target,
 };
 use super::listing_source::{IndexMode, index_error, open_index};
 use crate::output;
@@ -455,6 +455,8 @@ pub(crate) fn handle_callgraph(
     let (depth, max_nodes) = check_bounds(args.depth, args.max_nodes, 2, false)?;
     let mode = IndexMode::from_env()?;
     let project_dir = resolve_project_dir(&args.project)?;
+    // See `IndexGuard`: declared before the store.
+    let mut guard = IndexGuard::new(&project_dir, &args.project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -462,8 +464,10 @@ pub(crate) fn handle_callgraph(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    guard.arm();
     let root = resolve_query_target(&store, &args.root)?;
     let found = neighbourhood(&store, mode, root, args.direction, depth, max_nodes)?;
+    guard.check()?;
     let edges = found.edges(args.direction);
 
     if args.dot {

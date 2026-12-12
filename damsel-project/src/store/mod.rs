@@ -27,7 +27,7 @@ pub enum StoreError {
     },
     #[error("source id {0} not found")]
     SourceNotFound(i64),
-    #[error("project {0} not found")]
+    #[error("{0}")]
     ProjectNotFound(String),
     /// The navigation index could not be brought up to date for a
     /// reader, and the reader does not answer from the facts instead.
