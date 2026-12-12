@@ -475,6 +475,16 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Commands and web UI routes no longer answer from a scan of the project
+  facts when the navigation index (`nav.db`) is missing, stale or damaged.
+  They build the index first and answer from it, or fail with an error
+  that names the index (the web UI answers 503 `index_busy` while another
+  process builds it). The scan could give other answers than the index
+  (a call graph `fn=` name held only by a second source was not found,
+  cross-references were listed twice, a string at an address was the
+  other source's) and used about 2.5 GB instead of 0.7 GB on a large
+  project. `DAMSEL_NAV_INDEX=auto` (the default) no longer falls back to
+  the facts; `DAMSEL_NAV_INDEX=off` is the explicit way to read them.
 - Mach-O: an image whose undefined symbols use the special two-level
   library ordinals (`-undefined dynamic_lookup`, a bundle linked with
   `-bundle_loader`, or ordinal 0) now loads. Its imports name the library

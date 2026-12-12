@@ -29,6 +29,10 @@ pub enum StoreError {
     SourceNotFound(i64),
     #[error("project {0} not found")]
     ProjectNotFound(String),
+    /// The navigation index could not be brought up to date for a
+    /// reader, and the reader does not answer from the facts instead.
+    #[error("{0}")]
+    IndexNotReady(String),
     #[error("store already exists: {0}")]
     AlreadyExists(PathBuf),
 }

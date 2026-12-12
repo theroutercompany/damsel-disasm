@@ -173,9 +173,8 @@ fn deduped(summaries: &[FunctionSummary]) -> Vec<&FunctionSummary> {
 
 /// Every lookup, asked for every interesting address and name, against
 /// the same rule read straight from the summaries.
-fn check(store: &StoreHandle, indexed: bool) -> usize {
+fn check(store: &StoreHandle) -> usize {
     let lookup = FunctionLookup::open(store).unwrap();
-    assert_eq!(lookup.is_indexed(), indexed);
     let summaries = function_summaries(store).unwrap();
     let unique = deduped(&summaries);
     let mut asked = 0;
@@ -327,23 +326,24 @@ fn the_facts_and_the_index_answer_what_the_summaries_do() {
     );
     assert_eq!(name_at(0x1200, 1), Some((None, None)));
 
-    // Without an index the facts answer, and no index is made.
+    // Without an index the lookup builds it, and the index answers.
     assert_eq!(
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Missing)
     );
-    assert!(check(&store, false) > 100);
-    assert!(!nav_file.exists());
+    assert!(check(&store) > 100);
+    assert!(nav_file.exists());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
 
     // With one, the index answers.
     drop(nav::rebuild(&store).unwrap());
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 100);
+    assert!(check(&store) > 100);
 
     // A rename patches the index; the lookups follow it.
     rename(&mut store, 0x1000, "Renamed_Later");
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 100);
+    assert!(check(&store) > 100);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("Renamed_Later").unwrap(), Some(0x1000));
     assert_eq!(lookup.first_named("_alpha").unwrap(), None);
@@ -353,8 +353,8 @@ fn the_facts_and_the_index_answer_what_the_summaries_do() {
     );
     drop(lookup);
 
-    // A change the index has not seen makes it stale: the facts answer
-    // again, with the new function in them.
+    // A change the index has not seen makes it stale: the next lookup
+    // builds it again, with the new function in it.
     // A new source is an event the index does not hold.
     let three = store
         .add_source(SourceRecord {
@@ -371,7 +371,8 @@ fn the_facts_and_the_index_answer_what_the_summaries_do() {
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Stale)
     );
-    assert!(check(&store, false) > 100);
+    assert!(check(&store) > 100);
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("_new").unwrap(), Some(0x2000));
 }
@@ -385,7 +386,6 @@ fn the_rules_hold_on_the_fixture() {
             drop(nav::rebuild(&store).unwrap());
         }
         let lookup = FunctionLookup::open(&store).unwrap();
-        assert_eq!(lookup.is_indexed(), indexed);
 
         // The first function in (address, source) order with the name,
         // whichever source it is in.
@@ -451,7 +451,6 @@ fn symbol_names_answer_the_same_from_the_facts_and_the_index() {
             drop(nav::rebuild(&store).unwrap());
         }
         let lookup = FunctionLookup::open(&store).unwrap();
-        assert_eq!(lookup.is_indexed(), indexed);
         let symbol = |name: &str| lookup.symbol_named_addresses(name).unwrap();
         let current = |name: &str| lookup.named_addresses(name).unwrap();
 
@@ -486,7 +485,6 @@ fn a_name_nobody_has_does_not_read_the_summaries_from_a_fresh_index() {
     let store = project(dir.path());
     drop(nav::rebuild(&store).unwrap());
     let lookup = FunctionLookup::open(&store).unwrap();
-    assert!(lookup.is_indexed());
     assert!(!lookup.loaded_summaries());
     for name in ["_nothing", "_orig", "_clash", "_multi_a", "_dup"] {
         lookup.named_addresses(name).unwrap();
@@ -496,13 +494,14 @@ fn a_name_nobody_has_does_not_read_the_summaries_from_a_fresh_index() {
     lookup.at_or_before(0x1900).unwrap();
     assert!(!lookup.loaded_summaries());
 
-    // Without an index a miss reads them, once.
+    // Without an index the lookup builds it, and a miss reads no summaries.
     let dir = tempfile::tempdir().unwrap();
     let store = project(dir.path());
+    assert!(nav::open_fresh(&store).unwrap().is_err());
     let lookup = FunctionLookup::open(&store).unwrap();
-    assert!(!lookup.is_indexed());
     lookup.symbol_named_addresses("_nothing").unwrap();
-    assert!(lookup.loaded_summaries());
+    assert!(!lookup.loaded_summaries());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
 }
 
 fn rename_key(store: &mut StoreHandle, key: &str, name: &str) {
@@ -523,19 +522,19 @@ fn check_in_every_state(
     mut store: StoreHandle,
     change: impl FnOnce(&mut StoreHandle),
 ) -> StoreHandle {
-    assert!(check(&store, false) > 20);
+    assert!(check(&store) > 20);
     drop(nav::rebuild(&store).unwrap());
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 20);
+    assert!(check(&store) > 20);
     change(&mut store);
     assert!(
         nav::open_fresh(&store).unwrap().is_ok(),
         "the change patches the index"
     );
-    assert!(check(&store, true) > 20);
+    assert!(check(&store) > 20);
     // And the facts of the changed state, with no index.
     std::fs::remove_file(dir.join("p.damsel").join(nav::NAV_FILE)).unwrap();
-    assert!(check(&store, false) > 20);
+    assert!(check(&store) > 20);
     store
 }
 
@@ -587,7 +586,7 @@ fn addresses_under_another_spelling_answer_what_the_summaries_do() {
             .other_spellings()
             .unwrap()
     );
-    assert!(check(&store, true) > 50);
+    assert!(check(&store) > 50);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(
         lookup.symbol_named_addresses("_usual").unwrap(),
@@ -602,7 +601,7 @@ fn addresses_under_another_spelling_answer_what_the_summaries_do() {
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Stale)
     );
-    assert!(check(&store, false) > 50);
+    assert!(check(&store) > 50);
     drop(nav::rebuild(&store).unwrap());
     assert!(
         nav::open_fresh(&store)
@@ -611,7 +610,7 @@ fn addresses_under_another_spelling_answer_what_the_summaries_do() {
             .other_spellings()
             .unwrap()
     );
-    assert!(check(&store, true) > 50);
+    assert!(check(&store) > 50);
 }
 
 #[test]
@@ -671,9 +670,8 @@ fn entries_named_stops_at_the_limit_on_both_paths() {
     }
     store.commit_batch().unwrap();
     let limits = [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 130, 200];
-    let ask = |store: &StoreHandle, indexed: bool| {
+    let ask = |store: &StoreHandle| {
         let lookup = FunctionLookup::open(store).unwrap();
-        assert_eq!(lookup.is_indexed(), indexed);
         let mut answers = Vec::new();
         for name in ["_many", "_few", "_aaa", "_nothing"] {
             for limit in limits {
@@ -684,10 +682,10 @@ fn entries_named_stops_at_the_limit_on_both_paths() {
         }
         answers
     };
-    let facts = ask(&store, false);
+    let facts = ask(&store);
     drop(nav::rebuild(&store).unwrap());
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    let indexed = ask(&store, true);
+    let indexed = ask(&store);
     assert_eq!(indexed, facts);
     for limit in limits {
         let expected = limit.min(COUNT as usize);
@@ -716,7 +714,6 @@ fn functions_at_the_ends_of_the_address_space() {
         rename(store, 0x100, "_middle_renamed");
     });
     let lookup = FunctionLookup::open(&store).unwrap();
-    assert!(!lookup.is_indexed());
     assert_eq!(lookup.at_or_before(0).unwrap().unwrap().address, 0);
     assert_eq!(lookup.first_named("_zero_renamed").unwrap(), Some(0));
     assert_eq!(lookup.symbol_named_addresses("_zero").unwrap(), vec![0]);
@@ -733,11 +730,11 @@ fn undo_and_remove_of_a_rename_patch_the_index() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = project(dir.path());
     drop(nav::rebuild(&store).unwrap());
-    assert!(check(&store, true) > 100);
+    assert!(check(&store) > 100);
 
     // A rename, then its undo.
     rename(&mut store, 0x1000, "Renamed_Later");
-    assert!(check(&store, true) > 100);
+    assert!(check(&store) > 100);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("Renamed_Later").unwrap(), Some(0x1000));
     drop(lookup);
@@ -746,7 +743,7 @@ fn undo_and_remove_of_a_rename_patch_the_index() {
         .unwrap();
     assert_eq!(undone.value, "Renamed_Later");
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 100);
+    assert!(check(&store) > 100);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.first_named("Renamed_Later").unwrap(), None);
     assert_eq!(lookup.first_named("_alpha").unwrap(), Some(0x1000));
@@ -765,7 +762,7 @@ fn undo_and_remove_of_a_rename_patch_the_index() {
         .unwrap()
     );
     assert!(nav::open_fresh(&store).unwrap().is_ok());
-    assert!(check(&store, true) > 100);
+    assert!(check(&store) > 100);
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(lookup.named_addresses("_orig").unwrap(), vec![0x1600]);
     assert_eq!(
@@ -780,7 +777,7 @@ fn undo_and_remove_of_a_rename_patch_the_index() {
         .is_some()
     {
         assert!(nav::open_fresh(&store).unwrap().is_ok());
-        assert!(check(&store, true) > 100);
+        assert!(check(&store) > 100);
     }
     let lookup = FunctionLookup::open(&store).unwrap();
     assert_eq!(
@@ -1105,7 +1102,6 @@ fn window_project(dir: &Path) -> StoreHandle {
 /// against what the whole facts give.
 fn check_window(store: &StoreHandle, indexed: bool) -> usize {
     let lookup = FunctionLookup::open(store).unwrap();
-    assert_eq!(lookup.is_indexed(), indexed);
     let whole = whole(store);
     let mut addresses = vec![
         0,
@@ -1294,7 +1290,6 @@ fn window_questions_hold_with_addresses_under_another_spelling() {
     drop(fresh);
     // The facts are read: the index cannot answer for another spelling.
     let lookup = FunctionLookup::open(&store).unwrap();
-    assert!(lookup.is_indexed());
     drop(lookup);
     assert!(check_window_with_summaries(&store) > 40);
 }
@@ -1302,7 +1297,6 @@ fn window_questions_hold_with_addresses_under_another_spelling() {
 /// `check_window` for a project whose index defers to the facts.
 fn check_window_with_summaries(store: &StoreHandle) -> usize {
     let lookup = FunctionLookup::open(store).unwrap();
-    assert!(lookup.is_indexed());
     let whole = whole(store);
     let mut asked = 0;
     for address in [
@@ -1356,104 +1350,19 @@ fn a_project_without_tag_annotations_reads_no_annotation_facts() {
             drop(nav::rebuild(&store).unwrap());
         }
         let lookup = FunctionLookup::open(&store).unwrap();
-        assert_eq!(lookup.is_indexed(), indexed);
         // The fixture has renames only.
         assert_eq!(lookup.tag_annotations().unwrap(), Vec::new());
-        assert_eq!(lookup.loaded_summaries(), !indexed);
+        assert!(!lookup.loaded_summaries());
     }
 }
 
-/// What every lookup answers, for the addresses and names of both
-/// fixtures, as one text to compare.
-fn every_answer(store: &StoreHandle) -> String {
-    use std::fmt::Write;
-    let lookup = FunctionLookup::open(store).unwrap();
-    let mut out = String::new();
-    let mut addresses = vec![0, 1, 0x10, 0x11, 0x800, HIGH, u64::MAX - 1, u64::MAX];
-    for base in [
-        0x1000u64, 0x1100, 0x1180, 0x1200, 0x1300, 0x1380, 0x1400, 0x1500, 0x1600, 0x1700, 0x1800,
-        0x1900, 0x1a00, 0x1b00, 0x1d00, 0x1e00,
-    ] {
-        addresses.extend([base - 1, base, base + 1]);
-    }
-    for &address in &addresses {
-        writeln!(out, "{address:#x}").unwrap();
-        writeln!(
-            out,
-            " at_or_before {:?}",
-            lookup.at_or_before(address).unwrap()
-        )
-        .unwrap();
-        writeln!(
-            out,
-            " next_named {:?}",
-            lookup.next_named_start_after(address).unwrap()
-        )
-        .unwrap();
-        writeln!(out, " exists {:?}", lookup.exists_at(address).unwrap()).unwrap();
-        writeln!(out, " entry {:?}", lookup.entry_at(address).unwrap()).unwrap();
-        writeln!(out, " next {:?}", lookup.next_start_after(address).unwrap()).unwrap();
-        writeln!(
-            out,
-            " containing {:?}",
-            lookup.containing_start(address).unwrap()
-        )
-        .unwrap();
-        writeln!(
-            out,
-            " extent {:?}",
-            lookup.seed_extent_end(address).unwrap()
-        )
-        .unwrap();
-    }
-    for name in [
-        "",
-        "_dup",
-        "_nothing",
-        "_first",
-        "_alpha",
-        "_gamma",
-        "_orig",
-        "_clash",
-        "_old_clash",
-        "_multi_a",
-        "_shared_one",
-        "_shared_renamed",
-        "Renamed_By_Hand",
-        "Renamed_Window",
-        "Named_Bound_Only",
-        "Named_Elsewhere",
-        "_widest",
-        "_twin",
-        "_low",
-        "_high",
-        "_tiny",
-        "_last",
-    ] {
-        writeln!(out, "{name:?}").unwrap();
-        writeln!(out, " first {:?}", lookup.first_named(name).unwrap()).unwrap();
-        writeln!(out, " named {:?}", lookup.named_addresses(name).unwrap()).unwrap();
-        writeln!(
-            out,
-            " symbol {:?}",
-            lookup.symbol_named_addresses(name).unwrap()
-        )
-        .unwrap();
-        writeln!(out, " entries {:?}", lookup.entries_named(name, 2).unwrap()).unwrap();
-    }
-    writeln!(out, "tags {:?}", lookup.tag_annotations().unwrap()).unwrap();
-    out
-}
-
-/// A fresh index that lost one of its tables answers every lookup as the
-/// project without an index does: the facts are read instead.
-fn damaged_index_answers_from_the_facts(table: &str) {
+/// A fresh index that lost one of its tables is an error for the lookups
+/// that need the table, not a reason to read the facts: no lookup reads the
+/// summaries, and the error is the lookup's.
+fn damaged_index_is_an_error_not_a_scan(table: &str) {
     for make in [project as fn(&Path) -> StoreHandle, window_project] {
         let dir = tempfile::tempdir().unwrap();
         let store = make(dir.path());
-        let expected = every_answer(&store);
-        assert!(expected.contains("tags"));
-
         drop(nav::rebuild(&store).unwrap());
         let index = dir.path().join("p.damsel").join(nav::NAV_FILE);
         let conn = rusqlite::Connection::open(&index).unwrap();
@@ -1462,34 +1371,32 @@ fn damaged_index_answers_from_the_facts(table: &str) {
 
         // The key still matches, so the index is taken at open.
         let lookup = FunctionLookup::open(&store).unwrap();
-        assert!(lookup.is_indexed());
-        drop(lookup);
-        assert_eq!(every_answer(&store), expected);
-
-        // One lookup that hits the damage settles on the facts for the
-        // rest of the route.
-        let lookup = FunctionLookup::open(&store).unwrap();
-        assert!(!lookup.loaded_summaries());
-        let _ = lookup.exists_at(0x10).unwrap();
-        let _ = lookup.tag_annotations().unwrap();
-        let _ = lookup.entry_at(0x1000).unwrap();
-        let _ = lookup.next_start_after(0x1000).unwrap();
-        assert!(!lookup.is_indexed(), "the damaged index is given up");
-        assert!(lookup.loaded_summaries());
+        let errors = [
+            lookup.exists_at(0x10).err(),
+            lookup.tag_annotations().err(),
+            lookup.entry_at(0x1000).err(),
+            lookup.next_start_after(0x1000).err(),
+            lookup.at_or_before(0x1000).err(),
+        ];
+        assert!(
+            errors.iter().any(Option::is_some),
+            "{table}: no lookup reported the damage"
+        );
+        assert!(!lookup.loaded_summaries(), "{table}: the facts were read");
     }
 }
 
 #[test]
-fn an_index_without_its_function_table_answers_from_the_facts() {
-    damaged_index_answers_from_the_facts("nav_function");
+fn an_index_without_its_function_table_is_an_error() {
+    damaged_index_is_an_error_not_a_scan("nav_function");
 }
 
 #[test]
-fn an_index_without_its_annotation_table_answers_from_the_facts() {
-    damaged_index_answers_from_the_facts("nav_annotation");
+fn an_index_without_its_annotation_table_is_an_error() {
+    damaged_index_is_an_error_not_a_scan("nav_annotation");
 }
 
 #[test]
-fn an_index_without_its_bound_start_table_answers_from_the_facts() {
-    damaged_index_answers_from_the_facts("nav_bound_start");
+fn an_index_without_its_bound_start_table_is_an_error() {
+    damaged_index_is_an_error_not_a_scan("nav_bound_start");
 }

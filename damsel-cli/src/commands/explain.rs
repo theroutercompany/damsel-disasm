@@ -486,9 +486,8 @@ fn recordings(
 }
 
 /// The resolver on the source `mode` picks, as the listings pick theirs:
-/// the navigation index, built first when it is missing or stale (`auto`
-/// reads the facts where that fails, `require` reports the failure), or the
-/// facts alone (`off`).
+/// the navigation index, built first when it is missing or stale (a failure
+/// is an error for `auto` and `require`), or the facts alone (`off`).
 fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, CliRunError> {
     // The resolver opens the index for itself; this call makes it ready and
     // applies the wait and the failure rule of the mode.

@@ -209,8 +209,8 @@ fn project_in(scratch: &Scratch, state: State) {
         State::Missing => {}
         State::Stale => {
             drop(nav::rebuild(&store).unwrap());
-            let three = add_source(&mut store, "three");
-            symbol(&mut store, three, 0x5000, "_late");
+            // A new source is an event the index does not hold.
+            add_source(&mut store, "three");
             assert!(nav::open_fresh(&store).unwrap().is_err());
         }
         State::Damaged => {

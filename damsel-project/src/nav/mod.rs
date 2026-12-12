@@ -116,6 +116,41 @@ fn patch_display() -> Option<&'static PatchDisplay> {
     PATCH_DISPLAY.get()
 }
 
+/// How a reader opens the index: [`open_within_with`] of its caller's
+/// readable-name display.
+pub type ReaderOpen = fn(&SqliteStore, Duration) -> Result<Result<Nav, NotReady>, StoreError>;
+
+static READER_OPEN: std::sync::OnceLock<ReaderOpen> = std::sync::OnceLock::new();
+
+/// How long a reader waits for another process that builds the index.
+pub const READER_WAIT: Duration = Duration::from_millis(250);
+
+/// Set how [`open_for_reader`] opens the index in this process, so a
+/// build by a library reader holds the same readable names as a build by
+/// the caller's own commands. Only the first call counts; false for a
+/// later one.
+pub fn set_reader_open(open: ReaderOpen) -> bool {
+    READER_OPEN.set(open).is_ok()
+}
+
+/// The index of `store`'s project, up to date, for a reader. A missing,
+/// stale or damaged index is built first (as [`open_within`] does), and a
+/// build by another process is waited for no longer than [`READER_WAIT`].
+/// A reader never answers from the facts instead: when the index cannot be
+/// had the answer is an error, [`StoreError::IndexNotReady`] for an index
+/// that another process still holds, else the error of the build.
+pub fn open_for_reader(store: &SqliteStore) -> Result<Nav, StoreError> {
+    let opened = match READER_OPEN.get() {
+        Some(open) => open(store, READER_WAIT)?,
+        None => open_within(store, READER_WAIT)?,
+    };
+    opened.map_err(|reason| {
+        StoreError::IndexNotReady(format!(
+            "the navigation index is not ready ({reason:?}): another process holds it"
+        ))
+    })
+}
+
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,

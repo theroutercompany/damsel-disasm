@@ -610,7 +610,8 @@ fn check_row(label: &str, project: &Project, row: &Row) {
 }
 
 /// Every expression form resolves to the expected place on Mach-O and on
-/// ELF, with the navigation index and after it is deleted.
+/// ELF, with the navigation index and after it is deleted (the command
+/// builds it again).
 #[test]
 fn resolver_table() {
     for (label, project, rows) in tables() {
@@ -625,7 +626,10 @@ fn resolver_table() {
         for row in rows {
             check_row(&format!("{label}, no index"), &project, row);
         }
-        assert!(!project.index_file().exists(), "{label}: no index is built");
+        assert!(
+            project.index_file().exists(),
+            "{label}: the first command builds the index again"
+        );
     }
 
     // A name made of hex digits that no function has is not an address.
@@ -698,26 +702,25 @@ fn index_and_fact_answers_are_the_same_bytes() {
     }
 }
 
-/// A missing index is never built by the three commands, and never an
-/// error.
+/// A missing index is built by the three commands, a file that is no index
+/// is replaced by one, and neither is an error.
 #[test]
-fn resolve_never_creates_the_index() {
+fn resolve_builds_a_missing_index_and_replaces_a_damaged_one() {
     let project = Project::fixture("arm64-symbolized");
-    project.remove_index();
     for command in [
         vec!["resolve", "_main+4"],
         vec!["at", "0x1000004b8"],
         vec!["inspect", "_main"],
     ] {
+        project.remove_index();
         let done = project.text(command[0], &command[1..]);
         assert_eq!(done.code, Some(0), "{command:?}: {done:?}");
-        assert!(!project.index_file().exists(), "{command:?} built an index");
+        assert!(project.index_file().exists(), "{command:?} built no index");
     }
-    // A file that is no index is left alone and not an error either.
     std::fs::write(project.index_file(), b"not a database").expect("write");
     let done = project.json("resolve", &["_main"]).json();
     assert_eq!(done["address"], "0x1000004b8");
-    assert_eq!(
+    assert_ne!(
         std::fs::read(project.index_file()).expect("read"),
         b"not a database"
     );
@@ -2027,8 +2030,8 @@ fn nav_index_mode_is_honoured() {
             assert_eq!(same, reference, "{command:?} with {mode:?}");
         }
     }
-    // `require` without a usable index is a store error, `off` and
-    // `auto` read the facts.
+    // `require` without a usable index is a store error and builds none,
+    // `off` reads the facts, `auto` builds the index.
     project.remove_index();
     for command in commands {
         let mut args = vec![command[0], project.arg.as_str()];
@@ -2040,16 +2043,21 @@ fn nav_index_mode_is_honoured() {
             "{command:?}: {missing:?}"
         );
         assert!(!project.index_file().exists(), "{command:?} built an index");
-        for mode in ["off", "auto"] {
-            let done = run_with_index(mode, &args);
-            assert_eq!(done.code, Some(0), "{command:?} with {mode}: {done:?}");
-        }
+        let done = run_with_index("off", &args);
+        assert_eq!(done.code, Some(0), "{command:?} with off: {done:?}");
+        assert!(!project.index_file().exists(), "{command:?} built an index");
+        let done = run_with_index("auto", &args);
+        assert_eq!(done.code, Some(0), "{command:?} with auto: {done:?}");
+        assert!(project.index_file().exists(), "{command:?}: auto builds it");
+        project.remove_index();
     }
     std::fs::write(project.index_file(), b"not a database").expect("write");
     let broken = run_with_index("require", &["resolve", &project.arg, "_main"]);
     assert_eq!(broken.code, Some(1), "{broken:?}");
     let off = run_with_index("off", &["resolve", &project.arg, "_main"]);
     assert_eq!(off.code, Some(0), "{off:?}");
+    let auto = run_with_index("auto", &["resolve", &project.arg, "_main"]);
+    assert_eq!(auto.code, Some(0), "{auto:?}");
 }
 
 /// A project of `count` functions `fn_0000000`, `fn_0000001`, ... written

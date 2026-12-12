@@ -29,7 +29,7 @@ damsel strings <project>          # Harvested strings
 damsel search <project> <query>   # Unified search (functions/symbols/imports/strings)
 damsel query <project> --callers-of _f --depth 3   # Callers of callers, as a tree (--callees-of: downwards; depth 1 has no default bound, deeper answers stop at 10000 nodes)
 damsel callgraph <project> --root _main --depth 2 --dot | dot -Tsvg > g.svg  # A neighbourhood as a Graphviz graph
-DAMSEL_NAV_INDEX=off damsel functions <project>  # Listings read nav.db; off: facts only, require: index or error
+DAMSEL_NAV_INDEX=off damsel functions <project>  # Readers use nav.db, built first if missing, stale or damaged, else an error; off: facts only
 ```
 
 ### Decompiler

@@ -16,15 +16,14 @@ use super::common::{
     AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
     resolve_project_dir, resolve_query_target,
 };
-use super::listing_source::IndexMode;
+use super::listing_source::{IndexMode, index_error, open_index};
 use crate::output;
 use clap::{Args, ValueEnum};
-use damsel_project::nav::{self, Nav};
+use damsel_project::nav::Nav;
 use damsel_project::{CallGraph, StoreError, StoreHandle, function_summaries};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// The deepest walk.
 pub(crate) const MAX_DEPTH: usize = 32;
@@ -32,9 +31,6 @@ pub(crate) const MAX_DEPTH: usize = 32;
 pub(crate) const DEFAULT_MAX_NODES: usize = 10_000;
 /// The most nodes `--max-nodes` allows.
 pub(crate) const MAX_NODES_LIMIT: usize = 1_000_000;
-/// How long to wait for another process that holds the index (the wait of
-/// the listings).
-const INDEX_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Direction {
@@ -217,21 +213,9 @@ pub(crate) fn line_text(name: &str) -> String {
     out
 }
 
-/// The `store_error` for an index that another process held after the
-/// wait.
-fn busy_error(reason: nav::NotReady) -> CliRunError {
-    CliRunError {
-        code: "store_error",
-        message: format!(
-            "the navigation index is not ready ({reason:?}): another process holds it"
-        ),
-        details: None,
-    }
-}
-
-/// The neighbourhood of `root` from the source `mode` picks: the index
-/// when there is one (a failed read of it falls back to the facts unless
-/// `mode` is `require`), else the facts.
+/// The neighbourhood of `root` from the source `mode` picks: the index,
+/// else (for `off` only) the facts. An index that cannot be had or read is
+/// an error, not a reason to read the facts.
 pub(crate) fn neighbourhood(
     store: &StoreHandle,
     mode: IndexMode,
@@ -240,27 +224,11 @@ pub(crate) fn neighbourhood(
     depth: usize,
     max_nodes: usize,
 ) -> Result<Neighbourhood, CliRunError> {
-    let index = match mode {
-        IndexMode::Off => None,
-        IndexMode::Auto => match super::demangle::open_index_within(store, INDEX_WAIT) {
-            Ok(Ok(index)) => Some(index),
-            Ok(Err(_)) | Err(_) => None,
-        },
-        IndexMode::Require => {
-            match super::demangle::open_index_within(store, INDEX_WAIT).map_err(map_store_error)? {
-                Ok(index) => Some(index),
-                Err(reason) => return Err(busy_error(reason)),
-            }
-        }
-    };
-    if let Some(index) = &index {
-        match from_index(index, root, direction, depth, max_nodes) {
-            Ok(found) => return Ok(found),
-            Err(error) if mode == IndexMode::Require => return Err(map_store_error(error)),
-            Err(_) => {}
-        }
+    match open_index(store, mode)? {
+        Some(index) => from_index(&index, root, direction, depth, max_nodes)
+            .map_err(|error| index_error(&map_store_error(error).message)),
+        None => from_facts(store, root, direction, depth, max_nodes),
     }
-    from_facts(store, root, direction, depth, max_nodes)
 }
 
 fn from_index(

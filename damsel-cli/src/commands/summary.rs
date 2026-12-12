@@ -43,7 +43,10 @@ pub(crate) fn handle_summary(
         ));
     };
     let report = damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
-        .map_err(|e| CliRunError::command("function_not_found", e.to_string()))?;
+        .map_err(|e| match e {
+            damsel_decomp::SummaryError::Store(error) => map_store_error(error),
+            other => CliRunError::command("function_not_found", other.to_string()),
+        })?;
 
     if markdown {
         print!("{}", damsel_decomp::render_summary_markdown(&report));

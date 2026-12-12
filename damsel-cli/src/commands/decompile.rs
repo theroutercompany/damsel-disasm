@@ -309,12 +309,9 @@ impl damsel_project::ProjectStore for FactView<'_> {
 
 /// The questions the decompile window asks about the functions of the
 /// project, answered by [`damsel_project::FunctionLookup`]: from the
-/// navigation index when the project has a fresh one, which reads the one
-/// function asked about, and from the facts otherwise, which reads every
-/// seed, bound and annotation fact once. The index is only read: a project
-/// without a fresh one is never given one (`analyze --refresh` and `batch`
-/// refuse to delete a project that holds a `nav.db` they did not make).
-/// Both give the same answers; the lookups say what each one holds. The
+/// navigation index, brought up to date first, which reads the one
+/// function asked about. An index that cannot be had is an error, not a
+/// reason to read the facts. The lookups say what each one holds. The
 /// one exception is a fact written straight to the store without an event
 /// after the index was built (no damsel command does this): the index stays
 /// fresh and does not see it until it is rebuilt.

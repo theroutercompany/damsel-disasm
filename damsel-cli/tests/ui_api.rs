@@ -1815,8 +1815,7 @@ impl Drop for XrefProject {
 
 /// The cross-reference route says the same with a current index, with no
 /// index and with an index of an older project state. It reads the index
-/// only: it neither creates a missing one nor rebuilds a stale one, which
-/// is the work of `analyze` and `index`.
+/// only, built or brought up to date first: it never scans the facts.
 fn xrefs_answer_in_every_index_state(
     tag: &str,
     name: &str,
@@ -1837,7 +1836,8 @@ fn xrefs_answer_in_every_index_state(
     // No index: an older project, or one whose index was deleted.
     project.remove_index();
     assert_eq!(project.get(&server, route), expected, "no index");
-    assert!(!index.exists(), "the route does not create the index");
+    assert!(index.is_file(), "the route builds the missing index");
+    project.remove_index();
 
     // An annotation moves the project on; with no index file there is
     // nothing to patch, so the index put back is one of an older state.
@@ -1851,11 +1851,12 @@ fn xrefs_answer_in_every_index_state(
     project.remove_index();
     std::fs::write(&index, &built).expect("restore index");
     assert_eq!(project.get(&server, route), expected, "stale index");
-    assert_eq!(
+    assert_ne!(
         std::fs::read(&index).expect("read index"),
         built,
-        "the route does not rebuild the index"
+        "the route rebuilds the stale index"
     );
+    project.remove_index();
 
     // `index` brings it up to date, and the answer stays.
     let report = project.cli(&["--format", "json", "index"]);
@@ -1994,8 +1995,8 @@ fn strings_answers(project: &XrefProject, server: &UiServer, class: Option<&str>
 }
 
 /// The strings route answers the same with the index `analyze` built,
-/// with no index, and with the index `damsel index` builds again; it
-/// creates no index of its own.
+/// with no index (it builds one), and with the index `damsel index`
+/// builds again.
 fn assert_strings_same_in_every_index_state(project: &XrefProject, class: Option<&str>) {
     let server = UiServer::spawn();
     let index = project.index_file();
@@ -2007,10 +2008,8 @@ fn assert_strings_same_in_every_index_state(project: &XrefProject, class: Option
         indexed,
         "no index"
     );
-    assert!(
-        !index.exists(),
-        "the strings route does not create the index"
-    );
+    assert!(index.is_file(), "the strings route builds the index");
+    project.remove_index();
     let report = project.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(
@@ -2386,8 +2385,8 @@ fn callgraph_answers(project: &XrefProject, server: &UiServer) -> Vec<Value> {
 }
 
 /// The callgraph route answers the same with the index `analyze` built,
-/// with no index, and with the index `damsel index` builds again; it
-/// creates no index of its own.
+/// with no index (it builds one), and with the index `damsel index`
+/// builds again.
 fn assert_callgraph_same_in_every_index_state(project: &XrefProject) -> Vec<Value> {
     let server = UiServer::spawn();
     let index = project.index_file();
@@ -2395,10 +2394,8 @@ fn assert_callgraph_same_in_every_index_state(project: &XrefProject) -> Vec<Valu
     let indexed = callgraph_answers(project, &server);
     project.remove_index();
     assert_eq!(callgraph_answers(project, &server), indexed, "no index");
-    assert!(
-        !index.exists(),
-        "the callgraph route does not create the index"
-    );
+    assert!(index.is_file(), "the callgraph route builds the index");
+    project.remove_index();
     let report = project.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(
@@ -2637,10 +2634,8 @@ fn ui_symbols_fuzzy_mach_o() {
     assert_eq!(answer["truncated"], false, "{answer}");
     project.remove_index();
     assert_eq!(answers(), indexed, "no index");
-    assert!(
-        !project.index_file().exists(),
-        "the route does not create the index"
-    );
+    assert!(project.index_file().is_file(), "the route builds the index");
+    project.remove_index();
     let report = project.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(answers(), indexed, "rebuilt index");

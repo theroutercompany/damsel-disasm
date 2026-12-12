@@ -1,15 +1,15 @@
 //! Where the four listings (`functions`, `xrefs`, `strings`, `search`) get
 //! their rows: the navigation index (`nav.db`) or the project's facts.
 //!
-//! The index answers from indexed tables; the facts are the fallback and the
-//! reference. Both sources of a listing return the same rows and the same
-//! exact total, and the matching, sorting and printing after them is shared,
-//! so both print the same bytes. `DAMSEL_NAV_INDEX` picks the source: `auto`
-//! (the default) reads the index and reads the facts when the index cannot
-//! be opened or built or a read of it fails; `off` reads the facts only;
-//! `require` reads the index only and reports a failure as `store_error`.
-//! Each call returns its whole result before the caller prints anything, so
-//! a fallback never mixes the two sources.
+//! The index answers from indexed tables; the facts are the reference. Both
+//! sources of a listing return the same rows and the same exact total, and
+//! the matching, sorting and printing after them is shared, so both print
+//! the same bytes. `DAMSEL_NAV_INDEX` picks the source: `auto` (the default)
+//! and `require` read the index, built first when it is missing, stale or
+//! damaged, and report a failure to open, build or read it as `store_error`
+//! (a command never answers from the facts instead); `off` reads the facts
+//! only, the explicit choice. Each call returns its whole result before the
+//! caller prints anything.
 //!
 //! The entry point takes an open project store and gives typed rows, so the
 //! UI server and the MCP tools can use it as well.
@@ -28,9 +28,9 @@ use std::time::Duration;
 pub(crate) const NAV_INDEX_ENV: &str = "DAMSEL_NAV_INDEX";
 
 /// How long a listing waits for another process that holds the index (a
-/// build in progress). Past it, `auto` reads the facts and `require`
-/// reports `store_error`. The budget bounds waiting only: when nothing
-/// holds the index and it is missing or stale, the listing builds it.
+/// build in progress). Past it the listing fails with `store_error`. The
+/// budget bounds waiting only: when nothing holds the index and it is
+/// missing or stale, the listing builds it.
 const INDEX_WAIT: Duration = Duration::from_millis(250);
 
 /// Rows read from the index per call where a listing scans a table.
@@ -39,11 +39,13 @@ const PAGE: usize = 4096;
 /// Which source the listings read, from `DAMSEL_NAV_INDEX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexMode {
-    /// The index, else the facts.
+    /// The index; when it cannot be opened, built or read the command
+    /// fails, it does not read the facts instead.
     Auto,
-    /// The facts only.
+    /// The facts only: an explicit choice (`DAMSEL_NAV_INDEX=off`).
     Off,
-    /// The index only; a failure is an error.
+    /// The index only; a failure is an error. As `auto` fails likewise,
+    /// this differs from it only by name.
     Require,
 }
 
@@ -66,37 +68,39 @@ impl IndexMode {
     }
 }
 
-/// The `store_error` for an index that another process still held after
-/// [`INDEX_WAIT`].
-fn busy_error(reason: nav::NotReady) -> CliRunError {
+/// The `store_error` for an index that cannot be used: the cause, and the
+/// explicit way to read the facts.
+pub(crate) fn index_error(cause: &str) -> CliRunError {
     CliRunError {
         code: "store_error",
         message: format!(
-            "the navigation index is not ready ({reason:?}): another process holds it"
+            "the navigation index could not be used: {cause}; set {NAV_INDEX_ENV}=off to read the facts instead"
         ),
         details: None,
     }
 }
 
-/// The index `mode` asks for: none for `off`, and for `auto` also where
-/// the index cannot be opened or built (any error, locked or not, leaves
-/// the facts as the source); for `require` a failure is an error. A missing
-/// or stale index is built first, and another process that holds it is
-/// waited for no longer than [`INDEX_WAIT`].
+/// The `store_error` for an index that another process still held after
+/// [`INDEX_WAIT`].
+pub(crate) fn busy_error(reason: nav::NotReady) -> CliRunError {
+    index_error(&format!(
+        "the navigation index is not ready ({reason:?}): another process holds it"
+    ))
+}
+
+/// The index of an `auto` or `require` command: a missing, stale or
+/// damaged index is built first, and another process that holds it is
+/// waited for no longer than [`INDEX_WAIT`]. A failure is an error that
+/// names the index; the facts are read only for `off`, which is none.
 pub(crate) fn open_index(store: &StoreHandle, mode: IndexMode) -> Result<Option<Nav>, CliRunError> {
-    Ok(match mode {
-        IndexMode::Off => None,
-        IndexMode::Auto => match super::demangle::open_index_within(store, INDEX_WAIT) {
-            Ok(Ok(index)) => Some(index),
-            Ok(Err(_)) | Err(_) => None,
-        },
-        IndexMode::Require => {
-            match super::demangle::open_index_within(store, INDEX_WAIT).map_err(map_store_error)? {
-                Ok(index) => Some(index),
-                Err(reason) => return Err(busy_error(reason)),
-            }
-        }
-    })
+    if mode == IndexMode::Off {
+        return Ok(None);
+    }
+    match super::demangle::open_index_within(store, INDEX_WAIT) {
+        Ok(Ok(index)) => Ok(Some(index)),
+        Ok(Err(reason)) => Err(busy_error(reason)),
+        Err(error) => Err(index_error(&map_store_error(error).message)),
+    }
 }
 
 /// A page of rows and the number of all matching rows.
@@ -109,35 +113,31 @@ pub(crate) struct Page<T> {
 pub(crate) struct ListingSource<'a> {
     store: &'a StoreHandle,
     index: Option<Nav>,
-    mode: IndexMode,
 }
 
 impl<'a> ListingSource<'a> {
     /// Opens the index of `store`'s project as `mode` says. A missing or
-    /// stale index is built first (`nav::open`); in `auto` an index that
-    /// cannot be opened or built leaves the facts as the source.
+    /// stale index is built first (`nav::open`); an index that cannot be
+    /// opened or built is an error, except for `off`.
     pub(crate) fn open(store: &'a StoreHandle, mode: IndexMode) -> Result<Self, CliRunError> {
         let index = open_index(store, mode)?;
-        Ok(Self { store, index, mode })
+        Ok(Self { store, index })
     }
 
-    /// The answer of `from_index` when there is an index, else (and in
-    /// `auto` when it fails) the answer of `from_facts`.
+    /// The answer of `from_index` when there is an index; its error is the
+    /// error of the call. Without an index (`off`) the answer of
+    /// `from_facts`.
     fn read<T>(
         &self,
         from_index: impl FnOnce(&Nav) -> Result<T, StoreError>,
         from_facts: impl FnOnce(&StoreHandle) -> Result<T, CliRunError>,
     ) -> Result<T, CliRunError> {
-        if let Some(index) = &self.index {
-            match from_index(index) {
-                Ok(rows) => return Ok(rows),
-                Err(error) if self.mode == IndexMode::Require => {
-                    return Err(map_store_error(error));
-                }
-                Err(_) => {}
+        match &self.index {
+            Some(index) => {
+                from_index(index).map_err(|error| index_error(&map_store_error(error).message))
             }
+            None => from_facts(self.store),
         }
-        from_facts(self.store)
     }
 
     pub(crate) fn functions(
