@@ -53,9 +53,9 @@ fn object_with_many_sections() -> Vec<u8> {
         bytes[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
         bytes[at + 48..at + 56].copy_from_slice(&1u64.to_le_bytes()); // sh_addralign
     };
-    for index in 0..SECTIONS {
+    for (index, &name) in name_offsets.iter().enumerate() {
         // SHT_PROGBITS, SHF_ALLOC
-        header(index + 1, name_offsets[index], 1, 2, data_offset + index * 8, 8);
+        header(index + 1, name, 1, 2, data_offset + index * 8, 8);
     }
     header(count - 1, shstrtab_name, 3, 0, names_offset, names.len());
     bytes
