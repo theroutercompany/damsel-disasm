@@ -1479,9 +1479,9 @@ fn fresh_index_and_facts_output() -> (ScratchDir, PathBuf, PathBuf, Vec<Output>)
     (dir, target, project_dir, expected)
 }
 
-/// With the index held by another connection a listing in `auto` does not
-/// wait: it fails at once with a `store_error` that names the index, and
-/// `off` reads the facts.
+/// With the index held by another connection past `DAMSEL_NAV_WAIT_MS` (a
+/// stuck build), a listing in `auto` fails with a `store_error` that names
+/// the index, and `off` reads the facts.
 #[test]
 fn listings_do_not_wait_behind_a_locked_index() {
     let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
@@ -1530,6 +1530,26 @@ fn a_listing_waits_for_another_build_and_answers() {
         assert_eq!(out.status.code(), Some(0), "{listing:?}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout), text(&want.stdout), "{listing:?}");
     }
+}
+
+/// `DAMSEL_NAV_WAIT_MS` takes milliseconds up to the index's own longest
+/// wait (600 s); any other value is an error, not quietly another wait.
+#[test]
+fn a_bad_index_wait_is_an_error() {
+    let (_dir, target, _project_dir, _expected) = fresh_index_and_facts_output();
+    for wait in ["soon", "-1", "600001"] {
+        let out = run_limited_waiting(&target, None, &args(&["functions"]), LOCK_LIMIT, Some(wait))
+            .unwrap_or_else(|m| panic!("{m}"));
+        assert_eq!(out.status.code(), Some(1), "{wait}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("invalid_args") && stderr.contains("DAMSEL_NAV_WAIT_MS"),
+            "{wait}: {stderr}"
+        );
+    }
+    let out = run_limited_waiting(&target, None, &args(&["functions"]), LOCK_LIMIT, Some("600000"))
+        .unwrap_or_else(|m| panic!("{m}"));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
 }
 
 /// In `require` the same held index is an error, reported at once as
