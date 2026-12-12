@@ -205,7 +205,7 @@ test("find_instructions_progress_says_how_much_code_was_searched", async () => {
   ];
   // Data is not code; the cursor is an address.
   assert.deepEqual(findInstructionsProgress("0x3800", sections, ""), { searched: 0x1800, total: 0x4000 });
-  assert.deepEqual(findInstructionsProgress("0x1010", sections, ""), { searched: 0x11, total: 0x4000 });
+  assert.deepEqual(findInstructionsProgress("0x1010", sections, ""), { searched: 0x10, total: 0x4000 });
   assert.deepEqual(findInstructionsProgress("0x3800", sections, ".text"), { searched: 0x800, total: 0x3000 });
   assert.deepEqual(findInstructionsProgress("0x9000", sections, ""), { searched: 0x4000, total: 0x4000 });
   assert.equal(findInstructionsProgress("nonsense", sections, ""), null);

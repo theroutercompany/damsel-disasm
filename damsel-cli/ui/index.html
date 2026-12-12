@@ -423,7 +423,7 @@
                 </select>
                 <button class="tool-button" id="find-insns-run" type="submit">Find</button>
               </form>
-              <p class="find-hint" id="find-insns-hint">A mnemonic and operands as the listing shows them; <code>*</code> matches any text.</p>
+              <p class="find-hint" id="find-insns-hint">A mnemonic and operands as the listing shows them; <code>*</code> matches any text. Immediates show as <code>#0x…</code> (<code>mov x0, #0x1</code>), and a space before <code>[</code> or <code>#</code> is optional (<code>nop[rax]</code>).</p>
               <p class="find-status" id="find-insns-status" role="status" aria-live="polite"></p>
               <p class="find-message" id="find-insns-message" role="alert" hidden></p>
               <ol
@@ -435,6 +435,7 @@
               ></ol>
               <div class="find-paging">
                 <button class="tool-button" id="find-insns-more" type="button" hidden>More</button>
+                <button class="tool-button" id="find-insns-stop" type="button" hidden>Stop</button>
               </div>
             </section>
             <section class="strings-pane" id="strings-pane" aria-labelledby="strings-title" hidden>
