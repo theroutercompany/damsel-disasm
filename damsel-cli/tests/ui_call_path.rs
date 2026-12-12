@@ -169,20 +169,22 @@ fn paths(answer: &Value) -> &Vec<Value> {
 // --- Real fixtures.
 
 #[test]
-fn an_arm64_macho_has_a_path_from_the_entry_to_a_helper_with_call_sites() {
+fn an_arm64_macho_has_a_path_between_two_functions_with_call_sites() {
     let server = UiServer::spawn();
     let image = server.open("arm64-symbolized");
     // _main -> _exported_sum -> _helper
-    let answer = server.call_path_ok(&image, "?from=entry&to=0x1000004a0");
+    let answer = server.call_path_ok(&image, "?from=0x1000004b8&to=0x1000004a0");
     assert_eq!(answer["found"], true);
     assert_eq!(answer["complete"], true);
+    assert_eq!(answer["stopped"], Value::Null);
     assert_eq!(answer["to"], "0x1000004a0");
-    assert_eq!(answer["from"], "entry");
+    assert_eq!(answer["from"], "0x1000004b8");
     assert_eq!(answer["reverse"], false);
     assert_eq!(answer["indirect_calls"], "not_followed");
     assert_eq!(paths(&answer).len(), 1);
     let path = &paths(&answer)[0];
     assert_eq!(path["length"], 2);
+    assert_eq!(path["origin"], "from");
     assert_eq!(
         steps(path),
         [
@@ -194,6 +196,28 @@ fn an_arm64_macho_has_a_path_from_the_entry_to_a_helper_with_call_sites() {
     assert_eq!(path["steps"][0]["address"], "0x1000004b8");
     assert_eq!(path["steps"][2]["address"], "0x1000004a0");
     assert_eq!(answer["index"]["complete"], true);
+    assert_eq!(answer["index"]["functions"], 4);
+    assert_eq!(answer["index"]["edges"], 3);
+}
+
+#[test]
+fn any_entry_point_includes_the_exported_functions_and_names_the_origin() {
+    let server = UiServer::spawn();
+    let image = server.open("arm64-symbolized");
+    // _exported_sum is exported: it is the nearest entry to _helper.
+    let answer = server.call_path_ok(&image, "?from=entry&to=0x1000004a0");
+    assert_eq!(answer["from"], "entry");
+    assert_eq!(paths(&answer).len(), 1);
+    let path = &paths(&answer)[0];
+    assert_eq!(path["length"], 1);
+    assert_eq!(path["origin"], "export");
+    assert_eq!(
+        steps(path),
+        [
+            hop("_exported_sum", Some("0x100000488")),
+            hop("_helper", None)
+        ]
+    );
 }
 
 #[test]
@@ -244,7 +268,7 @@ fn an_x86_64_elf_has_a_path_from_the_entry_to_a_leaf() {
     let server = UiServer::spawn();
     let image = server.open("elf-x86_64-sample");
     // _start -> sample_main -> sum_to -> add_bias
-    let answer = server.call_path_ok(&image, "?from=entry&to=0x2012c0");
+    let answer = server.call_path_ok(&image, "?from=0x201340&to=0x2012c0");
     assert_eq!(paths(&answer).len(), 1);
     assert_eq!(
         steps(&paths(&answer)[0]),
@@ -255,7 +279,10 @@ fn an_x86_64_elf_has_a_path_from_the_entry_to_a_leaf() {
             hop("add_bias", None),
         ]
     );
-    assert_eq!(paths(&answer)[0]["origin"], "entry");
+    assert_eq!(paths(&answer)[0]["origin"], "from");
+    // add_bias is a global symbol: an entry itself, so no call is needed.
+    let entry = server.call_path_ok(&image, "?from=entry&to=0x2012c0");
+    assert_eq!(paths(&entry)[0]["length"], 0);
 }
 
 #[test]
@@ -288,7 +315,7 @@ fn reverse_names_who_reaches_the_target_from_anywhere() {
 fn an_x86_64_elf_with_plt_calls_reaches_the_plt_stub() {
     let server = UiServer::spawn();
     let image = server.open("elf-plt-x86_64");
-    let answer = server.call_path_ok(&image, "?from=entry&to=0x1490");
+    let answer = server.call_path_ok(&image, "?from=0x1460&to=0x1490");
     let path = &paths(&answer)[0];
     assert_eq!(path["steps"][0]["name"], "_start");
     assert_eq!(path["steps"][1]["name"], "plt_main");
@@ -350,12 +377,12 @@ fn bad_requests_are_refused_with_a_code() {
         let response = server.call_path(&image, query);
         assert_eq!(response.status(), status, "{query}");
         let body: Value = response.json().expect("error body");
-        assert_eq!(body["error"]["code"], code, "{query}: {body}");
+        assert_eq!(body["code"], code, "{query}: {body}");
     }
     let response = server.call_path("nope", "?from=entry&to=0x1000004a0");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body: Value = response.json().expect("error body");
-    assert_eq!(body["error"]["code"], "image_not_found");
+    assert_eq!(body["code"], "image_not_found");
 }
 
 #[test]
@@ -397,9 +424,9 @@ const LOAD_AT: u64 = 0x1000;
 
 /// A crafted x86-64 ET_EXEC ELF64 whose function `i` is at the address
 /// `addresses[i]` and calls `calls[i]` (function numbers, `call rel32`) and
-/// returns. Each function is a global symbol `f<i>`. The entry point is
-/// function `entry`. Answers the file and the addresses.
-fn call_graph_elf(calls: &[Vec<usize>], entry: usize) -> (Vec<u8>, Vec<u64>) {
+/// returns. Each function is a symbol `f<i>`, global when it is one of
+/// `exported`. The entry point is function `entry`. Answers the file and the addresses.
+fn call_graph_elf(calls: &[Vec<usize>], entry: usize, exported: &[usize]) -> (Vec<u8>, Vec<u64>) {
     let mut addresses = Vec::new();
     let mut at = 0usize;
     for list in calls {
@@ -426,13 +453,21 @@ fn call_graph_elf(calls: &[Vec<usize>], entry: usize) -> (Vec<u8>, Vec<u64>) {
         strtab.extend(format!("f{index}").as_bytes());
         strtab.push(0);
         symtab.extend(name.to_le_bytes());
-        symtab.extend([0x12u8, 0]); // GLOBAL FUNC, default visibility
+        // GLOBAL FUNC for an exported function, else LOCAL FUNC.
+        symtab.extend([
+            if exported.contains(&index) {
+                0x12u8
+            } else {
+                0x02
+            },
+            0,
+        ]);
         symtab.extend(1u16.to_le_bytes());
         symtab.extend(addresses[index].to_le_bytes());
         symtab.extend(((5 * list.len() + 1) as u64).to_le_bytes());
     }
     let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
-    let text_at = 64u64;
+    let text_at = 64u64 + 56;
     let symtab_at = (text_at + text.len() as u64).next_multiple_of(8);
     let strtab_at = symtab_at + symtab.len() as u64;
     let shstrtab_at = strtab_at + strtab.len() as u64;
@@ -443,14 +478,24 @@ fn call_graph_elf(calls: &[Vec<usize>], entry: usize) -> (Vec<u8>, Vec<u64>) {
     out.extend(62u16.to_le_bytes()); // EM_X86_64
     out.extend(1u32.to_le_bytes());
     out.extend(addresses[entry].to_le_bytes()); // entry
-    out.extend(0u64.to_le_bytes()); // no program headers
+    out.extend(64u64.to_le_bytes()); // phoff
     out.extend(headers_at.to_le_bytes());
     out.extend(0u32.to_le_bytes());
     out.extend(64u16.to_le_bytes()); // e_ehsize
-    out.extend([0u8; 4]); // phentsize, phnum
+    out.extend(56u16.to_le_bytes()); // e_phentsize
+    out.extend(1u16.to_le_bytes()); // e_phnum
     out.extend(64u16.to_le_bytes()); // e_shentsize
     out.extend(5u16.to_le_bytes()); // e_shnum
     out.extend(4u16.to_le_bytes()); // e_shstrndx
+    // One PT_LOAD (R+X) over the code, so that the image maps it.
+    out.extend(1u32.to_le_bytes());
+    out.extend(5u32.to_le_bytes());
+    out.extend(text_at.to_le_bytes());
+    out.extend(LOAD_AT.to_le_bytes());
+    out.extend(LOAD_AT.to_le_bytes());
+    out.extend((text.len() as u64).to_le_bytes());
+    out.extend((text.len() as u64).to_le_bytes());
+    out.extend(1u64.to_le_bytes());
     out.extend(&text);
     out.resize(symtab_at as usize, 0);
     out.extend(&symtab);
@@ -571,7 +616,7 @@ fn diamond() -> Vec<Vec<usize>> {
 
 #[test]
 fn every_distinct_shortest_path_is_listed_and_the_longer_ones_are_not() {
-    let (bytes, at) = call_graph_elf(&diamond(), 0);
+    let (bytes, at) = call_graph_elf(&diamond(), 0, &[]);
     let server = UiServer::spawn();
     let (image, _file) = open_crafted(&server, "diamond", &bytes);
     let query = format!("?from={}&to={}", address(at[0]), address(at[4]));
@@ -604,7 +649,7 @@ fn every_distinct_shortest_path_is_listed_and_the_longer_ones_are_not() {
 
 #[test]
 fn max_paths_caps_the_paths_listed() {
-    let (bytes, at) = call_graph_elf(&diamond(), 0);
+    let (bytes, at) = call_graph_elf(&diamond(), 0, &[]);
     let server = UiServer::spawn();
     let (image, _file) = open_crafted(&server, "diamond-cap", &bytes);
     let query = format!("?from={}&to={}&max_paths=1", address(at[0]), address(at[4]));
@@ -614,31 +659,57 @@ fn max_paths_caps_the_paths_listed() {
 }
 
 #[test]
-fn entry_means_the_image_entry_and_reverse_stops_at_what_nothing_calls() {
-    // 0 is the entry and calls 1; 2 calls 1 and nothing calls 2.
-    let (bytes, at) = call_graph_elf(&[vec![1], vec![], vec![1]], 0);
+fn entry_means_the_image_entry_and_the_exports_and_reverse_stops_at_what_nothing_calls() {
+    // 0 is the entry and calls 1; 2 calls 1 and nothing calls 2; 3 is
+    // exported, calls 1 and 4, and 4 calls 5.
+    let calls = [vec![1], vec![], vec![1], vec![1, 4], vec![5], vec![]];
+    let (bytes, at) = call_graph_elf(&calls, 0, &[3]);
     let server = UiServer::spawn();
     let (image, _file) = open_crafted(&server, "roots", &bytes);
     let target = address(at[1]);
     let forward = server.call_path_ok(&image, &format!("?from=entry&to={target}"));
-    assert!(
-        paths(&forward)
-            .iter()
-            .all(|path| path["steps"][0]["name"] == "f0" || path["origin"] == "export")
-    );
-    let reverse = server.call_path_ok(&image, &format!("?to={target}&reverse=1"));
-    let origins: Vec<&str> = paths(&reverse)
+    let origins: Vec<(&str, &str)> = paths(&forward)
         .iter()
-        .map(|path| path["steps"][0]["name"].as_str().expect("name"))
+        .map(|path| {
+            (
+                path["steps"][0]["name"].as_str().expect("name"),
+                path["origin"].as_str().expect("origin"),
+            )
+        })
         .collect();
-    assert!(origins.contains(&"f0"), "{origins:?}");
-    assert!(origins.contains(&"f2"), "{origins:?}");
+    // f2 is called by nobody and is neither the entry nor exported.
+    assert_eq!(origins, [("f0", "entry"), ("f3", "export")]);
+    let reverse = server.call_path_ok(&image, &format!("?to={target}&reverse=1"));
+    assert_eq!(reverse["from"], Value::Null);
+    let origins: Vec<(&str, &str)> = paths(&reverse)
+        .iter()
+        .map(|path| {
+            (
+                path["steps"][0]["name"].as_str().expect("name"),
+                path["origin"].as_str().expect("origin"),
+            )
+        })
+        .collect();
+    assert_eq!(origins, [("f0", "entry"), ("f2", "root"), ("f3", "export")]);
+    // Reverse reads max_paths too.
+    let one = server.call_path_ok(&image, &format!("?to={target}&reverse=1&max_paths=1"));
+    assert_eq!(paths(&one).len(), 1);
+    // Nothing calls f5 but f4 and f3 reaches f4: the far entry is found.
+    let far = server.call_path_ok(&image, &format!("?to={}&reverse=1", address(at[5])));
+    let first = &paths(&far)[0];
+    assert_eq!(
+        steps(first)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["f3", "f4", "f5"]
+    );
 }
 
 #[test]
 fn a_cycle_does_not_loop_the_search() {
     // 0 -> 1 -> 2 -> 0, and 2 -> 3.
-    let (bytes, at) = call_graph_elf(&[vec![1], vec![2], vec![0, 3], vec![]], 0);
+    let (bytes, at) = call_graph_elf(&[vec![1], vec![2], vec![0, 3], vec![]], 0, &[]);
     let server = UiServer::spawn();
     let (image, _file) = open_crafted(&server, "cycle", &bytes);
     let answer = server.call_path_ok(
@@ -657,7 +728,7 @@ fn a_cycle_does_not_loop_the_search() {
 
 #[test]
 fn a_changed_file_is_refused_like_the_other_image_routes() {
-    let (bytes, at) = call_graph_elf(&diamond(), 0);
+    let (bytes, at) = call_graph_elf(&diamond(), 0, &[]);
     let server = UiServer::spawn();
     let (image, file) = open_crafted(&server, "changed", &bytes);
     let query = format!("?from={}&to={}", address(at[0]), address(at[4]));
@@ -669,7 +740,7 @@ fn a_changed_file_is_refused_like_the_other_image_routes() {
     let response = server.call_path(&image, &query);
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body: Value = response.json().expect("body");
-    assert_eq!(body["error"]["code"], "file_changed");
+    assert_eq!(body["code"], "file_changed");
 }
 
 // --- The work bound.
@@ -695,7 +766,7 @@ fn a_dense_graph_is_cut_by_the_edge_budget_and_says_so_and_stays_fast() {
     // 1,700 functions with 1,698 calls each: 2.9 million edges, over the
     // 2,000,000 edge visits one request may make.
     let size = 1700;
-    let (bytes, at) = call_graph_elf(&dense_graph(size), 0);
+    let (bytes, at) = call_graph_elf(&dense_graph(size), 0, &[]);
     let server = UiServer::spawn();
     let (image, _file) = open_crafted(&server, "dense", &bytes);
     let query = format!("?from={}&to={}", address(at[0]), address(at[size - 1]));

@@ -40,6 +40,11 @@ pub(super) struct ExportRow {
 pub(super) type ExportRows = Vec<ExportRow>;
 
 impl ExportRow {
+    /// Where the export is, when it is code.
+    pub(super) fn code_address(&self) -> Option<u64> {
+        (self.kind == Some("code")).then_some(self.address)
+    }
+
     fn to_json(&self) -> serde_json::Value {
         json!({
             "name": self.name,

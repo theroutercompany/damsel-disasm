@@ -61,7 +61,7 @@ const MAX_WILDCARDS: usize = 8;
 const DECODE_BUDGET: u64 = 100_000;
 /// Instructions asked of the decoder at a time: the decoder builds them all
 /// before it answers, and the request looks at them before it asks again.
-const DECODE_CHUNK: usize = 4096;
+pub(super) const DECODE_CHUNK: usize = 4096;
 /// Matches in a page when the request names no `limit`, and the most it may
 /// name.
 const DEFAULT_LIMIT: usize = 100;
@@ -256,7 +256,7 @@ pub(super) struct Found {
 /// Decode up to `count` instructions of `bytes` from `address` the way the
 /// listing routes do: the decoder of the architecture, with the text of an
 /// instruction the same with or without notes.
-fn decode(
+pub(super) fn decode(
     architecture: Architecture,
     bytes: &[u8],
     address: u64,
@@ -349,7 +349,7 @@ pub(super) fn find(
 
 /// The sections of the image in the order the image resolves an address,
 /// as `(name, address, size, executable)`.
-fn code_sections(image: &ServedImage) -> Vec<(String, u64, usize, bool)> {
+pub(super) fn code_sections(image: &ServedImage) -> Vec<(String, u64, usize, bool)> {
     match image {
         ServedImage::MachO(image) => image
             .sections()
@@ -377,7 +377,7 @@ fn code_sections(image: &ServedImage) -> Vec<(String, u64, usize, bool)> {
     }
 }
 
-fn architecture_of(image: &ServedImage) -> Architecture {
+pub(super) fn architecture_of(image: &ServedImage) -> Architecture {
     match image {
         ServedImage::MachO(image) => image.architecture(),
         ServedImage::Elf(image) => image.architecture,
