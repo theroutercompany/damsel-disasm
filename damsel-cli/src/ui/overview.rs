@@ -363,21 +363,34 @@ fn elf_interpreter(image: &ElfImage) -> Option<String> {
     Some(text)
 }
 
-fn elf_overview(image: &ElfImage, served: &ServedImage) -> Value {
-    let interpreter = elf_interpreter(image);
-    let file_type = if image.is_relocatable {
+/// The file type of an ELF as the page says it.
+fn elf_file_type(
+    relocatable: bool,
+    position_independent: bool,
+    interpreter: bool,
+    _soname: bool,
+) -> &'static str {
+    if relocatable {
         "object file"
-    } else if image.is_position_independent {
-        // A position-independent executable names its interpreter; a shared
-        // object does not.
-        if interpreter.is_some() {
+    } else if position_independent {
+        if interpreter {
             "PIE executable"
         } else {
             "shared object"
         }
     } else {
         "executable"
-    };
+    }
+}
+
+fn elf_overview(image: &ElfImage, served: &ServedImage) -> Value {
+    let interpreter = elf_interpreter(image);
+    let file_type = elf_file_type(
+        image.is_relocatable,
+        image.is_position_independent,
+        interpreter.is_some(),
+        image.soname.is_some(),
+    );
     let loads = || {
         image
             .segments
@@ -690,5 +703,39 @@ mod tests {
         assert!(found.libraries[0].name.len() <= MAX_TEXT);
         let cut = cut(&name);
         assert!(cut.len() <= MAX_TEXT && name.starts_with(&cut));
+    }
+
+    #[test]
+    fn a_dylib_name_offset_inside_the_command_header_is_no_name() {
+        // The name starts after the 24 bytes of the dylib_command.
+        let mut inside = dylib(LC_LOAD_DYLIB, "/a");
+        inside[8..12].copy_from_slice(&16u32.to_le_bytes());
+        let found = macho_commands(&macho(2, 0, &[inside, dylib(LC_LOAD_DYLIB, "/ok")]));
+        assert_eq!(found.libraries.len(), 1);
+        assert_eq!(found.libraries[0].name, "/ok");
+    }
+
+    #[test]
+    fn a_name_is_cut_at_a_kilobyte() {
+        let name = "x".repeat(4096);
+        let found = macho_commands(&macho(2, 0, &[dylib(LC_LOAD_DYLIB, &name)]));
+        assert_eq!(found.libraries[0].name.len(), 1024);
+        assert_eq!(cut(&name).len(), 1024);
+    }
+
+    #[test]
+    fn an_elf_with_an_interpreter_and_a_soname_is_a_shared_object() {
+        // Position independent, `ld.so` named: a PIE executable has no
+        // SONAME; a shared library that names an interpreter (libc) does.
+        assert_eq!(elf_file_type(false, true, true, false), "PIE executable");
+        assert_eq!(elf_file_type(false, true, true, true), "shared object");
+        assert_eq!(elf_file_type(false, true, false, true), "shared object");
+        // Neither fact: a static PIE or a library with no SONAME.
+        assert_eq!(
+            elf_file_type(false, true, false, false),
+            "shared object or PIE"
+        );
+        assert_eq!(elf_file_type(true, true, false, false), "object file");
+        assert_eq!(elf_file_type(false, false, true, false), "executable");
     }
 }

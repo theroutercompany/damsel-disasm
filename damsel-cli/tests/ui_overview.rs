@@ -280,8 +280,12 @@ fn counts_are_those_of_the_image() {
         .as_array()
         .expect("sections")
         .len() as u64;
-    assert!(counts["sections"].as_u64().expect("sections count") >= sections);
     assert!(sections > 0);
+    assert_eq!(
+        counts["sections"].as_u64(),
+        Some(sections),
+        "the count is the sections panel's total"
+    );
     // PHDR, INTERP, LOAD x4, DYNAMIC, NOTE ... : more than the loads.
     assert!(counts["segments"].as_u64().expect("segments count") >= 4);
     // `main` and `exported_root` at least.
@@ -527,6 +531,39 @@ fn the_macho_file_type_is_read_from_the_header() {
         let (image, _dir) = open_built(&server, expected, &bytes);
         let answer = server.overview_ok(&image);
         assert_eq!(answer["fileType"], expected, "type {file_type}");
+    }
+}
+
+#[test]
+fn a_macho_object_file_has_no_entry_and_no_base() {
+    let server = UiServer::spawn();
+    let image = server.open("hello-dwarf.o");
+    let answer = server.overview_ok(&image);
+    check_shape(&answer);
+    assert_eq!(answer["format"], "Mach-O");
+    assert_eq!(answer["fileType"], "object file");
+    assert!(answer["entryPoint"].is_null());
+    assert!(answer["imageBase"].is_null());
+    assert!(answer["interpreter"].is_null());
+    let sections = server.sections_ok(&image)["sections"]
+        .as_array()
+        .expect("sections")
+        .len() as u64;
+    assert!(sections > 0);
+    assert_eq!(answer["counts"]["sections"].as_u64(), Some(sections));
+}
+
+#[test]
+fn an_elf_counts_the_sections_of_the_sections_panel() {
+    let server = UiServer::spawn();
+    for name in ["elf-x86_64-shared", "elf-x86_64-sample", "elf-x86_64-dynamic-stripped"] {
+        let image = server.open(name);
+        let answer = server.overview_ok(&image);
+        let sections = server.sections_ok(&image)["sections"]
+            .as_array()
+            .expect("sections")
+            .len() as u64;
+        assert_eq!(answer["counts"]["sections"].as_u64(), Some(sections), "{name}");
     }
 }
 

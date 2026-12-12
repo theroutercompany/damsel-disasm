@@ -352,3 +352,91 @@ test("the_page_has_the_panel_and_its_button", async () => {
   }
   assert.match(html, /title="[^"]*\(o\)"/);
 });
+
+// A crafted Mach-O: 1000 dylib names and 1000 rpaths of 4096 hidden bytes
+// froze the page for seconds on `o`.
+const hugeAnswer = () => ({
+  ...machoAnswer(),
+  libraries: Array.from({ length: 1000 }, () => ({
+    name: "\u0001".repeat(4096),
+    kind: "load",
+    weak: false,
+  })),
+  librariesTruncated: true,
+  rpaths: Array.from({ length: 1000 }, () => ({ path: "\u0001".repeat(4096), kind: "rpath" })),
+  rpathsTruncated: true,
+});
+
+test("a_huge_answer_is_cut_per_item_and_per_list_before_it_is_shown", async () => {
+  const { overviewAnswer, overviewFacts } = await loadApp();
+  const started = performance.now();
+  const facts = overviewFacts(overviewAnswer(hugeAnswer()));
+  const took = performance.now() - started;
+  for (const id of ["libraries", "rpaths"]) {
+    const { items, more } = fact(facts, id);
+    assert.ok(items.length <= 200, `${id}: ${items.length} items`);
+    assert.equal(items.length + more, 1000, `${id}: the rest is counted`);
+    for (const item of items) {
+      assert.ok(item.length <= 300, `${id}: an item of ${item.length} characters`);
+      assert.match(item, /…/);
+    }
+  }
+  assert.ok(took < 1000, `built in ${took} ms`);
+});
+
+test("the_list_row_says_how_many_more_there_are", async () => {
+  const script = await readScript();
+  assert.match(bodyOf(script, "overviewRow"), /more/);
+  const { overviewAnswer, overviewFacts } = await loadApp();
+  const small = fact(overviewFacts(overviewAnswer(machoAnswer())), "libraries");
+  assert.equal(small.more, 0);
+});
+
+test("an_unchanged_answer_is_not_built_again", async () => {
+  const { overviewNeedsRender } = await loadApp();
+  const answer = { format: "ELF" };
+  const shown = { answer, failure: "", loading: false };
+  assert.equal(overviewNeedsRender(null, { answer, failure: "", loading: false }), true);
+  assert.equal(overviewNeedsRender(shown, { answer, failure: "", loading: false }), false);
+  assert.equal(overviewNeedsRender(shown, { answer: { ...answer }, failure: "", loading: false }), true);
+  assert.equal(overviewNeedsRender(shown, { answer, failure: "", loading: true }), true);
+  assert.equal(overviewNeedsRender(shown, { answer, failure: "no", loading: false }), true);
+});
+
+test("the_status_line_writes_out_the_hidden_characters_of_the_format_and_architecture", async () => {
+  const { overviewAnswer, overviewStatusText } = await loadApp();
+  const answer = overviewAnswer({ ...elfAnswer(), format: "ELF\u0007‮", architecture: "x86\n64" });
+  const text = overviewStatusText(answer);
+  assert.doesNotMatch(text, /[\u0007‮\n]/);
+  assert.match(text, /\\u\{7\}/);
+  assert.equal(overviewStatusText(overviewAnswer(elfAnswer())), "ELF · x86_64");
+  assert.equal(overviewStatusText(null), "");
+});
+
+test("the_format_and_architecture_rows_write_out_hidden_characters_too", async () => {
+  const { overviewAnswer, overviewFacts } = await loadApp();
+  const facts = overviewFacts(overviewAnswer({ ...elfAnswer(), format: "ELF\u0007" }));
+  assert.doesNotMatch(fact(facts, "format").text, /\u0007/);
+});
+
+test("a_library_kind_that_is_a_property_of_object_is_no_mark", async () => {
+  const { overviewAnswer, overviewFacts } = await loadApp();
+  for (const kind of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    const answer = overviewAnswer({
+      ...elfAnswer(),
+      libraries: [{ name: "libx.so", kind, weak: null }],
+    });
+    const [item] = fact(overviewFacts(answer), "libraries").items;
+    assert.equal(item, "libx.so", kind);
+  }
+  const [marked] = fact(
+    overviewFacts(overviewAnswer({ ...machoAnswer(), libraries: [{ name: "/a", kind: "reexport", weak: false }] })),
+    "libraries",
+  ).items;
+  assert.equal(marked, "/a (re-exported)");
+});
+
+test("the_symbols_row_says_what_the_count_is", async () => {
+  const { overviewAnswer, overviewFacts } = await loadApp();
+  assert.equal(fact(overviewFacts(overviewAnswer(elfAnswer())), "symbols").label, "Symbols kept");
+});
