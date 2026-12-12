@@ -380,3 +380,63 @@ test("find_instructions_a_page_rests_when_the_search_does_not_go_on", async () =
   assert.equal(full.continues, false);
   assert.equal(full.box.rows.length, FIND_INSTRUCTIONS_PAGE);
 });
+
+test("find_instructions_the_first_match_of_a_later_page_is_selected", async () => {
+  const { findInstructionsAfterPage } = await loadApp();
+  const row = (address) => ({ address, text: "cpuid", section: ".text", function: null });
+  const box = {
+    loading: true,
+    query: { q: "cpuid", section: "" },
+    rows: [],
+    next: "0x400000",
+    complete: false,
+    stopped: "budget",
+    message: "",
+    wanted: 100,
+    continuations: 3,
+  };
+  // Empty pages on the way: nothing to select yet.
+  const empty = findInstructionsAfterPage(box, { matches: [], next: "0x500000", complete: false, stopped: "budget" }, true);
+  assert.equal(empty.selectFirst, false);
+  Object.assign(box, empty.box);
+  // The first match arrives on a later page: the first row is selected.
+  const first = findInstructionsAfterPage(box, { matches: [row("0x600000")], next: "0x700000", complete: false, stopped: "budget" }, true);
+  assert.equal(first.selectFirst, true);
+  Object.assign(box, first.box);
+  // Later matches leave the selection where the reader has it.
+  const more = findInstructionsAfterPage(box, { matches: [row("0x800000")], next: null, complete: true, stopped: null }, true);
+  assert.equal(more.selectFirst, false);
+});
+
+test("find_instructions_a_stopped_search_says_the_reader_stopped_it", async () => {
+  const { findInstructionsLine } = await loadApp();
+  const sections = [{ name: ".text", address: "0x1000", size: "0x100000", executable: true }];
+  const box = {
+    loading: false,
+    query: { q: "cpuid", section: "" },
+    rows: [],
+    next: "0x41000",
+    complete: false,
+    stopped: "user",
+    message: "",
+  };
+  const none = findInstructionsLine(box, sections);
+  assert.match(none, /^Search stopped\./);
+  assert.match(none, /256 KiB of 1 MiB searched/);
+  assert.match(none, /More goes on\.$/);
+  assert.doesNotMatch(none, /server stops/);
+  const some = findInstructionsLine({ ...box, rows: [{ address: "0x1" }] }, sections);
+  assert.match(some, /^Search stopped\./);
+  assert.match(some, /1 instruction/);
+  // The server's own cut is told as before.
+  assert.match(findInstructionsLine({ ...box, stopped: "budget" }, sections), /server stops a search/);
+});
+
+test("find_instructions_stop_turns_a_budget_stop_into_the_readers", async () => {
+  const { findInstructionsAfterStop } = await loadApp();
+  const held = { query: { q: "cpuid", section: "" }, complete: false, stopped: "budget", loading: true };
+  assert.deepEqual(findInstructionsAfterStop(held), { loading: false, stopped: "user" });
+  // A finished search, or none, has nothing to stop.
+  assert.deepEqual(findInstructionsAfterStop({ ...held, complete: true }), {});
+  assert.deepEqual(findInstructionsAfterStop({ ...held, query: null }), {});
+});
