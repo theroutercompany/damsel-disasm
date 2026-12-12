@@ -296,6 +296,27 @@ mod interrupt {
         SCAN_CUT.load(Ordering::SeqCst)
     }
 
+    /// Whether `pid` still names `strace` as its tracer, read from its
+    /// status now.
+    #[cfg(target_os = "linux")]
+    fn still_traced_by(pid: i32, strace: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| tracer_in(&status))
+            == Some(strace)
+    }
+
+    /// Whether a failed `pidfd_open` leaves the signal by process number
+    /// as the way: only where the call does not exist (`ENOSYS`, an old
+    /// kernel) or a filter forbids it (`EPERM`). `ESRCH` is a process that
+    /// ended since the scan, which is just what the descriptor is for,
+    /// and `EMFILE` and `ENFILE` say nothing of the process: its number
+    /// may be another process's by now.
+    #[cfg(target_os = "linux")]
+    fn pidfd_error_allows_the_number(errno: i32) -> bool {
+        matches!(errno, libc::ENOSYS | libc::EPERM)
+    }
+
     /// Send `signal` to `pid` if strace is still its tracer. The process
     /// is held by a descriptor first, so that its id cannot go to another
     /// process between the check and the signal.
@@ -307,11 +328,7 @@ mod interrupt {
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
             if fd >= 0 {
                 let fd = fd as libc::c_int;
-                let still = std::fs::read_to_string(format!("/proc/{pid}/status"))
-                    .ok()
-                    .and_then(|status| tracer_in(&status))
-                    == Some(strace);
-                if still {
+                if still_traced_by(pid, strace) {
                     // SAFETY: a signal to the process the descriptor
                     // holds; no `siginfo`, no flags.
                     unsafe {
@@ -330,9 +347,21 @@ mod interrupt {
                 }
                 return;
             }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if !pidfd_error_allows_the_number(errno) {
+                return;
+            }
+            // No descriptor to be had: the number, as the scan read it,
+            // once more checked to be a process strace still traces.
+            if !still_traced_by(pid, strace) {
+                return;
+            }
         }
-        // No descriptor (an old kernel): the id, as the scan read it.
-        // SAFETY: a signal to a process that strace traced a moment ago.
+        // `observe trace` runs on Linux only: elsewhere there is no
+        // tracer to check.
+        #[cfg(not(target_os = "linux"))]
+        let _ = strace;
+        // SAFETY: a signal to a process that strace traces.
         unsafe {
             libc::kill(pid, signal);
         }
@@ -377,6 +406,31 @@ mod interrupt {
         // SAFETY: a signal to the process this command started.
         unsafe {
             libc::kill(strace as i32, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::{pidfd_error_allows_the_number, still_traced_by};
+
+        #[test]
+        fn only_a_missing_or_forbidden_pidfd_open_falls_back_to_the_number() {
+            assert!(pidfd_error_allows_the_number(libc::ENOSYS));
+            assert!(pidfd_error_allows_the_number(libc::EPERM));
+            for errno in [libc::ESRCH, libc::EMFILE, libc::ENFILE, libc::EINVAL, 0] {
+                assert!(!pidfd_error_allows_the_number(errno), "{errno}");
+            }
+        }
+
+        #[test]
+        fn a_process_is_traced_by_the_tracer_its_status_names() {
+            let own = std::process::id();
+            // This test process is traced by nobody (or by a debugger,
+            // never by the numbers asked here).
+            assert!(!still_traced_by(own as i32, own));
+            assert!(!still_traced_by(own as i32, 0xffff_fff0));
+            // No such process.
+            assert!(!still_traced_by(i32::MAX, 1));
         }
     }
 }
@@ -458,6 +512,18 @@ fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
         if names_a_command(keep) {
             return Err(unwritable(format!(
                 "{}: a name that begins with `|` or `!` is a command to strace; write ./ before it",
+                keep.display()
+            )));
+        }
+        // A `..` could lead out of the directories judged below, and
+        // what is made before it is walked back is left behind: refused
+        // before anything is made.
+        if keep
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(unwritable(format!(
+                "{}: a path with `..` is not taken; name the directory without it",
                 keep.display()
             )));
         }
@@ -743,6 +809,18 @@ fn add_trace_project_names(
         .iter()
         .map(|project| {
             let dir = resolve_project_dir(project)?;
+            // The path is carried as text and opened from that text: a
+            // path that is not UTF-8 would open another project than
+            // the one named.
+            if dir.to_str().is_none() {
+                return Err(CliRunError::command(
+                    "project_not_found",
+                    format!(
+                        "the project path `{}` is not valid UTF-8; name it with a path that is",
+                        shown(&dir.to_string_lossy())
+                    ),
+                ));
+            }
             let file_name = dir
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1066,7 +1144,7 @@ pub(crate) fn handle_trace(
         report.notes.push(if interrupt::from_process() {
             "a signal was sent to this command during the run and passed on to the program; the trace is what the program did until it ended".to_string()
         } else {
-            "a signal came from the terminal during the run; the terminal sent it to the program too, and this command did not pass it on; the trace is what the program did until it ended".to_string()
+            "a signal came from the terminal during the run; the terminal sends it to the foreground process group, which holds the program unless it left that group, and this command did not pass it on; the trace is what the program did until it ended".to_string()
         });
         if interrupt::scan_cut() {
             report.notes.push(

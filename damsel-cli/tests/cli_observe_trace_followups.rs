@@ -938,8 +938,12 @@ fn a_signal_while_the_directory_is_removed_leaves_nothing() {
     wait_for("the program", Duration::from_secs(30), || {
         number_in(&done).is_some()
     });
-    // The analysis takes well under a second; the removal then waits.
-    std::thread::sleep(Duration::from_millis(1800));
+    // The removal has begun when the outer strace has the first
+    // `unlinkat` in its log; it then waits three seconds for the call.
+    let outer_log = work.join("outer");
+    wait_for("the first unlinkat", Duration::from_secs(30), || {
+        std::fs::read_to_string(&outer_log).is_ok_and(|log| log.contains("unlinkat("))
+    });
     let outer_id = outer.id();
     let damsel_id: i32 =
         std::fs::read_to_string(format!("/proc/{outer_id}/task/{outer_id}/children"))
