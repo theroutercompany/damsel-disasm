@@ -8112,6 +8112,46 @@ function findInstructionsSearching() {
   return "Searching\u2026 Stop ends the search.";
 }
 
+// The status line of the panel as `box` has it: the search's line while it
+// is on its way (the same at every request), else the result.
+function findInstructionsLine(box, sections) {
+  if (box.loading) {
+    return findInstructionsSearching();
+  }
+  if (box.query === null) {
+    return "";
+  }
+  return findInstructionsStatus({
+    shown: box.rows.length,
+    complete: box.complete,
+    stopped: box.stopped,
+    failed: box.message !== "",
+    progress: box.next === null ? null : findInstructionsProgress(box.next, sections, box.query.section),
+  });
+}
+
+// What a page that arrived does to the panel, decided before it is drawn:
+// `{ box, continues }`, the fields to set and whether the search goes on by
+// itself. While it goes on `loading` stays true, so that the live status
+// line is not written for the page and again for the request after it.
+function findInstructionsAfterPage(box, page, open) {
+  const held = new Set(box.rows.map((row) => row.address));
+  const rows = [...box.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  const continues =
+    open &&
+    findInstructionsContinues({
+      complete: page.complete,
+      stopped: page.stopped,
+      held: rows.length,
+      wanted: box.wanted,
+      continuations: box.continuations,
+    });
+  return {
+    box: { rows, next: page.next, complete: page.complete, stopped: page.stopped, loading: continues },
+    continues,
+  };
+}
+
 // The progress of a search on its way, or "" where it is not known.
 function findInstructionsProgressText(progress) {
   return progress === null || progress === undefined
@@ -8186,17 +8226,7 @@ function renderFindInstructions() {
     findInsnsBox.query === null || findInsnsBox.next === null
       ? null
       : findInstructionsProgress(findInsnsBox.next, state.sections, findInsnsBox.query.section);
-  const status = findInsnsBox.loading
-    ? findInstructionsSearching()
-    : findInsnsBox.query === null
-      ? ""
-      : findInstructionsStatus({
-          shown: findInsnsBox.rows.length,
-          complete: findInsnsBox.complete,
-          stopped: findInsnsBox.stopped,
-          failed: findInsnsBox.message !== "",
-          progress,
-        });
+  const status = findInstructionsLine(findInsnsBox, state.sections);
   // A live region is told only of a change.
   if (elements.findInsnsStatus.textContent !== status) {
     elements.findInsnsStatus.textContent = status;
@@ -8256,7 +8286,7 @@ async function runFindInstructions({ fresh = false, auto = false } = {}) {
   if (!state.imageId) {
     return;
   }
-  if (!fresh && (findInsnsBox.loading || findInsnsBox.complete || findInsnsBox.query === null)) {
+  if (!fresh && ((findInsnsBox.loading && !auto) || findInsnsBox.complete || findInsnsBox.query === null)) {
     return;
   }
   let query = findInsnsBox.query;
@@ -8327,32 +8357,21 @@ async function runFindInstructions({ fresh = false, auto = false } = {}) {
     return;
   }
   findInsnsBox.controller = null;
-  findInsnsBox.loading = false;
   const page = read.page;
   if (page === null) {
+    findInsnsBox.loading = false;
     findInsnsBox.message = `The search failed. ${read.failure}`;
     renderFindInstructions();
     return;
   }
-  const held = new Set(findInsnsBox.rows.map((row) => row.address));
-  findInsnsBox.rows = [...findInsnsBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
-  findInsnsBox.next = page.next;
-  findInsnsBox.complete = page.complete;
-  findInsnsBox.stopped = page.stopped;
+  // Decided before the draw: a search that goes on keeps its status line.
+  const step = findInstructionsAfterPage(findInsnsBox, page, findInsnsOpen());
+  Object.assign(findInsnsBox, step.box);
   renderFindInstructions();
   if (fresh && findInsnsBox.rows.length > 0) {
     selectInsn(0, { scroll: false });
   }
-  if (
-    findInsnsOpen() &&
-    findInstructionsContinues({
-      complete: findInsnsBox.complete,
-      stopped: findInsnsBox.stopped,
-      held: findInsnsBox.rows.length,
-      wanted: findInsnsBox.wanted,
-      continuations: findInsnsBox.continuations,
-    })
-  ) {
+  if (step.continues) {
     runFindInstructions({ auto: true });
   }
 }
@@ -16350,6 +16369,8 @@ export {
   findInstructionsStep,
   findInstructionsListKey,
   findInstructionsContinues,
+  findInstructionsLine,
+  findInstructionsAfterPage,
   findInstructionsProgress,
   findInstructionsSearching,
   findInstructionsProgressText,
