@@ -592,4 +592,55 @@ mod tests {
         }
         assert!(InstructionQuery::parse(&"a".repeat(MAX_QUERY_CHARS)).is_ok());
     }
+
+    fn decoded(mnemonic: &str, operands: &[&str]) -> DecodedInstruction {
+        DecodedInstruction {
+            address: 0x1000,
+            size: 3,
+            opcode: 0,
+            mnemonic: mnemonic.to_string(),
+            operands: operands
+                .iter()
+                .map(|register| damsel_core::Operand::Register((*register).to_string()))
+                .collect(),
+            recovered_values: Vec::new(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+        }
+    }
+
+    fn found(query: &str, mnemonic: &str, operands: &[&str]) -> bool {
+        InstructionQuery::parse(query)
+            .expect(query)
+            .matches(&decoded(mnemonic, operands))
+    }
+
+    #[test]
+    fn a_prefix_word_matches_whole_and_not_as_the_start_of_another() {
+        assert!(found("rep", "rep stosq", &["qword ptr [rdi]", "rax"]));
+        assert!(!found("rep", "repne scasb", &["al"]));
+        assert!(found("repne", "repne scasb", &["al"]));
+        assert!(!found("repne", "rep stosq", &[]));
+        assert!(found("rep *", "rep stosq", &[]));
+        assert!(!found("rep *", "repne scasb", &[]));
+        assert!(found("rep stosq", "rep stosq", &["rax"]));
+        assert!(!found("rep stos", "rep stosq", &["rax"]));
+        assert!(found("rep stos*", "rep stosq", &["rax"]));
+    }
+
+    #[test]
+    fn a_word_run_of_the_query_finds_a_run_of_the_mnemonic() {
+        assert!(found("lock add", "lock add", &["eax", "ebx"]));
+        assert!(found("lock add", "xacquire lock add", &["eax", "ebx"]));
+        assert!(!found("lock add", "lock sub", &["eax", "ebx"]));
+        // `lock *`: the word after `lock`, whole, then anything.
+        assert!(found("lock *", "lock add", &["eax", "ebx"]));
+        assert!(found("lock *", "xacquire lock add", &["eax", "ebx"]));
+        assert!(!found("lock *", "xacquire add", &["eax", "ebx"]));
+        // What follows the words matches the rest of the mnemonic and the operands.
+        assert!(found("lock add eax,ebx", "lock add", &["eax", "ebx"]));
+        assert!(found("lock add eax, ebx", "xacquire lock add", &["eax", "ebx"]));
+        assert!(!found("lock add eax,ecx", "lock add", &["eax", "ebx"]));
+        assert!(found("lock *eax,ebx", "lock add", &["eax", "ebx"]));
+    }
 }
