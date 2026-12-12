@@ -961,3 +961,266 @@ impl Nav {
             .optional()?)
     }
 }
+
+/// The most pieces one suggestion probe looks up.
+pub const MAX_PROBES: usize = 24;
+/// The longest piece of a query that is looked up in the trigram table, in
+/// characters. A phrase costs a lookup per trigram in it, and in a project
+/// whose names share a long start every one of them names every row, so
+/// the cost of a long phrase is large where its answer is not.
+const MAX_PIECE: usize = 12;
+/// The most rows one piece is asked for. A piece that names more rows is
+/// common in the project: its rows are not the near names, and reading
+/// them is the cost of a miss.
+pub const MAX_PIECE_ROWS: usize = 512;
+/// The most matches of the trigram table one piece is asked for, of any
+/// kind, in row order (the rows of functions come first). A piece that names
+/// more is common in the project; names of the kind asked for that come
+/// after that many matches of other kinds are not seen. A piece is also
+/// run only if one of its trigrams names at most this many rows. The rows
+/// of a trigram are counted in the whole table (the `name` and the
+/// `display` column), so the limit of the count bounds the rows the table
+/// visits, whatever column they match in. A count over both columns is at
+/// least the count in `name`, so "at most this many" still bounds the
+/// phrase probe in `name`. What stays in step with the project is the
+/// rows of a rare trigram, and the work of a probe is then the matches it
+/// is asked for and the rows of its rarest trigram.
+pub const MAX_PIECE_MATCHES: usize = 2048;
+/// The longest query that is looked up whole.
+const MAX_WHOLE: usize = 8;
+
+impl Nav {
+    /// Names of `kind` that contain a piece of `query`, for a "did you
+    /// mean" pass: at most `budget` rows are read, through the trigram
+    /// table (which folds case), not in row order. The caller compares
+    /// each name with the query; this only decides which names it sees.
+    ///
+    /// A piece is at most [`MAX_PIECE`] characters. For a query of up to
+    /// that many characters the pieces are the whole query (up to 8
+    /// characters), then its suffixes, of every other length, longest
+    /// first, and for kinds other than functions (which the caller
+    /// probes by prefix) its prefixes; for a longer query they are
+    /// windows of that length from the end of the query towards its
+    /// start, then the first window. A probe reads at most
+    /// [`MAX_PIECE_ROWS`] rows, so that a piece that is common in the
+    /// project (it names every row) cannot use the budget.
+    ///
+    /// A typo leaves the pieces on both sides of it intact, so names with
+    /// a typo are found when an intact piece is rare enough. What can be
+    /// missed, and is: a name whose differences from the query are
+    /// spread so that no piece of the query is intact in it (two typos in
+    /// the middle of a short query; many in a long one); a name whose
+    /// intact pieces are all common (name more rows than that, which are
+    /// read in row order); a name of the kind that follows
+    /// [`MAX_PIECE_MATCHES`] matches of a piece, of any kind; a name
+    /// reached only by pieces whose trigrams all name more rows than that
+    /// (such a piece is not looked up); a query of 1
+    /// or 2 characters, which the trigram table cannot answer and which
+    /// finds nothing here (the caller probes by prefix, so names that
+    /// start with it are seen, and names that merely are short or
+    /// contain it are not). A piece of fewer than 3 characters is never
+    /// looked up.
+    pub fn names_containing_pieces(
+        &self,
+        query: &str,
+        kind: NameKind,
+        budget: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if budget == 0 || query.is_empty() || has_nul(query) {
+            return Ok(Vec::new());
+        }
+        let chars: Vec<char> = query.chars().collect();
+        let n = chars.len();
+        let piece = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+        let mut left = budget;
+        let mut names: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut take = |rows: Vec<String>, left: &mut usize| {
+            *left = left.saturating_sub(rows.len());
+            for row in rows {
+                if seen.insert(row.clone()) {
+                    names.push(row);
+                }
+            }
+        };
+        let mut pieces: Vec<String> = Vec::new();
+        if n < 3 {
+            // Nothing to look up: see above.
+        } else if n <= MAX_PIECE {
+            // The whole query is the dearest probe, and what it finds
+            // that the suffixes do not is a name that contains it.
+            if n <= MAX_WHOLE {
+                pieces.push(piece(0, n));
+            }
+            pieces.extend((1..=n - 3).step_by(2).map(|from| piece(from, n)));
+            if kind != NameKind::Function {
+                pieces.extend((3..n).rev().step_by(2).map(|to| piece(0, to)));
+            }
+        } else {
+            let mut end = n;
+            while end >= MAX_PIECE && pieces.len() < MAX_PROBES {
+                pieces.push(piece(end - MAX_PIECE, end));
+                end -= 4;
+            }
+            pieces.push(piece(0, MAX_PIECE));
+        }
+        let mut tried: std::collections::HashSet<String> = Default::default();
+        // Rows each trigram names, up to the limit, for this pass.
+        let mut named: std::collections::HashMap<String, usize> = Default::default();
+        for text in pieces {
+            if left == 0 {
+                break;
+            }
+            if !tried.insert(text.clone()) {
+                continue;
+            }
+            if !self.piece_is_selective(&text, &mut named)? {
+                continue;
+            }
+            let cap = left.min(MAX_PIECE_ROWS);
+            let rows = self.name_phrase(&text, kind, cap)?;
+            take(rows, &mut left);
+        }
+        Ok(names)
+    }
+
+    /// Whether a piece can be looked up for a cost that is bounded: at
+    /// least one of its trigrams names at most [`MAX_PIECE_MATCHES`] rows
+    /// (in either column of the table), and none names no row (then no
+    /// name contains the piece, as a name that does has every trigram of
+    /// it, and the count is at least the count in `name`). The
+    /// trigram table finds the matches of a phrase from its rarest
+    /// trigram only when it has one; when every trigram of the piece is
+    /// common and the piece itself is not, it examines every row that has
+    /// them all, and the limit on matches does not bound that. `named`
+    /// keeps what each trigram was asked, by its lower-case form.
+    fn piece_is_selective(
+        &self,
+        text: &str,
+        named: &mut std::collections::HashMap<String, usize>,
+    ) -> Result<bool, StoreError> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut selective = false;
+        for window in chars.windows(3) {
+            let trigram: String = window.iter().collect();
+            let rows = match named.get(&trigram.to_lowercase()) {
+                Some(rows) => *rows,
+                None => {
+                    let rows = self.rows_named_up_to(&trigram, MAX_PIECE_MATCHES + 1)?;
+                    named.insert(trigram.to_lowercase(), rows);
+                    rows
+                }
+            };
+            if rows == 0 {
+                return Ok(false);
+            }
+            selective |= rows <= MAX_PIECE_MATCHES;
+        }
+        Ok(selective)
+    }
+
+    /// How many rows contain `trigram` in `name` or in `display`, counted
+    /// up to `limit`. The column is not named in the match, on purpose: a
+    /// trigram that is only in `display` (a readable form of a mangled
+    /// name) would else be visited in every row that has it and dropped by
+    /// column, and the limit would never be reached. The result is at
+    /// least the count in `name`: 0 means no name has the trigram, and a
+    /// count below `limit` means no more names than that have it. A
+    /// trigram that few names but many readable forms have counts as common
+    /// and a piece made of such trigrams is not run: a miss, as for the
+    /// other common pieces.
+    fn rows_named_up_to(&self, trigram: &str, limit: usize) -> Result<usize, StoreError> {
+        let query = format!("\"{}\"", trigram.replace('"', "\"\""));
+        let mut statement = self.conn.prepare_cached(
+            "SELECT count(*) FROM
+               (SELECT rowid FROM name_fts WHERE name_fts MATCH ?1 LIMIT ?2)",
+        )?;
+        let rows: i64 = statement.query_row(params![query, sql_limit(limit)], |r| r.get(0))?;
+        Ok(usize::try_from(rows).unwrap_or(0))
+    }
+
+    /// Up to `limit` function names that start with `prefix`.
+    pub fn function_names_with_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut upper = prefix.to_string();
+        upper.push('\u{10FFFF}');
+        let mut statement = self.conn.prepare_cached(
+            "SELECT name FROM nav_function
+             WHERE name IS NOT NULL AND name >= ?1 AND name < ?2 LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![prefix, upper, sql_limit(limit)], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    /// Up to `limit` names of `kind` that contain `text` (3 characters or
+    /// more), in the trigram table.
+    fn name_phrase(
+        &self,
+        text: &str,
+        kind: NameKind,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let query = format!("name : \"{}\"", text.replace('"', "\"\""));
+        // The inner `LIMIT` bounds the matches the table is asked for,
+        // whatever their kind; the outer one the names of `kind` among
+        // them. Without it a piece that names every function and no
+        // import would be walked to its end for the imports.
+        let mut statement = self.conn.prepare_cached(
+            "SELECT n.name FROM
+               (SELECT rowid AS id FROM name_fts WHERE name_fts MATCH ?1 LIMIT ?4) m
+             JOIN nav_name n ON n.id = m.id
+             WHERE n.kind = ?2 LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![
+                query,
+                kind.code(),
+                sql_limit(limit),
+                sql_limit(MAX_PIECE_MATCHES)
+            ],
+            |r| r.get(0),
+        )?;
+        let names = rows.collect::<Result<_, _>>()?;
+        count_probe_steps(&statement);
+        Ok(names)
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static PROBE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PHRASE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds the virtual machine steps `statement` took to this thread's count.
+/// Debug builds only, for the tests that bound the work of a suggestion
+/// pass; the count is not part of any output.
+#[cfg(debug_assertions)]
+fn count_probe_steps(statement: &rusqlite::Statement<'_>) {
+    let steps = statement.reset_status(rusqlite::StatementStatus::VmStep);
+    PROBE_STEPS.with(|total| total.set(total.get() + u64::try_from(steps).unwrap_or(0)));
+    PHRASE_RUNS.with(|total| total.set(total.get() + 1));
+}
+
+#[cfg(not(debug_assertions))]
+fn count_probe_steps(_statement: &rusqlite::Statement<'_>) {}
+
+/// The steps the name probes of this thread took since the last call, and
+/// the count back to zero. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_probe_steps() -> u64 {
+    PROBE_STEPS.with(|total| total.replace(0))
+}
+
+/// The trigram-table phrase statements the name probes of this thread ran
+/// since the last call, and the count back to zero. Debug builds only. The
+/// steps do not see the rows the trigram table examines inside one
+/// statement, so a test that a piece is not run at all counts statements.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_phrase_runs() -> u64 {
+    PHRASE_RUNS.with(|total| total.replace(0))
+}

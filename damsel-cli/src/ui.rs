@@ -23,11 +23,14 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 #[cfg(test)]
 mod annotation_index_tests;
 mod coverage;
+mod exports;
 mod find_bytes;
+mod find_instructions;
 mod functions;
 mod image;
 mod imports;
 mod open_path;
+mod overview;
 #[cfg(test)]
 mod project_image_tests;
 mod project_images;
@@ -150,8 +153,11 @@ impl StoreInner {
 struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    exports: Arc<OnceLock<exports::ExportRows>>,
     /// The sections route's answer, measured by the first request.
     sections: Arc<OnceLock<serde_json::Value>>,
+    /// The overview route's answer, built by the first request.
+    overview: Arc<OnceLock<serde_json::Value>>,
     /// The file the image was read from, for an image opened by path: its
     /// requests check that it is still that file. `None` for an upload.
     origin: Option<Arc<open_path::Origin>>,
@@ -164,7 +170,9 @@ struct StoredImage {
 struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    exports: Arc<OnceLock<exports::ExportRows>>,
     sections: Arc<OnceLock<serde_json::Value>>,
+    overview: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
 }
 
@@ -173,7 +181,9 @@ impl StoredImage {
         StoredImageHandle {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
+            exports: Arc::clone(&self.exports),
             sections: Arc::clone(&self.sections),
+            overview: Arc::clone(&self.overview),
             origin: self.origin.clone(),
         }
     }
@@ -184,6 +194,13 @@ impl StoredImageHandle {
     /// as long as the image is stored.
     fn labels(&self) -> &output::RowLabels {
         self.labels.get_or_init(|| self.image.row_labels())
+    }
+
+    /// The image's exports, sorted. Built on first use and kept for as long
+    /// as the image is stored.
+    fn exports(&self) -> &exports::ExportRows {
+        self.exports
+            .get_or_init(|| exports::image_exports(&self.image))
     }
 }
 
@@ -570,7 +587,9 @@ impl ImageStore {
         let stored = StoredImage {
             image,
             labels: Arc::new(OnceLock::new()),
+            exports: Arc::new(OnceLock::new()),
             sections: Arc::new(OnceLock::new()),
+            overview: Arc::new(OnceLock::new()),
             origin,
             digest,
             len,
@@ -583,9 +602,11 @@ impl ImageStore {
     }
 
     /// Bring the stored images back inside the bounds after a request on
-    /// `image_id` that may have built the lookup tables of its image: the
-    /// tables count with the image's bytes. The least recently used images
-    /// go first; `image_id` stays, as the newest image of an upload does.
+    /// `image_id` that may have built the lookup tables of its image. The
+    /// bounds count the bytes of the images only; the tables built on a
+    /// request (the exports and sections caches, the labels) are not
+    /// counted. The least recently used images go first; `image_id` stays,
+    /// as the newest image of an upload does.
     fn settle(&self, image_id: &str) {
         self.inner
             .lock()
@@ -806,12 +827,24 @@ async fn run_async(
             get(find_bytes::image_find_bytes),
         )
         .route(
+            "/api/images/{image_id}/find-instructions",
+            get(find_instructions::image_find_instructions),
+        )
+        .route(
             "/api/images/{image_id}/imports",
             get(imports::image_imports_page),
         )
         .route(
+            "/api/images/{image_id}/exports",
+            get(exports::image_exports_page),
+        )
+        .route(
             "/api/images/{image_id}/sections",
             get(sections::image_sections),
+        )
+        .route(
+            "/api/images/{image_id}/overview",
+            get(overview::image_overview),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);

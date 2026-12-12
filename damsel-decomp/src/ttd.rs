@@ -310,6 +310,7 @@ mod tests {
             }],
             instruction_count: 4,
             unknown_count: 0,
+            mnemonics: Default::default(),
         }
     }
 
@@ -367,6 +368,7 @@ mod tests {
             }],
             instruction_count: 2,
             unknown_count: 0,
+            mnemonics: Default::default(),
         };
         let (trace, outcome) = record_trace(&function, &BTreeMap::new(), 100);
         assert!(

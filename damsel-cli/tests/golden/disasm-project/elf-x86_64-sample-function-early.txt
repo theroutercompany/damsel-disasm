@@ -1,0 +1,1528 @@
+=== text []
+exit: Some(0)
+stdout:
+target: first_exit start=0x201360 end=0x20138e bytes=0x2e decoded=0x2e instructions=17 stop=TargetRangeEnd
+first_exit:
+          0x201360  85 ff                    test edi, edi
+          0x201362  78 19                    js 0x20137d
+          0x201364  74 1d                    je 0x201383
+          0x201366  8d 47 ff                 lea eax, [rdi, #0xffffffffffffffff]
+          0x201369  8d 4f fe                 lea ecx, [rdi, #0xfffffffffffffffe]
+          0x20136c  48 0f af c8              imul rcx, rax
+          0x201370  48 d1 e9                 shr rcx, #0x1
+          0x201373  01 f9                    add ecx, edi
+          0x201375  8d 04 49                 lea eax, [rcx, rcx, *2]
+          0x201378  83 c0 fd                 add eax, #0xfffffffffffffffd
+          0x20137b  eb 08                    jmp 0x201385
+          0x20137d  b8 ff ff ff ff           mov eax, #0xffffffff
+          0x201382  c3                       ret
+          0x201383  31 c0                    xor eax, eax
+          0x201385  89 05 55 10 00 00        mov [rip, #0x1055], eax
+          0x20138b  ff c0                    inc eax
+          0x20138d  c3                       ret
+stderr:
+=== text ["--no-annotations"]
+exit: Some(0)
+stdout:
+target: 0x201360 start=0x201360 end=0x20138e bytes=0x2e decoded=0x2e instructions=17 stop=TargetRangeEnd
+          0x201360  85 ff                    test edi, edi
+          0x201362  78 19                    js 0x20137d
+          0x201364  74 1d                    je 0x201383
+          0x201366  8d 47 ff                 lea eax, [rdi, #0xffffffffffffffff]
+          0x201369  8d 4f fe                 lea ecx, [rdi, #0xfffffffffffffffe]
+          0x20136c  48 0f af c8              imul rcx, rax
+          0x201370  48 d1 e9                 shr rcx, #0x1
+          0x201373  01 f9                    add ecx, edi
+          0x201375  8d 04 49                 lea eax, [rcx, rcx, *2]
+          0x201378  83 c0 fd                 add eax, #0xfffffffffffffffd
+          0x20137b  eb 08                    jmp 0x201385
+          0x20137d  b8 ff ff ff ff           mov eax, #0xffffffff
+          0x201382  c3                       ret
+          0x201383  31 c0                    xor eax, eax
+          0x201385  89 05 55 10 00 00        mov [rip, #0x1055], eax
+          0x20138b  ff c0                    inc eax
+          0x20138d  c3                       ret
+stderr:
+=== text ["--show-references"]
+exit: Some(0)
+stdout:
+target: first_exit start=0x201360 end=0x20138e bytes=0x2e decoded=0x2e instructions=17 stop=TargetRangeEnd
+first_exit:
+          0x201360  85 ff                    test edi, edi
+          0x201362  78 19                    js 0x20137d ; ref branch 0x20137d
+          0x201364  74 1d                    je 0x201383 ; ref branch 0x201383
+          0x201366  8d 47 ff                 lea eax, [rdi, #0xffffffffffffffff]
+          0x201369  8d 4f fe                 lea ecx, [rdi, #0xfffffffffffffffe]
+          0x20136c  48 0f af c8              imul rcx, rax
+          0x201370  48 d1 e9                 shr rcx, #0x1
+          0x201373  01 f9                    add ecx, edi
+          0x201375  8d 04 49                 lea eax, [rcx, rcx, *2]
+          0x201378  83 c0 fd                 add eax, #0xfffffffffffffffd
+          0x20137b  eb 08                    jmp 0x201385 ; ref branch 0x201385
+          0x20137d  b8 ff ff ff ff           mov eax, #0xffffffff
+          0x201382  c3                       ret
+          0x201383  31 c0                    xor eax, eax
+          0x201385  89 05 55 10 00 00        mov [rip, #0x1055], eax ; ref data 0x2023e0
+          0x20138b  ff c0                    inc eax
+          0x20138d  c3                       ret
+stderr:
+=== json []
+exit: Some(0)
+stdout:
+{"schema_version":1,"command":"disasm","data":{"target":"first_exit","start_address":2102112,"end_address":2102158,"window_end":2102158,"bytes_len":46,"decoded_bytes":46,"instruction_count":17,"stop_reason":"TargetRangeEnd","instructions":[{"address":2102112,"size":2,"mnemonic":"test","operands":["edi","edi"],"structured_operands":[{"type":"register","display":"edi","register":"edi"},{"type":"register","display":"edi","register":"edi"}],"rendered":"test edi, edi","references":[],"annotations":[],"recovered_values":[],"bytes":"85ff","label":"first_exit","comment":null},{"address":2102114,"size":2,"mnemonic":"js","operands":["0x20137d"],"structured_operands":[{"type":"label","display":"0x20137d","target":2102141,"target_hex":"0x20137d"}],"rendered":"js 0x20137d","references":[],"annotations":[],"recovered_values":[],"bytes":"7819","label":null,"comment":null},{"address":2102116,"size":2,"mnemonic":"je","operands":["0x201383"],"structured_operands":[{"type":"label","display":"0x201383","target":2102147,"target_hex":"0x201383"}],"rendered":"je 0x201383","references":[],"annotations":[],"recovered_values":[],"bytes":"741d","label":null,"comment":null},{"address":2102118,"size":3,"mnemonic":"lea","operands":["eax","[rdi, #0xffffffffffffffff]"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"memory","display":"[rdi, #0xffffffffffffffff]","base":"rdi","index":null,"index_modifier":null,"displacement":-1,"displacement_hex":"0xffffffffffffffff","writeback":false,"writeback_suffix":null}],"rendered":"lea eax, [rdi, #0xffffffffffffffff]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d47ff","label":null,"comment":null},{"address":2102121,"size":3,"mnemonic":"lea","operands":["ecx","[rdi, #0xfffffffffffffffe]"],"structured_operands":[{"type":"register","display":"ecx","register":"ecx"},{"type":"memory","display":"[rdi, #0xfffffffffffffffe]","base":"rdi","index":null,"index_modifier":null,"displacement":-2,"displacement_hex":"0xfffffffffffffffe","writeback":false,"writeback_suffix":null}],"rendered":"lea ecx, [rdi, #0xfffffffffffffffe]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d4ffe","label":null,"comment":null},{"address":2102124,"size":4,"mnemonic":"imul","operands":["rcx","rax"],"structured_operands":[{"type":"register","display":"rcx","register":"rcx"},{"type":"register","display":"rax","register":"rax"}],"rendered":"imul rcx, rax","references":[],"annotations":[],"recovered_values":[],"bytes":"480fafc8","label":null,"comment":null},{"address":2102128,"size":3,"mnemonic":"shr","operands":["rcx","#0x1"],"structured_operands":[{"type":"register","display":"rcx","register":"rcx"},{"type":"immediate_unsigned","display":"#0x1","value":1,"value_hex":"0x1"}],"rendered":"shr rcx, #0x1","references":[],"annotations":[],"recovered_values":[],"bytes":"48d1e9","label":null,"comment":null},{"address":2102131,"size":2,"mnemonic":"add","operands":["ecx","edi"],"structured_operands":[{"type":"register","display":"ecx","register":"ecx"},{"type":"register","display":"edi","register":"edi"}],"rendered":"add ecx, edi","references":[],"annotations":[],"recovered_values":[],"bytes":"01f9","label":null,"comment":null},{"address":2102133,"size":3,"mnemonic":"lea","operands":["eax","[rcx, rcx, *2]"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"memory","display":"[rcx, rcx, *2]","base":"rcx","index":"rcx","index_modifier":"*2","displacement":0,"displacement_hex":"0x0","writeback":false,"writeback_suffix":null}],"rendered":"lea eax, [rcx, rcx, *2]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d0449","label":null,"comment":null},{"address":2102136,"size":3,"mnemonic":"add","operands":["eax","#0xfffffffffffffffd"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"immediate_signed","display":"#0xfffffffffffffffd","value":-3,"value_hex":"0xfffffffffffffffd"}],"rendered":"add eax, #0xfffffffffffffffd","references":[],"annotations":[],"recovered_values":[],"bytes":"83c0fd","label":null,"comment":null},{"address":2102139,"size":2,"mnemonic":"jmp","operands":["0x201385"],"structured_operands":[{"type":"label","display":"0x201385","target":2102149,"target_hex":"0x201385"}],"rendered":"jmp 0x201385","references":[],"annotations":[],"recovered_values":[],"bytes":"eb08","label":null,"comment":null},{"address":2102141,"size":5,"mnemonic":"mov","operands":["eax","#0xffffffff"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"immediate_unsigned","display":"#0xffffffff","value":4294967295,"value_hex":"0xffffffff"}],"rendered":"mov eax, #0xffffffff","references":[],"annotations":[],"recovered_values":[],"bytes":"b8ffffffff","label":null,"comment":null},{"address":2102146,"size":1,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"bytes":"c3","label":null,"comment":null},{"address":2102147,"size":2,"mnemonic":"xor","operands":["eax","eax"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"register","display":"eax","register":"eax"}],"rendered":"xor eax, eax","references":[],"annotations":[],"recovered_values":[],"bytes":"31c0","label":null,"comment":null},{"address":2102149,"size":6,"mnemonic":"mov","operands":["[rip, #0x1055]","eax"],"structured_operands":[{"type":"memory","display":"[rip, #0x1055]","base":"rip","index":null,"index_modifier":null,"displacement":4181,"displacement_hex":"0x1055","writeback":false,"writeback_suffix":null},{"type":"register","display":"eax","register":"eax"}],"rendered":"mov [rip, #0x1055], eax","references":[],"annotations":[],"recovered_values":[],"bytes":"890555100000","label":null,"comment":null},{"address":2102155,"size":2,"mnemonic":"inc","operands":["eax"],"structured_operands":[{"type":"register","display":"eax","register":"eax"}],"rendered":"inc eax","references":[],"annotations":[],"recovered_values":[],"bytes":"ffc0","label":null,"comment":null},{"address":2102157,"size":1,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"bytes":"c3","label":null,"comment":null}],"stopped":null}}
+stderr:
+=== json ["--no-annotations"]
+exit: Some(0)
+stdout:
+{"schema_version":1,"command":"disasm","data":{"target":"0x201360","start_address":2102112,"end_address":2102158,"window_end":2102158,"bytes_len":46,"decoded_bytes":46,"instruction_count":17,"stop_reason":"TargetRangeEnd","instructions":[{"address":2102112,"size":2,"mnemonic":"test","operands":["edi","edi"],"structured_operands":[{"type":"register","display":"edi","register":"edi"},{"type":"register","display":"edi","register":"edi"}],"rendered":"test edi, edi","references":[],"annotations":[],"recovered_values":[],"bytes":"85ff","label":null,"comment":null},{"address":2102114,"size":2,"mnemonic":"js","operands":["0x20137d"],"structured_operands":[{"type":"label","display":"0x20137d","target":2102141,"target_hex":"0x20137d"}],"rendered":"js 0x20137d","references":[],"annotations":[],"recovered_values":[],"bytes":"7819","label":null,"comment":null},{"address":2102116,"size":2,"mnemonic":"je","operands":["0x201383"],"structured_operands":[{"type":"label","display":"0x201383","target":2102147,"target_hex":"0x201383"}],"rendered":"je 0x201383","references":[],"annotations":[],"recovered_values":[],"bytes":"741d","label":null,"comment":null},{"address":2102118,"size":3,"mnemonic":"lea","operands":["eax","[rdi, #0xffffffffffffffff]"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"memory","display":"[rdi, #0xffffffffffffffff]","base":"rdi","index":null,"index_modifier":null,"displacement":-1,"displacement_hex":"0xffffffffffffffff","writeback":false,"writeback_suffix":null}],"rendered":"lea eax, [rdi, #0xffffffffffffffff]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d47ff","label":null,"comment":null},{"address":2102121,"size":3,"mnemonic":"lea","operands":["ecx","[rdi, #0xfffffffffffffffe]"],"structured_operands":[{"type":"register","display":"ecx","register":"ecx"},{"type":"memory","display":"[rdi, #0xfffffffffffffffe]","base":"rdi","index":null,"index_modifier":null,"displacement":-2,"displacement_hex":"0xfffffffffffffffe","writeback":false,"writeback_suffix":null}],"rendered":"lea ecx, [rdi, #0xfffffffffffffffe]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d4ffe","label":null,"comment":null},{"address":2102124,"size":4,"mnemonic":"imul","operands":["rcx","rax"],"structured_operands":[{"type":"register","display":"rcx","register":"rcx"},{"type":"register","display":"rax","register":"rax"}],"rendered":"imul rcx, rax","references":[],"annotations":[],"recovered_values":[],"bytes":"480fafc8","label":null,"comment":null},{"address":2102128,"size":3,"mnemonic":"shr","operands":["rcx","#0x1"],"structured_operands":[{"type":"register","display":"rcx","register":"rcx"},{"type":"immediate_unsigned","display":"#0x1","value":1,"value_hex":"0x1"}],"rendered":"shr rcx, #0x1","references":[],"annotations":[],"recovered_values":[],"bytes":"48d1e9","label":null,"comment":null},{"address":2102131,"size":2,"mnemonic":"add","operands":["ecx","edi"],"structured_operands":[{"type":"register","display":"ecx","register":"ecx"},{"type":"register","display":"edi","register":"edi"}],"rendered":"add ecx, edi","references":[],"annotations":[],"recovered_values":[],"bytes":"01f9","label":null,"comment":null},{"address":2102133,"size":3,"mnemonic":"lea","operands":["eax","[rcx, rcx, *2]"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"memory","display":"[rcx, rcx, *2]","base":"rcx","index":"rcx","index_modifier":"*2","displacement":0,"displacement_hex":"0x0","writeback":false,"writeback_suffix":null}],"rendered":"lea eax, [rcx, rcx, *2]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d0449","label":null,"comment":null},{"address":2102136,"size":3,"mnemonic":"add","operands":["eax","#0xfffffffffffffffd"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"immediate_signed","display":"#0xfffffffffffffffd","value":-3,"value_hex":"0xfffffffffffffffd"}],"rendered":"add eax, #0xfffffffffffffffd","references":[],"annotations":[],"recovered_values":[],"bytes":"83c0fd","label":null,"comment":null},{"address":2102139,"size":2,"mnemonic":"jmp","operands":["0x201385"],"structured_operands":[{"type":"label","display":"0x201385","target":2102149,"target_hex":"0x201385"}],"rendered":"jmp 0x201385","references":[],"annotations":[],"recovered_values":[],"bytes":"eb08","label":null,"comment":null},{"address":2102141,"size":5,"mnemonic":"mov","operands":["eax","#0xffffffff"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"immediate_unsigned","display":"#0xffffffff","value":4294967295,"value_hex":"0xffffffff"}],"rendered":"mov eax, #0xffffffff","references":[],"annotations":[],"recovered_values":[],"bytes":"b8ffffffff","label":null,"comment":null},{"address":2102146,"size":1,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"bytes":"c3","label":null,"comment":null},{"address":2102147,"size":2,"mnemonic":"xor","operands":["eax","eax"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"register","display":"eax","register":"eax"}],"rendered":"xor eax, eax","references":[],"annotations":[],"recovered_values":[],"bytes":"31c0","label":null,"comment":null},{"address":2102149,"size":6,"mnemonic":"mov","operands":["[rip, #0x1055]","eax"],"structured_operands":[{"type":"memory","display":"[rip, #0x1055]","base":"rip","index":null,"index_modifier":null,"displacement":4181,"displacement_hex":"0x1055","writeback":false,"writeback_suffix":null},{"type":"register","display":"eax","register":"eax"}],"rendered":"mov [rip, #0x1055], eax","references":[],"annotations":[],"recovered_values":[],"bytes":"890555100000","label":null,"comment":null},{"address":2102155,"size":2,"mnemonic":"inc","operands":["eax"],"structured_operands":[{"type":"register","display":"eax","register":"eax"}],"rendered":"inc eax","references":[],"annotations":[],"recovered_values":[],"bytes":"ffc0","label":null,"comment":null},{"address":2102157,"size":1,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"bytes":"c3","label":null,"comment":null}],"stopped":null}}
+stderr:
+=== json ["--show-references"]
+exit: Some(0)
+stdout:
+{"schema_version":1,"command":"disasm","data":{"target":"first_exit","start_address":2102112,"end_address":2102158,"window_end":2102158,"bytes_len":46,"decoded_bytes":46,"instruction_count":17,"stop_reason":"TargetRangeEnd","instructions":[{"address":2102112,"size":2,"mnemonic":"test","operands":["edi","edi"],"structured_operands":[{"type":"register","display":"edi","register":"edi"},{"type":"register","display":"edi","register":"edi"}],"rendered":"test edi, edi","references":[],"annotations":[],"recovered_values":[],"bytes":"85ff","label":"first_exit","comment":null},{"address":2102114,"size":2,"mnemonic":"js","operands":["0x20137d"],"structured_operands":[{"type":"label","display":"0x20137d","target":2102141,"target_hex":"0x20137d"}],"rendered":"js 0x20137d","references":[{"type":"branch","target":2102141}],"annotations":[],"recovered_values":[],"bytes":"7819","label":null,"comment":null},{"address":2102116,"size":2,"mnemonic":"je","operands":["0x201383"],"structured_operands":[{"type":"label","display":"0x201383","target":2102147,"target_hex":"0x201383"}],"rendered":"je 0x201383","references":[{"type":"branch","target":2102147}],"annotations":[],"recovered_values":[],"bytes":"741d","label":null,"comment":null},{"address":2102118,"size":3,"mnemonic":"lea","operands":["eax","[rdi, #0xffffffffffffffff]"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"memory","display":"[rdi, #0xffffffffffffffff]","base":"rdi","index":null,"index_modifier":null,"displacement":-1,"displacement_hex":"0xffffffffffffffff","writeback":false,"writeback_suffix":null}],"rendered":"lea eax, [rdi, #0xffffffffffffffff]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d47ff","label":null,"comment":null},{"address":2102121,"size":3,"mnemonic":"lea","operands":["ecx","[rdi, #0xfffffffffffffffe]"],"structured_operands":[{"type":"register","display":"ecx","register":"ecx"},{"type":"memory","display":"[rdi, #0xfffffffffffffffe]","base":"rdi","index":null,"index_modifier":null,"displacement":-2,"displacement_hex":"0xfffffffffffffffe","writeback":false,"writeback_suffix":null}],"rendered":"lea ecx, [rdi, #0xfffffffffffffffe]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d4ffe","label":null,"comment":null},{"address":2102124,"size":4,"mnemonic":"imul","operands":["rcx","rax"],"structured_operands":[{"type":"register","display":"rcx","register":"rcx"},{"type":"register","display":"rax","register":"rax"}],"rendered":"imul rcx, rax","references":[],"annotations":[],"recovered_values":[],"bytes":"480fafc8","label":null,"comment":null},{"address":2102128,"size":3,"mnemonic":"shr","operands":["rcx","#0x1"],"structured_operands":[{"type":"register","display":"rcx","register":"rcx"},{"type":"immediate_unsigned","display":"#0x1","value":1,"value_hex":"0x1"}],"rendered":"shr rcx, #0x1","references":[],"annotations":[],"recovered_values":[],"bytes":"48d1e9","label":null,"comment":null},{"address":2102131,"size":2,"mnemonic":"add","operands":["ecx","edi"],"structured_operands":[{"type":"register","display":"ecx","register":"ecx"},{"type":"register","display":"edi","register":"edi"}],"rendered":"add ecx, edi","references":[],"annotations":[],"recovered_values":[],"bytes":"01f9","label":null,"comment":null},{"address":2102133,"size":3,"mnemonic":"lea","operands":["eax","[rcx, rcx, *2]"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"memory","display":"[rcx, rcx, *2]","base":"rcx","index":"rcx","index_modifier":"*2","displacement":0,"displacement_hex":"0x0","writeback":false,"writeback_suffix":null}],"rendered":"lea eax, [rcx, rcx, *2]","references":[],"annotations":[],"recovered_values":[],"bytes":"8d0449","label":null,"comment":null},{"address":2102136,"size":3,"mnemonic":"add","operands":["eax","#0xfffffffffffffffd"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"immediate_signed","display":"#0xfffffffffffffffd","value":-3,"value_hex":"0xfffffffffffffffd"}],"rendered":"add eax, #0xfffffffffffffffd","references":[],"annotations":[],"recovered_values":[],"bytes":"83c0fd","label":null,"comment":null},{"address":2102139,"size":2,"mnemonic":"jmp","operands":["0x201385"],"structured_operands":[{"type":"label","display":"0x201385","target":2102149,"target_hex":"0x201385"}],"rendered":"jmp 0x201385","references":[{"type":"branch","target":2102149}],"annotations":[],"recovered_values":[],"bytes":"eb08","label":null,"comment":null},{"address":2102141,"size":5,"mnemonic":"mov","operands":["eax","#0xffffffff"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"immediate_unsigned","display":"#0xffffffff","value":4294967295,"value_hex":"0xffffffff"}],"rendered":"mov eax, #0xffffffff","references":[],"annotations":[],"recovered_values":[],"bytes":"b8ffffffff","label":null,"comment":null},{"address":2102146,"size":1,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"bytes":"c3","label":null,"comment":null},{"address":2102147,"size":2,"mnemonic":"xor","operands":["eax","eax"],"structured_operands":[{"type":"register","display":"eax","register":"eax"},{"type":"register","display":"eax","register":"eax"}],"rendered":"xor eax, eax","references":[],"annotations":[],"recovered_values":[],"bytes":"31c0","label":null,"comment":null},{"address":2102149,"size":6,"mnemonic":"mov","operands":["[rip, #0x1055]","eax"],"structured_operands":[{"type":"memory","display":"[rip, #0x1055]","base":"rip","index":null,"index_modifier":null,"displacement":4181,"displacement_hex":"0x1055","writeback":false,"writeback_suffix":null},{"type":"register","display":"eax","register":"eax"}],"rendered":"mov [rip, #0x1055], eax","references":[{"type":"data","target":2106336}],"annotations":[],"recovered_values":[],"bytes":"890555100000","label":null,"comment":null},{"address":2102155,"size":2,"mnemonic":"inc","operands":["eax"],"structured_operands":[{"type":"register","display":"eax","register":"eax"}],"rendered":"inc eax","references":[],"annotations":[],"recovered_values":[],"bytes":"ffc0","label":null,"comment":null},{"address":2102157,"size":1,"mnemonic":"ret","operands":[],"structured_operands":[],"rendered":"ret","references":[],"annotations":[],"recovered_values":[],"bytes":"c3","label":null,"comment":null}],"stopped":null}}
+stderr:
+=== json-pretty []
+exit: Some(0)
+stdout:
+{
+  "schema_version": 1,
+  "command": "disasm",
+  "data": {
+    "target": "first_exit",
+    "start_address": 2102112,
+    "end_address": 2102158,
+    "window_end": 2102158,
+    "bytes_len": 46,
+    "decoded_bytes": 46,
+    "instruction_count": 17,
+    "stop_reason": "TargetRangeEnd",
+    "instructions": [
+      {
+        "address": 2102112,
+        "size": 2,
+        "mnemonic": "test",
+        "operands": [
+          "edi",
+          "edi"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          },
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          }
+        ],
+        "rendered": "test edi, edi",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "85ff",
+        "label": "first_exit",
+        "comment": null
+      },
+      {
+        "address": 2102114,
+        "size": 2,
+        "mnemonic": "js",
+        "operands": [
+          "0x20137d"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x20137d",
+            "target": 2102141,
+            "target_hex": "0x20137d"
+          }
+        ],
+        "rendered": "js 0x20137d",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "7819",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102116,
+        "size": 2,
+        "mnemonic": "je",
+        "operands": [
+          "0x201383"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x201383",
+            "target": 2102147,
+            "target_hex": "0x201383"
+          }
+        ],
+        "rendered": "je 0x201383",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "741d",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102118,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "eax",
+          "[rdi, #0xffffffffffffffff]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "memory",
+            "display": "[rdi, #0xffffffffffffffff]",
+            "base": "rdi",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -1,
+            "displacement_hex": "0xffffffffffffffff",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea eax, [rdi, #0xffffffffffffffff]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d47ff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102121,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "ecx",
+          "[rdi, #0xfffffffffffffffe]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "ecx",
+            "register": "ecx"
+          },
+          {
+            "type": "memory",
+            "display": "[rdi, #0xfffffffffffffffe]",
+            "base": "rdi",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -2,
+            "displacement_hex": "0xfffffffffffffffe",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea ecx, [rdi, #0xfffffffffffffffe]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d4ffe",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102124,
+        "size": 4,
+        "mnemonic": "imul",
+        "operands": [
+          "rcx",
+          "rax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "rcx",
+            "register": "rcx"
+          },
+          {
+            "type": "register",
+            "display": "rax",
+            "register": "rax"
+          }
+        ],
+        "rendered": "imul rcx, rax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "480fafc8",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102128,
+        "size": 3,
+        "mnemonic": "shr",
+        "operands": [
+          "rcx",
+          "#0x1"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "rcx",
+            "register": "rcx"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x1",
+            "value": 1,
+            "value_hex": "0x1"
+          }
+        ],
+        "rendered": "shr rcx, #0x1",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "48d1e9",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102131,
+        "size": 2,
+        "mnemonic": "add",
+        "operands": [
+          "ecx",
+          "edi"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "ecx",
+            "register": "ecx"
+          },
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          }
+        ],
+        "rendered": "add ecx, edi",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "01f9",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102133,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "eax",
+          "[rcx, rcx, *2]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "memory",
+            "display": "[rcx, rcx, *2]",
+            "base": "rcx",
+            "index": "rcx",
+            "index_modifier": "*2",
+            "displacement": 0,
+            "displacement_hex": "0x0",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea eax, [rcx, rcx, *2]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d0449",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102136,
+        "size": 3,
+        "mnemonic": "add",
+        "operands": [
+          "eax",
+          "#0xfffffffffffffffd"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "immediate_signed",
+            "display": "#0xfffffffffffffffd",
+            "value": -3,
+            "value_hex": "0xfffffffffffffffd"
+          }
+        ],
+        "rendered": "add eax, #0xfffffffffffffffd",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "83c0fd",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102139,
+        "size": 2,
+        "mnemonic": "jmp",
+        "operands": [
+          "0x201385"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x201385",
+            "target": 2102149,
+            "target_hex": "0x201385"
+          }
+        ],
+        "rendered": "jmp 0x201385",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "eb08",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102141,
+        "size": 5,
+        "mnemonic": "mov",
+        "operands": [
+          "eax",
+          "#0xffffffff"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0xffffffff",
+            "value": 4294967295,
+            "value_hex": "0xffffffff"
+          }
+        ],
+        "rendered": "mov eax, #0xffffffff",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "b8ffffffff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102146,
+        "size": 1,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "c3",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102147,
+        "size": 2,
+        "mnemonic": "xor",
+        "operands": [
+          "eax",
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "xor eax, eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "31c0",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102149,
+        "size": 6,
+        "mnemonic": "mov",
+        "operands": [
+          "[rip, #0x1055]",
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "memory",
+            "display": "[rip, #0x1055]",
+            "base": "rip",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4181,
+            "displacement_hex": "0x1055",
+            "writeback": false,
+            "writeback_suffix": null
+          },
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "mov [rip, #0x1055], eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "890555100000",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102155,
+        "size": 2,
+        "mnemonic": "inc",
+        "operands": [
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "inc eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "ffc0",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102157,
+        "size": 1,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "c3",
+        "label": null,
+        "comment": null
+      }
+    ],
+    "stopped": null
+  }
+}
+stderr:
+=== json-pretty ["--no-annotations"]
+exit: Some(0)
+stdout:
+{
+  "schema_version": 1,
+  "command": "disasm",
+  "data": {
+    "target": "0x201360",
+    "start_address": 2102112,
+    "end_address": 2102158,
+    "window_end": 2102158,
+    "bytes_len": 46,
+    "decoded_bytes": 46,
+    "instruction_count": 17,
+    "stop_reason": "TargetRangeEnd",
+    "instructions": [
+      {
+        "address": 2102112,
+        "size": 2,
+        "mnemonic": "test",
+        "operands": [
+          "edi",
+          "edi"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          },
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          }
+        ],
+        "rendered": "test edi, edi",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "85ff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102114,
+        "size": 2,
+        "mnemonic": "js",
+        "operands": [
+          "0x20137d"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x20137d",
+            "target": 2102141,
+            "target_hex": "0x20137d"
+          }
+        ],
+        "rendered": "js 0x20137d",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "7819",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102116,
+        "size": 2,
+        "mnemonic": "je",
+        "operands": [
+          "0x201383"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x201383",
+            "target": 2102147,
+            "target_hex": "0x201383"
+          }
+        ],
+        "rendered": "je 0x201383",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "741d",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102118,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "eax",
+          "[rdi, #0xffffffffffffffff]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "memory",
+            "display": "[rdi, #0xffffffffffffffff]",
+            "base": "rdi",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -1,
+            "displacement_hex": "0xffffffffffffffff",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea eax, [rdi, #0xffffffffffffffff]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d47ff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102121,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "ecx",
+          "[rdi, #0xfffffffffffffffe]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "ecx",
+            "register": "ecx"
+          },
+          {
+            "type": "memory",
+            "display": "[rdi, #0xfffffffffffffffe]",
+            "base": "rdi",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -2,
+            "displacement_hex": "0xfffffffffffffffe",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea ecx, [rdi, #0xfffffffffffffffe]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d4ffe",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102124,
+        "size": 4,
+        "mnemonic": "imul",
+        "operands": [
+          "rcx",
+          "rax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "rcx",
+            "register": "rcx"
+          },
+          {
+            "type": "register",
+            "display": "rax",
+            "register": "rax"
+          }
+        ],
+        "rendered": "imul rcx, rax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "480fafc8",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102128,
+        "size": 3,
+        "mnemonic": "shr",
+        "operands": [
+          "rcx",
+          "#0x1"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "rcx",
+            "register": "rcx"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x1",
+            "value": 1,
+            "value_hex": "0x1"
+          }
+        ],
+        "rendered": "shr rcx, #0x1",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "48d1e9",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102131,
+        "size": 2,
+        "mnemonic": "add",
+        "operands": [
+          "ecx",
+          "edi"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "ecx",
+            "register": "ecx"
+          },
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          }
+        ],
+        "rendered": "add ecx, edi",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "01f9",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102133,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "eax",
+          "[rcx, rcx, *2]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "memory",
+            "display": "[rcx, rcx, *2]",
+            "base": "rcx",
+            "index": "rcx",
+            "index_modifier": "*2",
+            "displacement": 0,
+            "displacement_hex": "0x0",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea eax, [rcx, rcx, *2]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d0449",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102136,
+        "size": 3,
+        "mnemonic": "add",
+        "operands": [
+          "eax",
+          "#0xfffffffffffffffd"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "immediate_signed",
+            "display": "#0xfffffffffffffffd",
+            "value": -3,
+            "value_hex": "0xfffffffffffffffd"
+          }
+        ],
+        "rendered": "add eax, #0xfffffffffffffffd",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "83c0fd",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102139,
+        "size": 2,
+        "mnemonic": "jmp",
+        "operands": [
+          "0x201385"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x201385",
+            "target": 2102149,
+            "target_hex": "0x201385"
+          }
+        ],
+        "rendered": "jmp 0x201385",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "eb08",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102141,
+        "size": 5,
+        "mnemonic": "mov",
+        "operands": [
+          "eax",
+          "#0xffffffff"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0xffffffff",
+            "value": 4294967295,
+            "value_hex": "0xffffffff"
+          }
+        ],
+        "rendered": "mov eax, #0xffffffff",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "b8ffffffff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102146,
+        "size": 1,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "c3",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102147,
+        "size": 2,
+        "mnemonic": "xor",
+        "operands": [
+          "eax",
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "xor eax, eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "31c0",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102149,
+        "size": 6,
+        "mnemonic": "mov",
+        "operands": [
+          "[rip, #0x1055]",
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "memory",
+            "display": "[rip, #0x1055]",
+            "base": "rip",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4181,
+            "displacement_hex": "0x1055",
+            "writeback": false,
+            "writeback_suffix": null
+          },
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "mov [rip, #0x1055], eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "890555100000",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102155,
+        "size": 2,
+        "mnemonic": "inc",
+        "operands": [
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "inc eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "ffc0",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102157,
+        "size": 1,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "c3",
+        "label": null,
+        "comment": null
+      }
+    ],
+    "stopped": null
+  }
+}
+stderr:
+=== json-pretty ["--show-references"]
+exit: Some(0)
+stdout:
+{
+  "schema_version": 1,
+  "command": "disasm",
+  "data": {
+    "target": "first_exit",
+    "start_address": 2102112,
+    "end_address": 2102158,
+    "window_end": 2102158,
+    "bytes_len": 46,
+    "decoded_bytes": 46,
+    "instruction_count": 17,
+    "stop_reason": "TargetRangeEnd",
+    "instructions": [
+      {
+        "address": 2102112,
+        "size": 2,
+        "mnemonic": "test",
+        "operands": [
+          "edi",
+          "edi"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          },
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          }
+        ],
+        "rendered": "test edi, edi",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "85ff",
+        "label": "first_exit",
+        "comment": null
+      },
+      {
+        "address": 2102114,
+        "size": 2,
+        "mnemonic": "js",
+        "operands": [
+          "0x20137d"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x20137d",
+            "target": 2102141,
+            "target_hex": "0x20137d"
+          }
+        ],
+        "rendered": "js 0x20137d",
+        "references": [
+          {
+            "type": "branch",
+            "target": 2102141
+          }
+        ],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "7819",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102116,
+        "size": 2,
+        "mnemonic": "je",
+        "operands": [
+          "0x201383"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x201383",
+            "target": 2102147,
+            "target_hex": "0x201383"
+          }
+        ],
+        "rendered": "je 0x201383",
+        "references": [
+          {
+            "type": "branch",
+            "target": 2102147
+          }
+        ],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "741d",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102118,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "eax",
+          "[rdi, #0xffffffffffffffff]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "memory",
+            "display": "[rdi, #0xffffffffffffffff]",
+            "base": "rdi",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -1,
+            "displacement_hex": "0xffffffffffffffff",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea eax, [rdi, #0xffffffffffffffff]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d47ff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102121,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "ecx",
+          "[rdi, #0xfffffffffffffffe]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "ecx",
+            "register": "ecx"
+          },
+          {
+            "type": "memory",
+            "display": "[rdi, #0xfffffffffffffffe]",
+            "base": "rdi",
+            "index": null,
+            "index_modifier": null,
+            "displacement": -2,
+            "displacement_hex": "0xfffffffffffffffe",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea ecx, [rdi, #0xfffffffffffffffe]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d4ffe",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102124,
+        "size": 4,
+        "mnemonic": "imul",
+        "operands": [
+          "rcx",
+          "rax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "rcx",
+            "register": "rcx"
+          },
+          {
+            "type": "register",
+            "display": "rax",
+            "register": "rax"
+          }
+        ],
+        "rendered": "imul rcx, rax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "480fafc8",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102128,
+        "size": 3,
+        "mnemonic": "shr",
+        "operands": [
+          "rcx",
+          "#0x1"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "rcx",
+            "register": "rcx"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0x1",
+            "value": 1,
+            "value_hex": "0x1"
+          }
+        ],
+        "rendered": "shr rcx, #0x1",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "48d1e9",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102131,
+        "size": 2,
+        "mnemonic": "add",
+        "operands": [
+          "ecx",
+          "edi"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "ecx",
+            "register": "ecx"
+          },
+          {
+            "type": "register",
+            "display": "edi",
+            "register": "edi"
+          }
+        ],
+        "rendered": "add ecx, edi",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "01f9",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102133,
+        "size": 3,
+        "mnemonic": "lea",
+        "operands": [
+          "eax",
+          "[rcx, rcx, *2]"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "memory",
+            "display": "[rcx, rcx, *2]",
+            "base": "rcx",
+            "index": "rcx",
+            "index_modifier": "*2",
+            "displacement": 0,
+            "displacement_hex": "0x0",
+            "writeback": false,
+            "writeback_suffix": null
+          }
+        ],
+        "rendered": "lea eax, [rcx, rcx, *2]",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "8d0449",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102136,
+        "size": 3,
+        "mnemonic": "add",
+        "operands": [
+          "eax",
+          "#0xfffffffffffffffd"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "immediate_signed",
+            "display": "#0xfffffffffffffffd",
+            "value": -3,
+            "value_hex": "0xfffffffffffffffd"
+          }
+        ],
+        "rendered": "add eax, #0xfffffffffffffffd",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "83c0fd",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102139,
+        "size": 2,
+        "mnemonic": "jmp",
+        "operands": [
+          "0x201385"
+        ],
+        "structured_operands": [
+          {
+            "type": "label",
+            "display": "0x201385",
+            "target": 2102149,
+            "target_hex": "0x201385"
+          }
+        ],
+        "rendered": "jmp 0x201385",
+        "references": [
+          {
+            "type": "branch",
+            "target": 2102149
+          }
+        ],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "eb08",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102141,
+        "size": 5,
+        "mnemonic": "mov",
+        "operands": [
+          "eax",
+          "#0xffffffff"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "immediate_unsigned",
+            "display": "#0xffffffff",
+            "value": 4294967295,
+            "value_hex": "0xffffffff"
+          }
+        ],
+        "rendered": "mov eax, #0xffffffff",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "b8ffffffff",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102146,
+        "size": 1,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "c3",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102147,
+        "size": 2,
+        "mnemonic": "xor",
+        "operands": [
+          "eax",
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          },
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "xor eax, eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "31c0",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102149,
+        "size": 6,
+        "mnemonic": "mov",
+        "operands": [
+          "[rip, #0x1055]",
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "memory",
+            "display": "[rip, #0x1055]",
+            "base": "rip",
+            "index": null,
+            "index_modifier": null,
+            "displacement": 4181,
+            "displacement_hex": "0x1055",
+            "writeback": false,
+            "writeback_suffix": null
+          },
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "mov [rip, #0x1055], eax",
+        "references": [
+          {
+            "type": "data",
+            "target": 2106336
+          }
+        ],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "890555100000",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102155,
+        "size": 2,
+        "mnemonic": "inc",
+        "operands": [
+          "eax"
+        ],
+        "structured_operands": [
+          {
+            "type": "register",
+            "display": "eax",
+            "register": "eax"
+          }
+        ],
+        "rendered": "inc eax",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "ffc0",
+        "label": null,
+        "comment": null
+      },
+      {
+        "address": 2102157,
+        "size": 1,
+        "mnemonic": "ret",
+        "operands": [],
+        "structured_operands": [],
+        "rendered": "ret",
+        "references": [],
+        "annotations": [],
+        "recovered_values": [],
+        "bytes": "c3",
+        "label": null,
+        "comment": null
+      }
+    ],
+    "stopped": null
+  }
+}
+stderr:

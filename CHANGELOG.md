@@ -10,6 +10,40 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- `decompile` folds the exact prologue and epilogue boilerplate into one
+  line under the signature, `// elided: <reasons> (<N> instructions)`: the
+  save and restore of callee-saved registers (arm64 `x19` to `x30`; x86_64
+  `rbx`, `rbp`, `r12` to `r15`), the `sp` adjustments around them (`stp ...,
+  [sp, #-N]!`, `sub sp, sp, #N`, `push`, `pop`, `leave`) and the frame
+  pointer setup. A pair folds only when it is exact: the register is not
+  read or written before its save, every return restores it from the same
+  slot, and nothing else reads or writes that slot (a read through a copy
+  of `sp` counts); otherwise the lines stay. The `sp` adjustments fold only
+  when every visible line that names `sp` sees the same `sp`; the frame
+  pointer setup stays (`fp = (sp + 0x10);`) while a visible line names the
+  frame pointer. The rule for the addresses: a folded instruction's address
+  is on the fold line (its `source_addresses`, kind `elided`) and in the
+  `elided` array with its real mnemonic and a reason (`callee-saved
+  register save`, `callee-saved register restore`, `stack frame setup`,
+  `stack frame teardown`, `frame pointer setup`), and never on a body line.
+  `<N>` counts the instructions the fold line names, which are the `elided`
+  entries with those reasons; pointer authentication and other entries
+  without a line are in `elided` but not in `<N>`. `--addresses` shows the
+  first folded address on the fold line.
+- ELF: the PLT entries of a linked x86_64 or aarch64 image are named from
+  their imports. Each entry (`.plt`, `.plt.sec`, `.plt.got`) is matched to
+  the dynamic relocation (`JUMP_SLOT`, `GLOB_DAT`) of the GOT slot its code
+  jumps through, so a call into the PLT carries a stub reference with the
+  import's name (no version), and the pseudocode shows `abort()` and
+  `printf(...)` instead of `sub_10d0()`. An entry with no matching
+  relocation stays unnamed. The undefined symbols of an object file are
+  reported as stub references the same way. The scan decodes at most
+  `(relocations + 4) * 32` bytes of PLT code (at most 8 MiB, plus 32 bytes of
+  overlap per step) once per image, whatever the section headers claim; pointer-authenticated aarch64
+  entries are named; the stub kind is non-lazy when the image binds at load (`DT_BIND_NOW`,
+  `DF_BIND_NOW`, `DF_1_NOW`); one slot bound twice to one name keeps it. When
+  the 8 MiB ceiling will cut the scan, the load records a
+  `plt_scan_ceiling` note.
 - Decompiler: a direct call to an imported function that never returns
   (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
   `__chk_fail`, `__fortify_fail`, `__longjmp_chk`, `__assert_rtn`,
@@ -21,8 +55,8 @@ GitHub prerelease conventions:
   the bytes after it start a block of their own instead of reading as
   running after the call. Only an import counts, matched by exact C name
   (one Mach-O leading underscore removed); a function defined in the image
-  or a name the user gave never ends a path. Today that is the Mach-O stub
-  imports; ELF PLT calls are not named yet (#515).
+  or a name the user gave never ends a path. That covers the Mach-O stub
+  imports and, with the ELF PLT names (#515), the ELF PLT calls.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts
@@ -44,8 +78,9 @@ GitHub prerelease conventions:
   Measured on a project of 13,146 functions (x86_64 Linux container,
   debug build): 1,000 renames applied in about 9 s and 10,000 in about
   280 s, because each annotation was a transaction of its own. The bulk
-  commands now store each actor's annotations in one transaction through
-  `put_annotations`. On a project of 128,686 functions (debug build), 1,000
+  commands now store all their annotations, of every actor, in one
+  transaction through `put_annotations_of_actors`; a write that fails
+  stores nothing and says so (`write_failed`: "nothing was written"). On a project of 128,686 functions (debug build), 1,000
   renames took 9.9 s with one write at a time and 3.4 s with the batch;
   10,000 took 6.7 s with the batch.
   A bulk change never gives a name that another function holds, counting
