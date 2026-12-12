@@ -1,7 +1,9 @@
 //! DEC-F06: calls render with the callee's name when the disassembly
 //! knows it. An import reached through a stub renders by its C name
 //! (`atoi();`), a function of the image by its symbol (`_helper();`).
-//! A call whose target has no name keeps the `sub_<address>();` form.
+//! A call whose target has no name keeps the `sub_<address>(...)` form.
+//! The tests read the callee only: the arguments of a call are the
+//! subject of `call_arguments.rs`.
 //!
 //! Every function here is read from a fixture binary through the real
 //! loader, disassembler, lift and renderer.
@@ -39,8 +41,21 @@ fn call_lines(pseudocode: &damsel_decomp::Pseudocode) -> Vec<String> {
         .lines
         .iter()
         .map(|line| line.text.trim().to_string())
-        .filter(|text| text.ends_with("();") || text.contains("call_"))
+        .filter_map(|text| call_without_arguments(&text))
         .collect()
+}
+
+/// `callee();` for a line that is a direct call, whatever its arguments
+/// (and every other `call_...` line as it is); `None` for any other line.
+fn call_without_arguments(text: &str) -> Option<String> {
+    if text.contains("call_") {
+        return Some(text.to_string());
+    }
+    let callee = text.strip_suffix(");")?.split('(').next()?;
+    if callee.is_empty() || callee.contains([' ', '*', '[', '=']) {
+        return None;
+    }
+    Some(format!("{callee}();"))
 }
 
 fn arm64_calls(fixture: &str, symbol: &str) -> Vec<String> {
@@ -96,7 +111,7 @@ fn named_call_keeps_its_instruction_address() {
     let line = pseudocode
         .lines
         .iter()
-        .find(|line| line.text.trim() == "atoi();")
+        .find(|line| line.text.trim().starts_with("atoi("))
         .unwrap_or_else(|| panic!("no atoi line: {:#?}", call_lines(&pseudocode)));
     assert!(
         line.source_addresses.contains(&atoi_site),

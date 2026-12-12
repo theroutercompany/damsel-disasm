@@ -1646,43 +1646,51 @@ fn hold_index(project_dir: &Path) -> rusqlite::Connection {
     conn
 }
 
-/// With `require` and an index that another process holds, the commands
-/// that read it fail with `store_error`; the facts answer in `auto`.
+/// With an index that another process holds, the commands that read it
+/// fail with `store_error` in `auto` and `require` alike; `off` reads the
+/// facts.
 #[test]
-fn require_with_a_held_index_is_a_store_error() {
+fn a_held_index_is_a_store_error_unless_off() {
     let project = loops();
-    let expected: Vec<Run> = [
-        vec!["query", "--callers-of", "_leaf", "--depth", "2"],
-        vec!["callgraph", "--root", "_top"],
-        vec!["summary", "--function", "_leaf"],
-    ]
-    .iter()
-    .map(|command| {
-        let (name, rest) = command.split_first().expect("command");
-        project.json(Mode::Off, name, rest)
-    })
-    .collect();
-    let _held = hold_index(&project.dir);
-    let commands: [&[&str]; 3] = [
+    let commands: [&[&str]; 2] = [
         &["query", "--callers-of", "_leaf", "--depth", "2"],
         &["callgraph", "--root", "_top"],
-        &["summary", "--function", "_leaf"],
     ];
+    let expected: Vec<Run> = commands
+        .iter()
+        .map(|command| {
+            let (name, rest) = command.split_first().expect("command");
+            project.json(Mode::Off, name, rest)
+        })
+        .collect();
+    let _held = hold_index(&project.dir);
     for (command, facts) in commands.iter().zip(&expected) {
         let (name, rest) = command.split_first().expect("command");
         let failed = project.json(Mode::Require, name, rest);
         assert_eq!(failed.error()["code"], "store_error", "{command:?}");
-        // Without `require` the facts answer, with the bytes of `off`.
+        // `auto` fails likewise and names the explicit way to read the facts.
         let auto = project.json(Mode::Default, name, rest);
-        assert_eq!(&auto, facts, "{command:?}");
+        let error = auto.error();
+        assert_eq!(error["code"], "store_error", "{command:?}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("DAMSEL_NAV_INDEX=off")),
+            "{command:?}: {error}"
+        );
+        assert_eq!(&project.json(Mode::Off, name, rest), facts, "{command:?}");
     }
+    // `summary` reads the index for the report itself.
+    let failed = project.json(Mode::Default, "summary", &["--function", "_leaf"]);
+    assert_eq!(failed.error()["code"], "store_error", "{failed:?}");
 }
 
-/// `summary --markdown` prints no callers, so it does not read the index
-/// or the call edges: no index is built, a bad mode is not looked at, and
-/// a held index does not matter.
+/// `summary --markdown` prints no callers, so it does not read the call
+/// edges and does not look at a bad mode. The report itself is read from
+/// the index like every reader's: a missing index is built, and a held one
+/// is a `store_error`.
 #[test]
-fn summary_markdown_does_not_touch_the_index() {
+fn summary_builds_the_index_and_reads_the_facts_only_when_off() {
     let project = loops();
     project.remove_index();
     let markdown = project.text(
@@ -1691,26 +1699,25 @@ fn summary_markdown_does_not_touch_the_index() {
         &["--function", "_leaf", "--markdown"],
     );
     assert!(!markdown.ok().is_empty(), "{markdown:?}");
-    assert!(!project.dir.join("nav.db").exists(), "an index was built");
+    assert!(project.dir.join("nav.db").exists(), "the index was built");
 
-    let bogus = project.text(
-        Mode::Bogus,
-        "summary",
-        &["--function", "_leaf", "--markdown"],
-    );
-    assert_eq!(bogus, markdown);
+    // An unknown mode is an error for every form of the summary.
+    for args in [&["--function", "_leaf", "--markdown"][..], &["--function", "_leaf"][..]] {
+        let bogus = project.json(Mode::Bogus, "summary", args);
+        assert_eq!(bogus.error()["code"], "invalid_args", "{bogus:?}");
+    }
 
-    // Build the index, hold it, and ask for `require`.
-    project.text(Mode::Default, "index", &[]).ok();
-    assert!(project.dir.join("nav.db").exists());
+    // A held index is an error, not a read of the facts.
     let _held = hold_index(&project.dir);
-    let required = project.text(
+    let held = project.json(
         Mode::Require,
         "summary",
         &["--function", "_leaf", "--markdown"],
     );
-    assert_eq!(required, markdown);
-    // The listing of callers does look at the mode.
-    let plain = project.json(Mode::Bogus, "summary", &["--function", "_leaf"]);
-    assert_eq!(plain.error()["code"], "invalid_args", "{plain:?}");
+    assert_eq!(held.error()["code"], "store_error", "{held:?}");
+
+    // `off` is the explicit way to read the facts: the held index is not
+    // touched and the answer is the same.
+    let off = project.text(Mode::Off, "summary", &["--function", "_leaf", "--markdown"]);
+    assert_eq!(off, markdown);
 }

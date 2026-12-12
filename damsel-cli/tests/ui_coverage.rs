@@ -591,8 +591,8 @@ fn every_answer(project: &Project, server: &UiServer) -> Vec<Value> {
 }
 
 /// The coverage route says the same with a current index, with no index
-/// and with an index of an older project state, and it neither creates a
-/// missing index nor rebuilds a stale one.
+/// and with an index of an older project state; it builds a missing index
+/// and rebuilds a stale one, and never counts the facts.
 fn coverage_answers_in_every_index_state(project: &Project, function: &str) {
     let server = UiServer::spawn();
     let index = project.index_file();
@@ -604,7 +604,8 @@ fn coverage_answers_in_every_index_state(project: &Project, function: &str) {
     // No index: an older project, or one whose index was deleted.
     project.remove_index();
     assert_eq!(every_answer(project, &server), expected, "no index");
-    assert!(!index.exists(), "the route does not create the index");
+    assert!(index.is_file(), "the route builds the missing index");
+    project.remove_index();
 
     // An annotation moves the project on; with no index file there is
     // nothing to patch, so the index put back is one of an older state.
@@ -618,11 +619,12 @@ fn coverage_answers_in_every_index_state(project: &Project, function: &str) {
     project.remove_index();
     std::fs::write(&index, &built).expect("restore index");
     assert_eq!(every_answer(project, &server), expected, "stale index");
-    assert_eq!(
+    assert_ne!(
         std::fs::read(&index).expect("read index"),
         built,
-        "the route does not rebuild the index"
+        "the route rebuilds the stale index"
     );
+    project.remove_index();
 
     // `index` brings it up to date, and the answers stay.
     let report = project.cli(&["--format", "json", "index"]);
@@ -812,12 +814,14 @@ fn ui_project_coverage_estimates_the_extent_of_a_function_without_a_size() {
     // With the bounds that end at the first return, as an older analysis
     // stored them: the bounds are certain, and `main_func` runs on from
     // 0x4b to the next function at 0x4f, the four bytes of an estimate.
-    // The facts and the index give the same numbers.
+    // The route builds the index of the changed project and the numbers
+    // are the same from a rebuilt one.
     stripped.remove_index();
     add_bound(&stripped, 0x40, 0x4b);
     add_bound(&stripped, 0x4f, 0x50);
     let from_facts = stripped.coverage(&server, &[]);
-    assert!(!stripped.index_file().exists());
+    assert!(stripped.index_file().exists());
+    stripped.remove_index();
     let report = stripped.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(stripped.coverage(&server, &[]), from_facts);

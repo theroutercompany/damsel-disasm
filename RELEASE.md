@@ -1,17 +1,19 @@
 # Release Runbook
 
-This repo is currently configured for **private GitHub Releases only**.
+This repo publishes GitHub Releases from tags. The workspace is still
+`UNLICENSED`: the final public license decision is deferred, so a release
+grants no license beyond what the owner states.
 
 What is enabled in this pass:
 - one macOS arm64 CLI release artifact
 - one mutable nightly prerelease named `nightly`
 - semver-tagged beta prereleases such as `v0.1.0-beta.1`
+- stable releases tagged `vX.Y.Z`, matching the workspace version exactly
 - focused release-time verification
 - checksum generation
 - signing/notarization scaffolding that is conditional on Apple secrets
 
 What is intentionally not enabled yet:
-- public/stable releases
 - crates.io publishing
 - Windows or Linux binary release targets
 - Homebrew, installers, or package-manager integrations
@@ -44,6 +46,25 @@ What is intentionally not enabled yet:
   - commit SHA
   - macOS arm64 install instructions
   - host/degraded-support notes
+
+### Stable
+
+- Triggered by pushing a tag that is exactly `v<workspace version>`, for
+  example `v1.0.0` for workspace version `1.0.0`.
+- `CHANGELOG.md` must have a `## [X.Y.Z]` section for that version; its
+  text is appended to the release notes, so it is the public description of
+  the release. Validation fails without it.
+- Each stable tag produces one immutable release, marked as the latest
+  release and not as a prerelease.
+
+### Rebuild a tag
+
+If a tag's run fails for a reason outside the code (most often: no macOS
+arm64 runner was acquired), run the `release` workflow by hand with the
+`release_tag` input set to the existing tag (`v1.0.0`, `v1.0.0-beta.2`). It
+builds and publishes that tag's commit on its beta or stable channel.
+A stable rebuild marks that release as the latest one, so rebuild an older
+stable tag only before a newer one exists.
 
 ## Operator Flow
 
@@ -184,7 +205,6 @@ Shared-cache note:
 ## Future Toggle Points
 
 These are intentionally deferred:
-- stable public semver tags and public GitHub Releases
 - notarization/signing as a mandatory gate
 - additional binary targets (Linux / Windows)
 - crates.io publish metadata and publish workflow
