@@ -381,7 +381,7 @@ fn index_and_facts_resolve_alike() {
     };
     assert_eq!(suggestions("_tabel", NameSpace::All), ["_table"]);
     assert!(suggestions("_tabel", NameSpace::Functions).is_empty());
-    assert_eq!(suggestions("import:_mallok", NameSpace::All), ["_malloc"]);
+    assert_eq!(suggestions("import:_mallok", NameSpace::All), ["import:_malloc"]);
     assert_eq!(suggestions("__txt:0", NameSpace::All), ["__TEXT,__text"]);
     assert_eq!(
         suggestions("_f9", NameSpace::Functions),
@@ -453,4 +453,193 @@ fn an_unusable_index_is_read_around() {
         resolver.resolve("_f1", NameSpace::All).unwrap().address,
         Some(0x1100)
     );
+}
+
+#[cfg(debug_assertions)]
+mod probe_work {
+    use super::*;
+
+/// A project of `functions` functions `{prefix}0000000`..., `imports` imports
+/// `_imp_00000`... and `symbols` data symbols `_sym_00000`..., written
+/// through the store.
+fn large_project(dir: &Path, prefix: &str, functions: usize, imports: usize, symbols: usize) -> StoreHandle {
+    let meta = AnalysisProjectMeta {
+        project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
+        name: "large".to_string(),
+        analyzer_version: "0.1.0".to_string(),
+    };
+    let mut store = open_store(&dir.join("p.damsel/project.db"), Create::New, &meta).unwrap();
+    let first = source(&mut store, "large");
+    store.begin_batch().unwrap();
+    for i in 0..functions {
+        let start = 0x1000 + 0x20 * i as u64;
+        let object = format!("function:{start:#x}");
+        put(&mut store, first, &object, "seed", "function_starts");
+        let seed = format!("symbol_table|name={prefix}{i:07}|size=0");
+        put(&mut store, first, &object, "seed", &seed);
+        let bound = format!("{start:#x}-{:#x}|stop=return", start + 0x10);
+        put(&mut store, first, &object, "function_bound", &bound);
+    }
+    for i in 0..imports {
+        let payload = "dylib=/usr/lib/libSystem.B.dylib|lazy=0|weak=0";
+        let object = format!("import:_imp_{i:05}");
+        put(&mut store, first, &object, "import", payload);
+    }
+    for i in 0..symbols {
+        let payload = format!("Data|{:#x}|size=0", 0x9000_0000 + 8 * i as u64);
+        let object = format!("symbol:_sym_{i:05}");
+        put(&mut store, first, &object, "symbol", &payload);
+    }
+    store.commit_batch().unwrap();
+    store
+}
+
+/// What an unknown name suggests, and the steps the name probes of the
+/// index took to find it.
+fn suggestions_and_work(resolver: &Resolver<'_>, expr: &str) -> (Vec<String>, u64) {
+    let _ = nav::take_probe_steps();
+    match resolver.resolve(expr, NameSpace::All) {
+        Err(ResolveError::UnknownName { suggestions, .. }) => {
+            (suggestions, nav::take_probe_steps())
+        }
+        other => panic!("{expr}: {other:?}"),
+    }
+}
+
+/// Imports and symbols past their share of a suggestion pass are probed
+/// by pieces of the query, and a piece that every function contains must
+/// not make that probe walk every function: the work of a pass is bounded
+/// by the number of probes, not by the size of the project.
+#[test]
+fn more_imports_and_symbols_than_their_share_do_not_make_a_miss_dear() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = project_sized(dir.path());
+    drop(nav::open(&store).unwrap());
+    let resolver = Resolver::open_indexed(&store).unwrap().unwrap();
+    // The typos are of a function, a symbol and an import, each of them
+    // past the share, and one is a piece nothing contains.
+    let cases = [
+        ("fn_0006123x", "fn_0006123"),
+        ("xfn_0012499", "fn_0012499"),
+        ("_sym_0300x", "_sym_03000"),
+        ("xsym_03000", "_sym_03000"),
+        ("_imp_0300x", "import:_imp_03000"),
+        ("\"fn_0006123", "fn_0006123"),
+    ];
+    for (typo, expected) in cases {
+        let (suggestions, steps) = suggestions_and_work(&resolver, typo);
+        assert_eq!(
+            suggestions.first().map(String::as_str),
+            Some(expected),
+            "{typo}: {suggestions:?}"
+        );
+        assert!(steps < STEP_BOUND, "{typo}: {steps} steps");
+    }
+}
+
+/// The project of [`more_imports_and_symbols_than_their_share_do_not_make_a_miss_dear`].
+fn project_sized(dir: &Path) -> StoreHandle {
+    // More imports and symbols than their share (a third of 10,000, and a
+    // half of the rest), and enough functions that a probe that walks
+    // them is dear.
+    large_project(dir, "fn_", 30_000, 4_000, 4_000)
+}
+
+/// Steps of the name probes of one pass, above which it reads more than
+/// the matches it is allowed: a probe reads at most `MAX_PIECE_MATCHES`
+/// matches of the trigram table, whatever their kind. A pass takes about
+/// 50,000 steps in this project, and over 200,000 when a probe for imports
+/// or symbols walks every function a piece names (30,000 here).
+const STEP_BOUND: u64 = 100_000;
+
+/// Names that share all the trigrams of a piece that no name contains
+/// (`foo_baz` is not in `foo_bar_baz_...`, but every trigram of it is):
+/// the trigram table examines every row to find that out, and the matches
+/// limit of a probe does not bound that, so the steps of the virtual machine
+/// do not see it. A piece is run only when one of its trigrams names few
+/// rows; the statements run are the signal. Names that are near are still
+/// found, by pieces with a rare trigram.
+#[test]
+fn a_piece_made_of_common_trigrams_is_not_looked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    // More functions than the matches of a probe (2,048).
+    let store = large_project(dir.path(), "foo_bar_baz_", 5_000, 50, 50);
+    drop(nav::open(&store).unwrap());
+    let resolver = Resolver::open_indexed(&store).unwrap().unwrap();
+    let _ = nav::take_phrase_runs();
+    for query in ["foo_baz", "foo_bar_bar_baz"] {
+        let _ = nav::take_phrase_runs();
+        match resolver.resolve(query, NameSpace::All) {
+            Err(ResolveError::UnknownName { .. }) => {}
+            other => panic!("{query}: {other:?}"),
+        }
+        let runs = nav::take_phrase_runs();
+        assert_eq!(runs, 0, "{query}: {runs} trigram statements run");
+    }
+    // A typo in a name with a rare part is found; some piece is run.
+    let mut runs = 0;
+    for (typo, expected) in [
+        ("xoo_bar_baz_0002500", "foo_bar_baz_0002500"),
+        ("_imp_0003x", "import:_imp_00030"),
+        ("xsym_00030", "_sym_00030"),
+    ] {
+        let _ = nav::take_phrase_runs();
+        match resolver.resolve(typo, NameSpace::All) {
+            Err(ResolveError::UnknownName { suggestions, .. }) => {
+                assert_eq!(
+                    suggestions.first().map(String::as_str),
+                    Some(expected),
+                    "{typo}: {suggestions:?}"
+                );
+            }
+            other => panic!("{typo}: {other:?}"),
+        }
+        runs += nav::take_phrase_runs();
+    }
+    assert!(runs > 0, "no piece was run for any typo");
+}
+
+/// Readable forms of the names of [`large_project`] with the prefix
+/// `_ZN3foo3bar10fn_`: `_ZN3foo3bar10fn_0001234` is shown as
+/// `foo::bar::fn_0001234()`. Its trigrams `o::`, `::b` and `:fn` are in
+/// the readable form of every function and in no raw name.
+fn mangled_display(name: &str) -> Option<String> {
+    let number = name.strip_prefix("_ZN3foo3bar10fn_")?;
+    Some(format!("foo::bar::fn_{number}()"))
+}
+
+const MANGLED_SHOWN: nav::NameDisplay<'static> = nav::NameDisplay {
+    id: "resolve-mangled-1",
+    render: &mangled_display,
+};
+
+/// The trigrams of a piece are counted in the readable column too (so that
+/// the limit of the count stops a trigram that only the readable forms
+/// have, which would else be visited in every row that has it). The
+/// counts are not a filter on the answer: a typo of a mangled name in a
+/// project that has readable forms still suggests the near name first.
+/// The cost of the count is not seen by the counters of this module; it is
+/// shown by timing the CLI.
+#[test]
+fn a_typo_of_a_mangled_name_still_suggests_the_near_name_with_readable_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    // More functions than the matches of a probe (2,048).
+    let store = large_project(dir.path(), "_ZN3foo3bar10fn_", 5_000, 50, 50);
+    drop(nav::open_with(&store, &MANGLED_SHOWN).unwrap());
+    let resolver = Resolver::open_indexed(&store).unwrap().unwrap();
+    let cases = [
+        ("_ZN3foo3bar10fn_0001x234", "_ZN3foo3bar10fn_0001234"),
+        ("xN3foo3bar10fn_0001234", "_ZN3foo3bar10fn_0001234"),
+        ("_ZN3foo3bar10fn_0001234x", "_ZN3foo3bar10fn_0001234"),
+    ];
+    for (typo, expected) in cases {
+        let (suggestions, steps) = suggestions_and_work(&resolver, typo);
+        assert_eq!(
+            suggestions.first().map(String::as_str),
+            Some(expected),
+            "{typo}: {suggestions:?}"
+        );
+        assert!(steps < STEP_BOUND, "{typo}: {steps} steps");
+    }
+}
 }

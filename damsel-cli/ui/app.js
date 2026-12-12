@@ -21,6 +21,7 @@ if (inPage) {
       forgetFunctions();
       forgetCalls();
       forgetFindBytes();
+      forgetFindInstructions();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -242,6 +243,19 @@ const elements = !inPage ? {} : {
   findBytesMessage: document.getElementById("find-bytes-message"),
   findBytesList: document.getElementById("find-bytes-list"),
   findBytesMore: document.getElementById("find-bytes-more"),
+  findInsnsButton: document.getElementById("find-insns-button"),
+  findInsnsPane: document.getElementById("find-insns-pane"),
+  findInsnsClose: document.getElementById("find-insns-close"),
+  findInsnsForm: document.getElementById("find-insns-form"),
+  findInsnsQuery: document.getElementById("find-insns-query"),
+  findInsnsSection: document.getElementById("find-insns-section"),
+  findInsnsHint: document.getElementById("find-insns-hint"),
+  findInsnsStatus: document.getElementById("find-insns-status"),
+  findInsnsMessage: document.getElementById("find-insns-message"),
+  findInsnsList: document.getElementById("find-insns-list"),
+  findInsnsMore: document.getElementById("find-insns-more"),
+  findInsnsStop: document.getElementById("find-insns-stop"),
+  findInsnsProgress: document.getElementById("find-insns-progress"),
   functionsButton: document.getElementById("functions-button"),
   functionsPane: document.getElementById("functions-pane"),
   functionsClose: document.getElementById("functions-close"),
@@ -881,6 +895,7 @@ function forgetImage() {
   forgetOverview();
   forgetCalls();
   forgetFindBytes();
+  forgetFindInstructions();
   forgetGraph();
   forgetData();
   previews.clear();
@@ -926,6 +941,7 @@ function adoptImage(image) {
   forgetOverview();
   forgetCalls();
   forgetFindBytes();
+  forgetFindInstructions();
   forgetGraph();
   forgetData();
   previews.clear();
@@ -5020,6 +5036,15 @@ const SHORTCUTS = [
     run: () => toggleFindBytes(),
   },
   {
+    action: "find-instructions",
+    match: [{ key: "a" }],
+    title: "Find instructions in the image",
+    description:
+      "Show or hide the instruction search: a mnemonic and operands as the listing shows them, with * for any text (ret, bl 0x1000004*, mrs * tpidr_el0); in the list, Enter goes to a match and n and p step through them",
+    available: needsImage,
+    run: () => toggleFindInstructions(),
+  },
+  {
     action: "strings",
     match: [{ key: "s" }],
     title: "Show or hide the strings",
@@ -5815,6 +5840,7 @@ function installEventHandlers() {
   installXrefHandlers();
   installStringsHandlers();
   installFindBytesHandlers();
+  installFindInstructionsHandlers();
   installFunctionsHandlers();
   installImportsHandlers();
   installSectionsHandlers();
@@ -7217,6 +7243,7 @@ function toggleStrings() {
   // One panel at a time over the inspector column.
   closeFunctions();
   closeFindBytes();
+  closeFindInstructions();
   closeImports();
   closeSections();
   closeOverview();
@@ -7520,6 +7547,9 @@ function findBytesStatus({ shown, truncated, stopped }) {
   if (!truncated) {
     return shown === 0 ? "No match." : `${matches}.`;
   }
+  if (stopped === "user") {
+    return shown === 0 ? "Search stopped. More goes on." : `Search stopped. ${matches} so far. More goes on.`;
+  }
   if (stopped === "scan_limit") {
     return shown === 0
       ? "No match in the part searched. The server stops a search after a set amount of work; More goes on."
@@ -7547,6 +7577,24 @@ const findBytesBox = {
   message: "",
   opener: null,
 };
+
+// What a page that arrived does to the panel: `{ box, selectFirst }`, the
+// fields to set and whether the list went from empty to non-empty (the
+// first row is then chosen, on whatever page brought it).
+function findBytesAfterPage(box, page) {
+  const held = new Set(box.rows.map((row) => row.address));
+  const rows = [...box.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  return {
+    box: { rows, next: page.next, truncated: page.truncated, stopped: page.stopped },
+    selectFirst: box.rows.length === 0 && rows.length > 0,
+  };
+}
+
+// What the reader's Esc does to a search on its way: it is not finished,
+// and the line says the reader ended it. None when there is no search.
+function findBytesAfterStop(box) {
+  return box.query === null ? {} : { loading: false, truncated: true, stopped: "user" };
+}
 
 function findBytesOpen() {
   return !elements.findBytesPane.hidden;
@@ -7621,6 +7669,9 @@ function renderFindBytes() {
 // Stops the request in flight, if any. The browser drops it; the server may
 // finish it, but a stale search holds nothing else up.
 function abortFindBytes() {
+  if (findBytesBox.controller !== null) {
+    Object.assign(findBytesBox, findBytesAfterStop(findBytesBox));
+  }
   findBytesBox.controller?.abort();
   findBytesBox.controller = null;
   findBytesBox.loading = false;
@@ -7701,13 +7752,10 @@ async function runFindBytes({ fresh = false } = {}) {
     renderFindBytes();
     return;
   }
-  const held = new Set(findBytesBox.rows.map((row) => row.address));
-  findBytesBox.rows = [...findBytesBox.rows, ...page.matches.filter((row) => !held.has(row.address))];
-  findBytesBox.next = page.next;
-  findBytesBox.truncated = page.truncated;
-  findBytesBox.stopped = page.stopped;
+  const step = findBytesAfterPage(findBytesBox, page);
+  Object.assign(findBytesBox, step.box);
   renderFindBytes();
-  if (fresh && findBytesBox.rows.length > 0) {
+  if (step.selectFirst) {
     selectFind(0, { scroll: false });
   }
 }
@@ -7758,6 +7806,7 @@ function toggleFindBytes() {
   closeFunctions();
   closeImports();
   closeSections();
+  closeFindInstructions();
   closeOverview();
   findBytesBox.opener = document.activeElement;
   elements.findBytesPane.hidden = false;
@@ -7892,6 +7941,701 @@ function installFindBytesHandlers() {
   });
   window.addEventListener("resize", placeFindBytes);
   document.addEventListener("scroll", placeFindBytes, { capture: true, passive: true });
+}
+
+// --- Find instructions: the instructions of the image's code by their text
+// (WEB-F38). Laid out like Find bytes; the server decodes a bounded amount
+// for each request, so a search goes on from the cursor it gives.
+
+// The matches asked of the server at a time; the route cuts a page at 1000.
+const FIND_INSTRUCTIONS_PAGE = 100;
+// The route's limits on a query.
+const FIND_INSTRUCTIONS_MAX_QUERY = 128;
+const FIND_INSTRUCTIONS_MAX_WILDCARDS = 8;
+// The most requests a search makes by itself after the first one: the
+// server decodes a bounded amount for each, and a page that holds fewer
+// matches than it wants because of that is asked for again. Past the cap
+// More goes on.
+const FIND_INSTRUCTIONS_MAX_CONTINUATIONS = 40;
+// What the line under the query box says.
+const FIND_INSTRUCTIONS_HINT =
+  "A mnemonic and operands as the listing shows them; * matches any text. Immediates show as #0x… (mov x0, #0x1), and a space before [ or # is optional (nop[rax]).";
+
+// Checks a query the way the route does, so that a typo is told before a
+// request. `{ query, error }`: the query trimmed, and what is wrong with it
+// or null. An empty query has no error: there is nothing to ask yet.
+function checkInstructionQuery(text) {
+  const query = typeof text === "string" ? text.trim() : "";
+  if (query === "") {
+    return { query, error: null };
+  }
+  const chars = [...query];
+  if (chars.length > FIND_INSTRUCTIONS_MAX_QUERY) {
+    return {
+      query,
+      error: `The query has more than ${FIND_INSTRUCTIONS_MAX_QUERY} characters.`,
+    };
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(query)) {
+    return { query, error: "The query holds a control character." };
+  }
+  const wildcards = chars.filter((char) => char === "*").length;
+  if (wildcards > FIND_INSTRUCTIONS_MAX_WILDCARDS) {
+    return {
+      query,
+      error: `The query has ${wildcards} wildcards (*); at most ${FIND_INSTRUCTIONS_MAX_WILDCARDS} are allowed.`,
+    };
+  }
+  return { query, error: null };
+}
+
+// The URL of one page of matches of `q` in the image: after the address
+// `after` (the `next` of the page before, or null for the first page), in
+// the section `section` (all code when ""). What is no address is not sent.
+function findInstructionsRequest(imageId, { q, section = "", after = null, limit = FIND_INSTRUCTIONS_PAGE }) {
+  const query = new URLSearchParams({ q: String(q), limit: String(limit) });
+  if (typeof section === "string" && section !== "") {
+    query.set("section", section);
+  }
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/find-instructions?${query}`;
+}
+
+// A page of the find-instructions route as the panel keeps it: `{ matches,
+// complete, next, scanned, stopped }`, each match `{ address, section,
+// function, text }` with the address as "0x..." in lower case and `function`
+// null or `{ name, address }`. A page that says it goes on but names no
+// place to continue from is taken as the last one. Entries the page cannot
+// use are left out; an answer of another form is null.
+function findInstructionsPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.matches)) {
+    return null;
+  }
+  const matches = [];
+  const seen = new Set();
+  for (const entry of answer.matches) {
+    const address = normalAddress(entry?.address);
+    // A row has the id of its address: one row for each address.
+    if (address === null || seen.has(address)) {
+      continue;
+    }
+    seen.add(address);
+    const start = normalAddress(entry.function?.address);
+    const name = entry.function?.name;
+    matches.push({
+      address,
+      section: typeof entry.section === "string" ? entry.section : "",
+      function:
+        start !== null && typeof name === "string" && name !== "" ? { name, address: start } : null,
+      text: typeof entry.text === "string" ? entry.text : "",
+    });
+  }
+  const next = answer.complete === false ? normalAddress(answer.next) : null;
+  return {
+    matches,
+    complete: next === null,
+    next,
+    scanned: Number.isSafeInteger(answer.scanned) ? answer.scanned : null,
+    stopped: typeof answer.stopped === "string" ? answer.stopped : null,
+  };
+}
+
+// Where a match is: the function it is in and the offset in it
+// (`_main+0x14`), or "" where the image knows no function there.
+function findInstructionsWhere(match) {
+  return findBytesWhere(match);
+}
+
+// The line over the list. A search the server cut short because it had
+// decoded as much as one request may is not an answer that there is no
+// more, and the line says so.
+function findInstructionsStatus({ shown, complete, stopped, failed = false, progress = null }) {
+  // A search that failed says so in the message: the line has no answer.
+  if (failed) {
+    return "";
+  }
+  const matches = `${shown} ${shown === 1 ? "instruction" : "instructions"}`;
+  if (complete) {
+    return shown === 0 ? "No instruction found." : `${matches}.`;
+  }
+  // Where the search rests: how much of the code it has been through.
+  const figure =
+    progress === null || progress === undefined
+      ? ""
+      : ` (${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched)`;
+  if (stopped === "user") {
+    const done =
+      progress === null || progress === undefined
+        ? "Search stopped."
+        : `Search stopped. ${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched.`;
+    return shown === 0 ? `${done} More goes on.` : `${done} ${matches} so far. More goes on.`;
+  }
+  if (stopped === "budget") {
+    return shown === 0
+      ? `No instruction found in the part searched${figure}. The server stops a search after a set amount of work; More goes on.`
+      : `${matches} in the part searched${figure}. More may follow.`;
+  }
+  return `${matches} so far${figure}. More may follow.`;
+}
+
+// The row a key moves to from row `at` of `count`: n and p step round like
+// the references (`xrefStep`), the other keys as in the other lists. Null
+// for a key that does not move or an empty list.
+function findInstructionsStep(count, at, key) {
+  // Shift or Caps Lock does not change which letter key was pressed.
+  const folded = key === "N" || key === "P" ? key.toLowerCase() : key;
+  if (folded === "n" || folded === "p") {
+    return xrefStep(count, at, folded === "n" ? 1 : -1);
+  }
+  return stringsStep(count, at, folded, 10);
+}
+
+// The key the list acts on for a key press, or null when it is not the
+// list's: while the first key of a two-key shortcut is pending (`c`), the
+// next key goes to the shortcut, whatever the list would do with it.
+function findInstructionsListKey(key, { prefix = null } = {}) {
+  if (prefix !== null) {
+    return null;
+  }
+  return key === "N" || key === "P" ? key.toLowerCase() : key;
+}
+
+// Whether a search goes on by itself: the server stopped it on its budget,
+// the rows held are fewer than the page wants, and the cap on requests made
+// by itself is not reached.
+function findInstructionsContinues({ complete, stopped, held, wanted, continuations }) {
+  return (
+    complete === false &&
+    stopped === "budget" &&
+    held < wanted &&
+    continuations < FIND_INSTRUCTIONS_MAX_CONTINUATIONS
+  );
+}
+
+// How much of the code a search that stopped after the address `next` has
+// searched: `{ searched, total }` in bytes of the executable sections (the
+// section named `only`, or all when it is ""), or null when it cannot be
+// told. Overlaps of sections are not told apart here, so the figure is a
+// guide.
+function findInstructionsProgress(next, sections, only = "") {
+  const at = addressBigInt(next);
+  if (at === null || !Array.isArray(sections)) {
+    return null;
+  }
+  let searched = 0n;
+  let total = 0n;
+  for (const section of sections) {
+    if (section?.executable !== true || (only !== "" && section.name !== only)) {
+      continue;
+    }
+    const start = addressBigInt(section.address);
+    const size = addressBigInt(section.size);
+    if (start === null || size === null) {
+      continue;
+    }
+    total += size;
+    if (at > start) {
+      searched += at - start < size ? at - start : size;
+    }
+  }
+  return total === 0n ? null : { searched: Number(searched), total: Number(total) };
+}
+
+function findInstructionsSize(bytes) {
+  if (bytes >= 1048576) {
+    return `${Math.round((bytes / 1048576) * 10) / 10} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round((bytes / 1024) * 10) / 10} KiB`;
+  }
+  return `${bytes} bytes`;
+}
+
+// The status line of a search on its way. It is a live region and says the
+// same at every request, so that it is announced when the search starts and
+// not again with each request that goes on by itself; the progress is in
+// `findInstructionsProgressText`, in an element that is not live.
+function findInstructionsSearching() {
+  return "Searching\u2026 Stop ends the search.";
+}
+
+// The status line of the panel as `box` has it: the search's line while it
+// is on its way (the same at every request), else the result.
+function findInstructionsLine(box, sections) {
+  if (box.loading) {
+    return findInstructionsSearching();
+  }
+  if (box.query === null) {
+    return "";
+  }
+  return findInstructionsStatus({
+    shown: box.rows.length,
+    complete: box.complete,
+    stopped: box.stopped,
+    failed: box.message !== "",
+    progress: box.next === null ? null : findInstructionsProgress(box.next, sections, box.query.section),
+  });
+}
+
+// What a page that arrived does to the panel, decided before it is drawn:
+// `{ box, continues }`, the fields to set and whether the search goes on by
+// itself. While it goes on `loading` stays true, so that the live status
+// line is not written for the page and again for the request after it.
+function findInstructionsAfterPage(box, page, open) {
+  const held = new Set(box.rows.map((row) => row.address));
+  const rows = [...box.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  const continues =
+    open &&
+    findInstructionsContinues({
+      complete: page.complete,
+      stopped: page.stopped,
+      held: rows.length,
+      wanted: box.wanted,
+      continuations: box.continuations,
+    });
+  return {
+    box: { rows, next: page.next, complete: page.complete, stopped: page.stopped, loading: continues },
+    continues,
+    // The list went from empty to non-empty, on whatever page: the first
+    // row is chosen, as when the first page brings it.
+    selectFirst: box.rows.length === 0 && rows.length > 0,
+  };
+}
+
+// What the reader's Stop or Esc does to a search on its way: the fields to
+// set, none when there is no search to stop. The server did not cut it, so
+// the line must not say it did.
+function findInstructionsAfterStop(box) {
+  return box.query === null || box.complete ? {} : { loading: false, stopped: "user" };
+}
+
+// The progress of a search on its way, or "" where it is not known.
+function findInstructionsProgressText(progress) {
+  return progress === null || progress === undefined
+    ? ""
+    : `${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} of code searched.`;
+}
+
+// Reads the answer of the route: `{ page, failure }`, the page or the
+// reason there is none. An answer that is no JSON, or of another form, is
+// not a server that could not be reached.
+async function readFindInstructionsResponse(response) {
+  if (!response.ok) {
+    return { page: null, failure: await refusal(response) };
+  }
+  let page = null;
+  try {
+    page = findInstructionsPage(await response.json());
+  } catch (error) {
+    page = null;
+  }
+  return page === null
+    ? { page: null, failure: "The server did not answer with matches." }
+    : { page, failure: null };
+}
+
+// The panel as the page has it, like `findBytesBox`: `rows` are the
+// matches held, `query` the search they answer, `next` the address the next
+// page starts after, `complete` true on the last page.
+const findInsnsBox = {
+  controller: null,
+  loading: false,
+  image: null,
+  query: null,
+  rows: [],
+  next: null,
+  complete: true,
+  stopped: null,
+  selected: null,
+  message: "",
+  opener: null,
+  // The rows the search wants before it rests, and the requests it has
+  // made by itself since the reader's last one.
+  wanted: FIND_INSTRUCTIONS_PAGE,
+  continuations: 0,
+};
+
+function findInsnsOpen() {
+  return !elements.findInsnsPane.hidden;
+}
+
+function selectedInsnIndex() {
+  return findInsnsBox.rows.findIndex((row) => row.address === findInsnsBox.selected);
+}
+
+// The code sections of the loaded image in the picker, the choice kept when
+// the section is still there.
+function populateFindInsnsSections() {
+  const chosen = elements.findInsnsSection.value;
+  const code = state.sections.filter((section) => section.executable === true);
+  const options = [new Option("All code", "")];
+  for (const section of code) {
+    options.push(new Option(section.name, section.name));
+  }
+  elements.findInsnsSection.replaceChildren(...options);
+  elements.findInsnsSection.value = code.some((section) => section.name === chosen) ? chosen : "";
+}
+
+// The status line, the message, the button and the list again. The rows
+// are the binary's: written as text, never as markup.
+function renderFindInstructions() {
+  const progress =
+    findInsnsBox.query === null || findInsnsBox.next === null
+      ? null
+      : findInstructionsProgress(findInsnsBox.next, state.sections, findInsnsBox.query.section);
+  const status = findInstructionsLine(findInsnsBox, state.sections);
+  // A live region is told only of a change.
+  if (elements.findInsnsStatus.textContent !== status) {
+    elements.findInsnsStatus.textContent = status;
+  }
+  elements.findInsnsProgress.textContent = findInsnsBox.loading ? findInstructionsProgressText(progress) : "";
+  elements.findInsnsMessage.textContent = findInsnsBox.message;
+  elements.findInsnsMessage.hidden = findInsnsBox.message === "";
+  elements.findInsnsMore.hidden = findInsnsBox.complete;
+  elements.findInsnsMore.disabled = findInsnsBox.loading;
+  elements.findInsnsStop.hidden = !findInsnsBox.loading;
+  elements.findInsnsList.replaceChildren(
+    ...findInsnsBox.rows.map((match) => {
+      const row = document.createElement("li");
+      row.className = "find-row";
+      row.id = `find-insn-${match.address}`;
+      row.dataset.address = match.address;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(match.address === findInsnsBox.selected));
+      const address = document.createElement("span");
+      address.className = "mono find-address";
+      address.textContent = shownAddress(match.address);
+      const text = document.createElement("span");
+      text.className = "mono find-text";
+      text.textContent = match.text;
+      const where = document.createElement("span");
+      where.className = "mono find-where";
+      where.textContent = findInstructionsWhere(match);
+      const section = document.createElement("span");
+      section.className = "find-section";
+      section.textContent = match.section;
+      row.append(address, text, where, section);
+      return row;
+    }),
+  );
+  if (selectedInsnIndex() >= 0) {
+    elements.findInsnsList.setAttribute("aria-activedescendant", `find-insn-${findInsnsBox.selected}`);
+  } else {
+    elements.findInsnsList.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Stops the request in flight, if any. The browser drops it; the server may
+// finish it, but a stale search holds nothing else up.
+function abortFindInstructions() {
+  if (findInsnsBox.controller !== null) {
+    Object.assign(findInsnsBox, findInstructionsAfterStop(findInsnsBox));
+  }
+  findInsnsBox.controller?.abort();
+  findInsnsBox.controller = null;
+  findInsnsBox.loading = false;
+}
+
+// A search: `fresh` starts one from the text box and the section picker,
+// `auto` goes on by itself after a page that the server's budget cut short,
+// else it is the next page of the one held (More). A search that starts
+// aborts the one before; an answer that is not of the newest search is
+// dropped, and so is one that comes after the panel was closed or the image
+// changed (the controller is gone then).
+async function runFindInstructions({ fresh = false, auto = false } = {}) {
+  if (!state.imageId) {
+    return;
+  }
+  if (!fresh && ((findInsnsBox.loading && !auto) || findInsnsBox.complete || findInsnsBox.query === null)) {
+    return;
+  }
+  let query = findInsnsBox.query;
+  if (fresh) {
+    const checked = checkInstructionQuery(elements.findInsnsQuery.value);
+    abortFindInstructions();
+    if (checked.error !== null || checked.query === "") {
+      Object.assign(findInsnsBox, {
+        query: null,
+        rows: [],
+        next: null,
+        complete: true,
+        stopped: null,
+        selected: null,
+        message:
+          checked.error ?? "Type a mnemonic and operands as the listing shows them, with * for any text.",
+      });
+      renderFindInstructions();
+      return;
+    }
+    query = { q: checked.query, section: elements.findInsnsSection.value };
+    // Not complete until a page says so: a search that is stopped, or fails,
+    // before its first page has not found that there is nothing.
+    Object.assign(findInsnsBox, {
+      image: state.imageId,
+      query,
+      rows: [],
+      next: null,
+      complete: false,
+      stopped: "budget",
+      selected: null,
+      wanted: FIND_INSTRUCTIONS_PAGE,
+      continuations: 0,
+    });
+    elements.findInsnsList.scrollTop = 0;
+  } else if (auto) {
+    findInsnsBox.continuations += 1;
+  } else {
+    findInsnsBox.wanted = findInsnsBox.rows.length + FIND_INSTRUCTIONS_PAGE;
+    findInsnsBox.continuations = 0;
+  }
+  const image = state.imageId;
+  const controller = new AbortController();
+  findInsnsBox.controller?.abort();
+  findInsnsBox.controller = controller;
+  findInsnsBox.loading = true;
+  findInsnsBox.message = "";
+  renderFindInstructions();
+  let read = { page: null, failure: "The server could not be reached." };
+  try {
+    // A request asks for the rows the page still wants, so that it ends on
+    // the limit when it can.
+    const limit = Math.max(
+      1,
+      Math.min(FIND_INSTRUCTIONS_PAGE, findInsnsBox.wanted - findInsnsBox.rows.length),
+    );
+    const response = await apiFetch(
+      findInstructionsRequest(image, { ...query, after: fresh ? null : findInsnsBox.next, limit }),
+      { signal: controller.signal },
+    );
+    read = await readFindInstructionsResponse(response);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return;
+    }
+  }
+  if (findInsnsBox.controller !== controller || findInsnsBox.image !== image) {
+    return;
+  }
+  findInsnsBox.controller = null;
+  const page = read.page;
+  if (page === null) {
+    findInsnsBox.loading = false;
+    findInsnsBox.message = `The search failed. ${read.failure}`;
+    renderFindInstructions();
+    return;
+  }
+  // Decided before the draw: a search that goes on keeps its status line.
+  const step = findInstructionsAfterPage(findInsnsBox, page, findInsnsOpen());
+  Object.assign(findInsnsBox, step.box);
+  renderFindInstructions();
+  if (step.selectFirst) {
+    selectInsn(0, { scroll: false });
+  }
+  if (step.continues) {
+    runFindInstructions({ auto: true });
+  }
+}
+
+// Chooses held row `index`: marks it and brings it into view.
+function selectInsn(index, { scroll = true } = {}) {
+  const match = findInsnsBox.rows[index];
+  if (!match) {
+    return;
+  }
+  findInsnsBox.selected = match.address;
+  for (const row of elements.findInsnsList.querySelectorAll(".find-row")) {
+    row.setAttribute("aria-selected", String(row.dataset.address === match.address));
+  }
+  elements.findInsnsList.setAttribute("aria-activedescendant", `find-insn-${match.address}`);
+  const row = document.getElementById(`find-insn-${match.address}`);
+  if (row && scroll) {
+    revealInList(elements.findInsnsList, row);
+  }
+}
+
+// Enter, a click, n or p: the listing goes to the match. The focus stays in
+// the list, so that n and p go on.
+function openInsn(index) {
+  const match = findInsnsBox.rows[index];
+  if (!match || !state.imageId) {
+    return;
+  }
+  selectInsn(index);
+  showAddress(match.address);
+  elements.findInsnsList.focus({ preventScroll: true });
+}
+
+function placeFindInstructions() {
+  placeOverInspector(elements.findInsnsPane);
+}
+
+// `a` or the Find instructions button: shows the panel, or hides it.
+function toggleFindInstructions() {
+  if (findInsnsOpen()) {
+    closeFindInstructions();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary to search its instructions.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeImports();
+  closeSections();
+  closeFindBytes();
+  closeOverview();
+  findInsnsBox.opener = document.activeElement;
+  elements.findInsnsPane.hidden = false;
+  elements.findInsnsButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.findInstructions = "on";
+  populateFindInsnsSections();
+  placeFindInstructions();
+  renderFindInstructions();
+  elements.findInsnsQuery.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.findInsnsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeFindInstructions() {
+  // A search still on its way is for a panel that is gone.
+  abortFindInstructions();
+  if (!findInsnsOpen()) {
+    return;
+  }
+  const inside = elements.findInsnsPane.contains(document.activeElement);
+  elements.findInsnsPane.hidden = true;
+  elements.findInsnsButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.findInstructions;
+  const opener = findInsnsBox.opener;
+  findInsnsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInFindInstructions() {
+  if (!findInsnsOpen() || !elements.findInsnsPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeFindInstructions();
+  return true;
+}
+
+// The image the page shows changed: what the panel holds is of another.
+function forgetFindInstructions() {
+  closeFindInstructions();
+  Object.assign(findInsnsBox, {
+    image: null,
+    query: null,
+    rows: [],
+    next: null,
+    complete: true,
+    stopped: null,
+    selected: null,
+    message: "",
+  });
+  elements.findInsnsQuery.value = "";
+  populateFindInsnsSections();
+  renderFindInstructions();
+}
+
+function installFindInstructionsHandlers() {
+  elements.findInsnsButton.addEventListener("click", toggleFindInstructions);
+  elements.findInsnsClose.addEventListener("click", closeFindInstructions);
+  elements.findInsnsForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runFindInstructions({ fresh: true });
+  });
+  elements.findInsnsQuery.addEventListener("input", () => {
+    // A typo is told while typing; a query that is fine says nothing.
+    elements.findInsnsHint.textContent =
+      checkInstructionQuery(elements.findInsnsQuery.value).error ?? FIND_INSTRUCTIONS_HINT;
+  });
+  elements.findInsnsQuery.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && findInsnsBox.rows.length > 0) {
+      event.preventDefault();
+      if (selectedInsnIndex() < 0) {
+        selectInsn(0);
+      }
+      elements.findInsnsList.focus();
+    }
+  });
+  elements.findInsnsMore.addEventListener("click", () => runFindInstructions());
+  elements.findInsnsStop.addEventListener("click", () => {
+    // The rows held stay; More goes on from where the search was.
+    abortFindInstructions();
+    renderFindInstructions();
+    elements.findInsnsList.focus({ preventScroll: true });
+  });
+  elements.findInsnsList.addEventListener("click", (event) => {
+    const row = event.target.closest(".find-row");
+    const index = row
+      ? findInsnsBox.rows.findIndex((match) => match.address === row.dataset.address)
+      : -1;
+    if (index >= 0) {
+      openInsn(index);
+    }
+  });
+  elements.findInsnsList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    // The first key of a shortcut of two keys is pending: this key is its
+    // second, and the page takes it.
+    const key = findInstructionsListKey(event.key, { prefix: state.keyPrefix });
+    if (key === null) {
+      return;
+    }
+    const at = selectedInsnIndex();
+    if (key === "Enter") {
+      event.preventDefault();
+      if (at >= 0) {
+        openInsn(at);
+      }
+      return;
+    }
+    if (key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.findInsnsQuery.focus();
+      elements.findInsnsQuery.select();
+      return;
+    }
+    const step = findInstructionsStep(findInsnsBox.rows.length, at, key);
+    if (step === null) {
+      return;
+    }
+    // In the list n and p are this list's, not the rename key.
+    event.preventDefault();
+    event.stopPropagation();
+    if (key === "n" || key === "p") {
+      openInsn(step);
+    } else {
+      selectInsn(step);
+    }
+  });
+  window.addEventListener("resize", placeFindInstructions);
+  document.addEventListener("scroll", placeFindInstructions, { capture: true, passive: true });
 }
 
 // --- The functions of the bound project (WEB-F06).
@@ -8806,6 +9550,7 @@ function toggleFunctions() {
   // One panel at a time over the inspector column.
   closeStrings();
   closeFindBytes();
+  closeFindInstructions();
   closeImports();
   closeSections();
   closeOverview();
@@ -9480,6 +10225,7 @@ function toggleImports() {
   closeStrings();
   closeFunctions();
   closeFindBytes();
+  closeFindInstructions();
   closeSections();
   closeOverview();
   importsBox.opener = document.activeElement;
@@ -10005,6 +10751,7 @@ function toggleSections() {
   closeStrings();
   closeFunctions();
   closeFindBytes();
+  closeFindInstructions();
   closeImports();
   closeOverview();
   sectionsBox.opener = document.activeElement;
@@ -10488,6 +11235,7 @@ function toggleOverview() {
   closeFindBytes();
   closeImports();
   closeSections();
+  closeFindInstructions();
   overviewBox.opener = document.activeElement;
   elements.overviewPane.hidden = false;
   elements.overviewButton.setAttribute("aria-pressed", "true");
@@ -14132,7 +14880,10 @@ function cancelLayers() {
   const strings = escapeClosesReferences(busy) && escapeInStrings();
   // The same for the calls panel; else the references close first, then
   // the calls.
-  const found = !strings && escapeClosesReferences(busy) && escapeInFindBytes();
+  const found =
+    !strings &&
+    escapeClosesReferences(busy) &&
+    (escapeInFindBytes() || escapeInFindInstructions());
   const functions = !strings && !found && escapeClosesReferences(busy) && escapeInFunctions();
   const imports =
     !strings && !found && !functions && escapeClosesReferences(busy) && escapeInImports();
@@ -14502,6 +15253,7 @@ async function restorePlace() {
       state.project = project;
       forgetFunctions();
       forgetFindBytes();
+      forgetFindInstructions();
       forgetImports();
       forgetSections();
       forgetOverview();
@@ -14514,6 +15266,7 @@ async function restorePlace() {
   state.project = project;
   forgetFunctions();
   forgetFindBytes();
+  forgetFindInstructions();
   forgetImports();
   forgetSections();
   forgetOverview();
@@ -16140,7 +16893,29 @@ export {
   findBytesRequest,
   findBytesPage,
   findBytesStatus,
+  findBytesAfterPage,
+  findBytesAfterStop,
   findBytesWhere,
+  FIND_INSTRUCTIONS_PAGE,
+  FIND_INSTRUCTIONS_MAX_QUERY,
+  FIND_INSTRUCTIONS_MAX_WILDCARDS,
+  checkInstructionQuery,
+  findInstructionsRequest,
+  findInstructionsPage,
+  findInstructionsStatus,
+  findInstructionsWhere,
+  findInstructionsStep,
+  findInstructionsListKey,
+  findInstructionsContinues,
+  findInstructionsLine,
+  findInstructionsAfterPage,
+  findInstructionsAfterStop,
+  findInstructionsProgress,
+  findInstructionsSearching,
+  findInstructionsProgressText,
+  readFindInstructionsResponse,
+  FIND_INSTRUCTIONS_MAX_CONTINUATIONS,
+  FIND_INSTRUCTIONS_HINT,
   stringsPage,
   stringsRequest,
   stringsStatus,

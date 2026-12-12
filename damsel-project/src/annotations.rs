@@ -121,7 +121,7 @@ pub fn put_annotation(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
-    let stored = put_all(store, &[(object_id, kind, value)], actor)?;
+    let stored = put_all(store, &[(actor, object_id, kind, value)])?;
     Ok(stored[0])
 }
 
@@ -139,16 +139,31 @@ pub fn put_annotations(
 ) -> Result<Vec<StoredAnnotation>, StoreError> {
     let items: Vec<_> = items
         .iter()
-        .map(|item| (&item.object_id, item.kind, item.value.as_str()))
+        .map(|item| (actor, &item.object_id, item.kind, item.value.as_str()))
         .collect();
-    put_all(store, &items, actor)
+    put_all(store, &items)
 }
 
-/// The one write path of [`put_annotation`] and [`put_annotations`].
+/// Store many annotations, each with its own actor, in one transaction:
+/// all of them or none. The result and the bookkeeping are those of
+/// [`put_annotations`], with the actor given per item; an actor's rows are
+/// what [`put_annotations`] gives for the same items of that actor.
+pub fn put_annotations_of_actors(
+    store: &mut SqliteStore,
+    items: &[(String, NewAnnotation)],
+) -> Result<Vec<StoredAnnotation>, StoreError> {
+    let items: Vec<_> = items
+        .iter()
+        .map(|(actor, item)| (actor.as_str(), &item.object_id, item.kind, item.value.as_str()))
+        .collect();
+    put_all(store, &items)
+}
+
+/// The one write path of [`put_annotation`], [`put_annotations`] and
+/// [`put_annotations_of_actors`]: (actor, object, kind, text) items.
 fn put_all(
     store: &mut SqliteStore,
-    items: &[(&ObjectId, AnnotationKind, &str)],
-    actor: &str,
+    items: &[(&str, &ObjectId, AnnotationKind, &str)],
 ) -> Result<Vec<StoredAnnotation>, StoreError> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -157,15 +172,29 @@ fn put_all(
     let (stored, keys) = store.atomically(|store| {
         let before = crate::nav::key_in_write(store, tracked);
         let mut stored = Vec::with_capacity(items.len());
-        for (object_id, kind, value) in items {
+        for (actor, object_id, kind, value) in items {
             stored.push(put_annotation_rows(store, object_id, *kind, value, actor)?);
         }
         Ok((stored, crate::nav::keys_of_write(store, before)))
     })?;
     // After the commit, as for a single annotation.
-    let objects: Vec<ObjectId> = items.iter().map(|(object, _, _)| (*object).clone()).collect();
+    let objects: Vec<ObjectId> = items.iter().map(|(_, object, _, _)| (*object).clone()).collect();
     crate::nav::patch_annotations(store, keys, &objects);
     Ok(stored)
+}
+
+/// In a debug build with `DAMSEL_DEBUG_FAIL_ANNOTATION_ACTOR` set to an
+/// actor: every annotation write of that actor fails, so that a test can
+/// make a later write of a batch fail. A release build has no such hook.
+fn fail_for_actor_if_asked(actor: &str) -> Result<(), StoreError> {
+    #[cfg(debug_assertions)]
+    if std::env::var("DAMSEL_DEBUG_FAIL_ANNOTATION_ACTOR").is_ok_and(|asked| asked == actor) {
+        return Err(StoreError::Io(std::io::Error::other(
+            "annotation write failed (debug hook)",
+        )));
+    }
+    let _ = actor;
+    Ok(())
 }
 
 fn put_annotation_rows(
@@ -175,6 +204,7 @@ fn put_annotation_rows(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
+    fail_for_actor_if_asked(actor)?;
     // The lowest source that owns the object; else the lowest source.
     let source_id = match store.source_for_object(object_id)? {
         Some(id) => id,

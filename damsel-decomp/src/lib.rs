@@ -9,6 +9,7 @@
 
 mod diff;
 mod emulate;
+mod frame_elision;
 mod ir;
 mod pseudodiff;
 mod prototypes;

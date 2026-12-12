@@ -110,7 +110,7 @@ test("subsequence_match_scores_the_better_match_higher", async () => {
 test("command_table_has_one_entry_per_command", async () => {
   const { SHORTCUTS } = await loadApp();
 
-  assert.equal(SHORTCUTS.length, 34);
+  assert.equal(SHORTCUTS.length, 35);
   assert.equal(new Set(SHORTCUTS.map((command) => command.action)).size, SHORTCUTS.length);
   for (const command of SHORTCUTS) {
     assert.equal(typeof command.action, "string");
@@ -500,14 +500,20 @@ test("help_overlay_and_palette_read_one_table", async () => {
   const findRow = rows.find((row) => row[0] === "b");
   assert.ok(findRow, "the list has the byte search's key");
   assert.match(findRow[1], /byte/i);
+  // And the instruction search's, on `a`.
+  const insnRow = rows.find((row) => row[0] === "a");
+  assert.ok(insnRow, "the list has the instruction search's key");
+  assert.match(insnRow[1], /instruction/i);
   assert.deepEqual(
-    rows.filter((row) => row !== minimapRow && row !== findRow).slice(0, HELP_BEFORE.length),
+    rows
+      .filter((row) => row !== minimapRow && row !== findRow && row !== insnRow)
+      .slice(0, HELP_BEFORE.length),
     HELP_BEFORE,
   );
   // The other additions are the graph command, the function list, the imports, the sections, the
-  // image overview, the byte search (`b`, taken out above), the two export commands (copy as text,
-  // the export menu), then the palette's own key.
-  assert.equal(rows.length, HELP_BEFORE.length + 10);
+  // image overview, the byte search (`b`) and the instruction search (`a`), both taken out above, the two
+  // export commands (copy as text, the export menu), then the palette's own key.
+  assert.equal(rows.length, HELP_BEFORE.length + 11);
   assert.equal(rows[rows.length - 1][0], "Ctrl K");
   assert.match(rows[rows.length - 1][1], /palette/i);
 

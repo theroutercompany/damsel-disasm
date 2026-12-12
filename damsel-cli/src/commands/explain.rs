@@ -517,7 +517,7 @@ pub(crate) fn handle_explain(
     let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.place, NameSpace::All)
-        .map_err(|error| resolve_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.place))?;
     let Some(address) = resolved.address else {
         return Err(CliRunError::invalid_args(
             "an import has no address; `damsel resolve` describes it",
