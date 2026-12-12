@@ -414,3 +414,36 @@ fn an_unreadable_name_of_a_symbol_the_indirect_table_needs_is_a_load_error() {
     break_symbol_name(&mut bytes, 4);
     assert!(load_bounded(bytes).is_err());
 }
+
+#[test]
+fn a_skipped_lazy_bind_stream_is_one_diagnostic() {
+    // The stub helpers name the lazy bind records by sequence. With the
+    // stream skipped there are none, so the helpers cannot be matched: that
+    // is a consequence of the one fault, not a second fault, and it is not
+    // reported as one.
+    let reference = good("import-lazy");
+    assert!(!reference.dyld().stub_helpers.is_empty());
+    let mut bytes = fixture("import-lazy");
+    let size = dyld_info_field(&bytes, 7);
+    assert!(word(&bytes, size) > 0, "the fixture has a lazy bind stream");
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
+    let (image, tables) = tables(bytes);
+    assert_eq!(tables, vec![LoadTable::LazyBind]);
+    assert!(image.diagnostics()[0].message.contains("outside the file"));
+    assert_still_usable(&reference, &image);
+}
+
+#[test]
+fn a_bad_stub_helper_section_is_still_named_next_to_a_skipped_lazy_bind_stream() {
+    // A second, independent fault stays reported: the helper section is cut
+    // short as well as the lazy bind stream being skipped.
+    let mut bytes = fixture("malformed-stub-helper-size");
+    let size = dyld_info_field(&bytes, 7);
+    assert!(word(&bytes, size) > 0, "the fixture has a lazy bind stream");
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
+    let (_, tables) = tables(bytes);
+    assert!(tables.contains(&LoadTable::LazyBind), "{tables:?}");
+    assert!(tables.contains(&LoadTable::StubHelpers), "{tables:?}");
+}
