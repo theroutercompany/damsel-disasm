@@ -42,13 +42,13 @@ mod query;
 pub mod resolve;
 
 pub use listing::FunctionRow;
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub use query::{take_phrase_runs, take_probe_steps};
 pub use query::{
     FunctionCursor, FunctionOrder, FunctionPosition, NameHit, NameKind, NameRow, NavAnnotation,
     NavFunction, NavString, NavXref, XrefCursor, XrefTarget,
 };
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use query::{take_phrase_runs, take_probe_steps};
 
 use crate::object::ObjectId;
 use crate::store::StoreError;
@@ -151,6 +151,47 @@ pub fn open_for_reader(store: &SqliteStore) -> Result<Nav, StoreError> {
     })
 }
 
+/// Run `read` on the index of `store`, brought up to date first
+/// ([`open_for_reader`]). When the read hits damage of the index (a
+/// corrupt page, a file that is not a database, a missing nav table or
+/// column; see [`Nav::report`]) the index is invalidated, built again by
+/// the reopen, and `read` runs once more on the new index. Damage the
+/// second time, or an error of another cause, is the error of the call:
+/// [`StoreError::IndexDamaged`] for damage, which names the index and
+/// `damsel index --force`. The facts are never read instead.
+///
+/// `read` runs twice at most, so it must not have effects that cannot
+/// be repeated.
+pub fn read_for_reader<T>(
+    store: &SqliteStore,
+    mut read: impl FnMut(&Nav) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let nav = open_for_reader(store)?;
+    match read(&nav).map_err(|error| nav.report(error)) {
+        Err(StoreError::IndexDamaged(_)) => {
+            // The index is stale now: the reopen builds it again.
+            drop(nav);
+            let nav = open_for_reader(store)?;
+            read(&nav).map_err(|error| nav.report(error))
+        }
+        other => other,
+    }
+}
+
+/// The text of [`StoreError::IndexDamaged`].
+fn damaged_text(cause: &dyn std::fmt::Display) -> String {
+    format!("the navigation index is damaged: {cause}; run `damsel index --force` to rebuild it")
+}
+
+/// True for an error that a missing or changed nav table or column causes:
+/// the index opened and its key matched, but it is not what this build
+/// wrote.
+fn names_nav_table(error: &rusqlite::Error) -> bool {
+    let text = error.to_string();
+    (text.starts_with("no such table:") || text.starts_with("no such column:"))
+        && (text.contains("nav_") || text.contains("name_fts"))
+}
+
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,
@@ -163,6 +204,73 @@ impl Nav {
     /// spelling.
     pub fn other_spellings(&self) -> Result<bool, StoreError> {
         Ok(!patches(&self.conn)?)
+    }
+
+    /// Tell whether `error`, which a read of this index returned, is
+    /// damage of the index itself, by what this connection finds:
+    /// a missing nav table or column is; a corrupt page or a file that is
+    /// not a database is only when a quick check of this index fails too,
+    /// so that the same error of `project.db` is not taken for it.
+    fn is_damaged_by(&self, error: &StoreError) -> bool {
+        let StoreError::Sqlite(error) = error else {
+            return false;
+        };
+        if names_nav_table(error) {
+            return true;
+        }
+        if !is_damaged(error) {
+            return false;
+        }
+        match self
+            .conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        {
+            Ok(result) => result != "ok",
+            Err(_) => true,
+        }
+    }
+
+    /// Make the next open of the index build it again, without removing
+    /// the file under another connection: the key of the project state is
+    /// deleted, so that the index is stale for everyone, in one
+    /// transaction. When that cannot be written (the page of the key is
+    /// damaged too) the file and its side files are removed, as a build
+    /// does for a file that does not open.
+    fn invalidate(&self) {
+        let marked = self
+            .conn
+            .execute("DELETE FROM nav_meta WHERE key = 'key'", []);
+        let done = match &marked {
+            Ok(_) => true,
+            Err(error) => names_nav_table(error),
+        };
+        if done {
+            return;
+        }
+        if let Some(path) = self.conn.path().filter(|path| !path.is_empty()) {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut name = std::ffi::OsString::from(path);
+                name.push(suffix);
+                let _ = std::fs::remove_file(name);
+            }
+        }
+    }
+
+    /// Classify an error that a read of this index returned. For damage of
+    /// the index the index is invalidated, so that the next open builds it
+    /// again, and the result is the [`StoreError::IndexDamaged`] that names
+    /// the index and `damsel index --force`. Any other error (also an error
+    /// of `project.db`) is given back unchanged.
+    ///
+    /// A reader that cannot rebuild and retry in place (see
+    /// [`read_for_reader`] for one that can) returns this as its error;
+    /// its next call then finds the index built again.
+    pub fn report(&self, error: StoreError) -> StoreError {
+        if matches!(error, StoreError::IndexDamaged(_)) || !self.is_damaged_by(&error) {
+            return error;
+        }
+        self.invalidate();
+        StoreError::IndexDamaged(damaged_text(&error))
     }
 
     /// A key of what this index holds: the project state it was built

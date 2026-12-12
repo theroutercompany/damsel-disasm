@@ -508,6 +508,12 @@ GitHub prerelease conventions:
   the call graph, `resolve`, `at`, `inspect`, `explain` and `summary`
   honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
   never read the facts when the index is unusable and do not take `off`.
+  An index that opens but has a damaged page or a missing table is now
+  built again when a read finds it (the same call reads once more from
+  the new index) instead of failing on every read until someone ran
+  `damsel index --force`. Where a read cannot be repeated, the error
+  names the navigation index and `damsel index --force`, and the next
+  call builds the index. Errors of `project.db` do not carry that hint.
 
 - Every command that builds or reads the navigation index now checks, before
   it returns, that the project store it read is still there. A project that

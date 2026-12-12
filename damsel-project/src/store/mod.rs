@@ -33,6 +33,12 @@ pub enum StoreError {
     /// reader, and the reader does not answer from the facts instead.
     #[error("{0}")]
     IndexNotReady(String),
+    /// A read of the navigation index (`nav.db`, never `project.db`) hit
+    /// damage: a corrupt page, a file that is not a database, or a nav
+    /// table or column that is missing. The text names the index and the
+    /// way to rebuild it.
+    #[error("{0}")]
+    IndexDamaged(String),
     #[error("store already exists: {0}")]
     AlreadyExists(PathBuf),
 }

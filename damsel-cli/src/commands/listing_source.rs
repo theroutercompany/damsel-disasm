@@ -115,7 +115,9 @@ pub(crate) struct Page<T> {
 /// The source of one listing call.
 pub(crate) struct ListingSource<'a> {
     store: &'a StoreHandle,
-    index: Option<Nav>,
+    mode: IndexMode,
+    /// Replaced by a rebuilt index when a read finds this one damaged.
+    index: std::cell::RefCell<Option<Nav>>,
 }
 
 impl<'a> ListingSource<'a> {
@@ -124,22 +126,41 @@ impl<'a> ListingSource<'a> {
     /// opened or built is an error, except for `off`.
     pub(crate) fn open(store: &'a StoreHandle, mode: IndexMode) -> Result<Self, CliRunError> {
         let index = open_index(store, mode)?;
-        Ok(Self { store, index })
+        Ok(Self {
+            store,
+            mode,
+            index: std::cell::RefCell::new(index),
+        })
     }
 
     /// The answer of `from_index` when there is an index; its error is the
     /// error of the call. Without an index (`off`) the answer of
     /// `from_facts`.
+    ///
+    /// An index that proves damaged on the read (see [`Nav::report`]) is
+    /// invalidated and opened again, which builds it, and `from_index`
+    /// runs once more on that one. Damage found again is the error, which
+    /// names the index and `damsel index --force`.
     fn read<T>(
         &self,
-        from_index: impl FnOnce(&Nav) -> Result<T, StoreError>,
+        from_index: impl Fn(&Nav) -> Result<T, StoreError>,
         from_facts: impl FnOnce(&StoreHandle) -> Result<T, CliRunError>,
     ) -> Result<T, CliRunError> {
-        match &self.index {
-            Some(index) => {
-                from_index(index).map_err(|error| index_error(&map_store_error(error).message))
+        let fail = |error: StoreError| index_error(&map_store_error(error).message);
+        let first = match &*self.index.borrow() {
+            Some(index) => from_index(index).map_err(|error| index.report(error)),
+            None => return from_facts(self.store),
+        };
+        match first {
+            Err(StoreError::IndexDamaged(_)) => {
+                let fresh = open_index(self.store, self.mode)?;
+                *self.index.borrow_mut() = fresh;
+                match &*self.index.borrow() {
+                    Some(index) => from_index(index).map_err(|error| fail(index.report(error))),
+                    None => from_facts(self.store),
+                }
             }
-            None => from_facts(self.store),
+            other => other.map_err(fail),
         }
     }
 

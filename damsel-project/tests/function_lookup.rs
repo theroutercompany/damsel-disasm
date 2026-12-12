@@ -1374,7 +1374,8 @@ fn damage_index(index: &Path, table: &str, drop_table: bool) {
             |r| r.get::<_, i64>(0),
         )
         .unwrap() as u64;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
     drop(conn);
     let mut bytes = std::fs::read(index).unwrap();
     let start = ((root - 1) * page_size) as usize;
@@ -1445,4 +1446,56 @@ fn an_index_without_its_bound_start_table_is_rebuilt() {
 #[test]
 fn an_index_with_a_corrupt_function_page_is_rebuilt() {
     damaged_index_is_rebuilt_not_scanned("nav_function", false);
+}
+
+/// A read that cannot retry reports damage of the index as an error that
+/// names the index and the way to rebuild it, and leaves the index stale,
+/// so that the next open builds it. An error of another cause, also a
+/// missing table of `project.db`, is given back as it is.
+#[test]
+fn a_damaged_index_is_reported_naming_the_rebuild_and_left_stale() {
+    for drop_table in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = project(dir.path());
+        drop(nav::rebuild(&store).unwrap());
+        let index = dir.path().join("p.damsel").join(nav::NAV_FILE);
+        damage_index(&index, "nav_function", drop_table);
+
+        let nav = nav::open_for_reader(&store).unwrap();
+        let error = nav.function_count(None).expect_err("the read fails");
+        let reported = nav.report(error);
+        assert!(
+            matches!(&reported, damsel_project::StoreError::IndexDamaged(text)
+                if text.contains("navigation index") && text.contains("damsel index --force")),
+            "{reported:?}"
+        );
+        // An error of another cause is not taken for damage of the index.
+        let other = rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .query_row("SELECT 1 FROM missing_table", [], |r| r.get::<_, i64>(0))
+            .expect_err("no such table");
+        let other = nav.report(damsel_project::StoreError::Sqlite(other));
+        assert!(
+            matches!(other, damsel_project::StoreError::Sqlite(_)),
+            "{other:?}"
+        );
+        drop(nav);
+        assert!(matches!(nav::open_fresh(&store), Ok(Err(_))), "stale");
+        let nav = nav::open_for_reader(&store).unwrap();
+        assert!(nav.function_count(None).is_ok(), "rebuilt");
+    }
+}
+
+/// `Resolver::open` rebuilds a damaged index once and answers from it.
+#[test]
+fn the_resolver_rebuilds_a_damaged_index() {
+    for drop_table in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = project(dir.path());
+        drop(nav::rebuild(&store).unwrap());
+        let index = dir.path().join("p.damsel").join(nav::NAV_FILE);
+        damage_index(&index, "nav_function", drop_table);
+        assert!(nav::resolve::Resolver::open(&store).is_ok());
+        assert!(matches!(nav::open_fresh(&store), Ok(Ok(_))));
+    }
 }
