@@ -192,6 +192,14 @@ fn names_nav_table(error: &rusqlite::Error) -> bool {
         && (text.contains("nav_") || text.contains("name_fts"))
 }
 
+/// Whether the result of a quick check of the index says it is damaged.
+fn check_found_damage(result: Result<String, rusqlite::Error>) -> bool {
+    match result {
+        Ok(result) => result != "ok",
+        Err(_) => true,
+    }
+}
+
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,
@@ -221,13 +229,10 @@ impl Nav {
         if !is_damaged(error) {
             return false;
         }
-        match self
-            .conn
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-        {
-            Ok(result) => result != "ok",
-            Err(_) => true,
-        }
+        check_found_damage(
+            self.conn
+                .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)),
+        )
     }
 
     /// Make the next open of the index build it again, without removing
@@ -952,6 +957,79 @@ mod tests {
             .collect();
         files.sort();
         files
+    }
+
+    /// A built index of an empty project, and the connection of a second
+    /// process to it.
+    fn index_and_other_connection(root: &Path) -> (Nav, Connection) {
+        use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
+
+        let dir = root.join("p.damsel");
+        std::fs::create_dir(&dir).unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        let store = open_store(&dir.join("project.db"), Create::New, &meta).unwrap();
+        let nav = rebuild(&store).unwrap();
+        let other = Connection::open(nav.conn.path().unwrap()).unwrap();
+        (nav, other)
+    }
+
+    fn key_of_index(conn: &Connection) -> Option<String> {
+        conn.query_row("SELECT value FROM nav_meta WHERE key = 'key'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn invalidating_deletes_the_key_this_connection_read() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        assert!(key_of_index(&other).is_some());
+        nav.invalidate();
+        assert_eq!(key_of_index(&other), None);
+    }
+
+    #[test]
+    fn invalidating_keeps_a_key_that_another_connection_wrote() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        // Another process built the index again meanwhile.
+        other
+            .execute("UPDATE nav_meta SET value = 'fresh' WHERE key = 'key'", [])
+            .unwrap();
+        nav.invalidate();
+        assert_eq!(key_of_index(&other).as_deref(), Some("fresh"));
+        assert!(Path::new(nav.conn.path().unwrap()).exists());
+    }
+
+    #[test]
+    fn invalidating_behind_a_writer_neither_waits_nor_unlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        // Another process is rebuilding: it holds the write lock.
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        nav.invalidate();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(Path::new(nav.conn.path().unwrap()).exists());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(key_of_index(&other).is_some(), "the key is not deleted");
+    }
+
+    #[test]
+    fn only_a_quick_check_that_says_not_ok_is_damage() {
+        assert!(!check_found_damage(Ok("ok".to_string())));
+        assert!(check_found_damage(Ok("*** in database main ***".to_string())));
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(!check_found_damage(Err(busy)));
     }
 
     #[test]

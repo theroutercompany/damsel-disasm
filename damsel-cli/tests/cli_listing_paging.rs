@@ -1278,7 +1278,7 @@ fn a_damaged_index_table_is_rebuilt_and_answers(drop_table: bool) {
     let nav_file = project_dir.join("nav.db");
     for ((json, listing), want) in listings.iter().zip(&expected) {
         for mode in [Mode::Unset, Mode::Require] {
-            damage_index(&nav_file, drop_table);
+            damage_index(&nav_file, "nav_function", drop_table);
             let out = run(&target, mode, *json, listing);
             assert_eq!(
                 out.status.code(),
@@ -1296,12 +1296,12 @@ fn a_damaged_index_table_is_rebuilt_and_answers(drop_table: bool) {
     }
 }
 
-/// Damage the index so that its key still matches: drop `nav_function`, or
-/// overwrite the root page of that table.
-fn damage_index(nav_file: &Path, drop_table: bool) {
+/// Damage the index so that its key still matches: drop `table`, or
+/// overwrite its root page.
+fn damage_index(nav_file: &Path, table: &str, drop_table: bool) {
     let conn = rusqlite::Connection::open(nav_file).unwrap();
     if drop_table {
-        conn.execute_batch("DROP TABLE nav_function").unwrap();
+        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
         return;
     }
     let page_size: u64 = conn
@@ -1309,8 +1309,8 @@ fn damage_index(nav_file: &Path, drop_table: bool) {
         .unwrap() as u64;
     let root: u64 = conn
         .query_row(
-            "SELECT rootpage FROM sqlite_master WHERE name = 'nav_function'",
-            [],
+            "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+            [table],
             |r| r.get::<_, i64>(0),
         )
         .unwrap() as u64;
@@ -1325,6 +1325,44 @@ fn damage_index(nav_file: &Path, drop_table: bool) {
 #[test]
 fn a_corrupt_index_page_is_rebuilt_and_answers() {
     a_damaged_index_table_is_rebuilt_and_answers(false);
+}
+
+/// `explain`, `inspect` and `disasm --function` read the index through a
+/// resolver, after its open check: a corrupt page of `nav_xref` is found
+/// by a later read. The call rebuilds the index and answers as before, and
+/// the index is fresh again.
+#[test]
+fn explain_inspect_and_disasm_rebuild_a_damaged_xref_table() {
+    let dir = scratch_dir("resolver-readers");
+    let target = analyzed_fixture(&dir, "arm64-symbolized");
+    let project_dir = project_dir_of(&target);
+    let functions = json_of(&target, Mode::Off, &args(&["functions", "--name", "main"]));
+    let address = functions["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| string_field(row, "address"))
+        .next()
+        .expect("main");
+    let commands = [
+        args(&["explain", &address]),
+        args(&["inspect", &address]),
+        args(&["disasm", "--function", &address]),
+    ];
+    let nav_file = project_dir.join("nav.db");
+    for command in &commands {
+        let want = run(&target, Mode::Unset, true, command);
+        assert_eq!(want.status.code(), Some(0), "{command:?}: {}", text(&want.stderr));
+        damage_index(&nav_file, "nav_xref", false);
+        let out = run(&target, Mode::Unset, true, command);
+        assert_eq!(out.status.code(), Some(0), "{command:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), text(&want.stdout), "{command:?}");
+        let store = open_project(&project_dir);
+        assert!(
+            matches!(nav::open_fresh(&store), Ok(Ok(_))),
+            "{command:?}: the index is fresh again"
+        );
+    }
 }
 
 #[test]
