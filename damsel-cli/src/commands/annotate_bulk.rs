@@ -263,48 +263,26 @@ pub(crate) fn check_change_count(count: usize, max: usize) -> Result<(), CliRunE
     Ok(())
 }
 
-/// The annotations of `items` in batches: one batch for each actor, in the
-/// order each actor first appears, each batch in input order.
-pub(crate) fn batches_by_actor(
-    items: &[(String, NewAnnotation)],
-) -> Vec<(&str, Vec<NewAnnotation>)> {
-    let mut batches: Vec<(&str, Vec<NewAnnotation>)> = Vec::new();
-    for (actor, item) in items {
-        let actor = actor.as_str();
-        if let Some(batch) = batches.iter_mut().find(|batch| batch.0 == actor) {
-            batch.1.push(item.clone());
-        } else {
-            batches.push((actor, vec![item.clone()]));
-        }
-    }
-    batches
-}
-
-/// Stores `items`, one batch per actor: the batch write of the project crate,
-/// all of a batch or none. Returns how many were stored. A failure says how
-/// many were stored before the batch that failed.
+/// Stores `items` in one transaction of the project crate, each under its
+/// own actor: all of them or none. Returns how many were stored.
 pub(crate) fn write_batches(
     store: &mut StoreHandle,
     items: &[(String, NewAnnotation)],
 ) -> Result<usize, CliRunError> {
-    let mut done = 0;
-    for (actor, batch) in batches_by_actor(items) {
-        if let Err(error) = damsel_project::put_annotations(store, &batch, actor) {
-            let error = map_store_error(error).to_string();
-            return Err(partial_write(done, items.len(), &error));
-        }
-        done += batch.len();
-    }
-    Ok(done)
+    damsel_project::put_annotations_of_actors(store, items).map_err(|error| {
+        let error = map_store_error(error).to_string();
+        write_failed(&error)
+    })?;
+    Ok(items.len())
 }
 
-/// The error of a bulk write that failed: how many annotations were stored
-/// before it, and the failure, escaped for one line.
-pub(crate) fn partial_write(done: usize, total: usize, error: &str) -> CliRunError {
+/// The error of a bulk write that failed: nothing was stored, and the
+/// failure, escaped for one line.
+pub(crate) fn write_failed(error: &str) -> CliRunError {
     CliRunError::command(
         "write_failed",
         format!(
-            "wrote {done} of {total} annotations before a write failed: {}",
+            "nothing was written: a write failed: {}",
             line_text(error)
         ),
     )
@@ -565,48 +543,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_bulk_write_says_how_many_were_stored() {
-        let error = partial_write(2, 4, "disk full\u{7}");
+    fn a_failed_bulk_write_says_nothing_was_written() {
+        let error = write_failed("disk full\u{7}");
         assert_eq!(error.code, "write_failed");
         assert!(
             error
                 .message
-                .starts_with("wrote 2 of 4 annotations before a write failed:"),
+                .starts_with("nothing was written: a write failed:"),
             "{}",
             error.message
         );
         assert!(error.message.contains("disk full"), "{}", error.message);
         assert!(!error.message.contains('\u{7}'), "{:?}", error.message);
-    }
-
-    #[test]
-    fn batches_keep_each_actors_order_and_first_appearance() {
-        let item = |actor: &str, value: &str| {
-            (
-                actor.to_string(),
-                NewAnnotation {
-                    object_id: function_object(0x1000),
-                    kind: AnnotationKind::Rename,
-                    value: value.to_string(),
-                },
-            )
-        };
-        let items = [item("b", "1"), item("a", "2"), item("b", "3")];
-        let shape: Vec<(String, Vec<String>)> = batches_by_actor(&items)
-            .into_iter()
-            .map(|(actor, batch)| {
-                (
-                    actor.to_string(),
-                    batch.into_iter().map(|item| item.value).collect(),
-                )
-            })
-            .collect();
-        let expect = vec![
-            ("b".to_string(), vec!["1".to_string(), "3".to_string()]),
-            ("a".to_string(), vec!["2".to_string()]),
-        ];
-        assert_eq!(shape, expect);
-        assert!(batches_by_actor(&[]).is_empty());
     }
 
     #[test]
