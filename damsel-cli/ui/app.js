@@ -5771,8 +5771,8 @@ function installEventHandlers() {
       projectShown()
     ) {
       event.preventDefault();
-      // A note the annotations panel deleted comes back first, while that
-      // is the newest thing done to the notes.
+      // The notes the annotations panel deleted come back first, one for
+      // each press; a restore is not undone by the next press.
       restoreAnnotation().then((restored) => {
         if (!restored) {
           undoNote();
@@ -12237,22 +12237,21 @@ function installCallsHandlers() {
 const ANNOTATIONS_PAGE = 100;
 const ANNOTATIONS_MAX_PAGE = 1000;
 const ANNOTATION_KINDS = Object.freeze(["rename", "comment", "tag"]);
-// The pages an export reads at most: more than any project holds notes.
-const ANNOTATIONS_EXPORT_PAGES = 200;
 
 // The URL of one page of the annotations route for image `imageId`: the
 // notes whose text, function name or address contain `filter`, of one `kind`
 // ("all" or anything else asks for every kind), `limit` of them from row
-// `offset`. A value the route would refuse is not sent.
+// `offset`, or every match with `all`. A value the route would refuse is not sent.
 function annotationsRequest(
   imageId,
-  { filter = "", kind = "all", offset = 0, limit = ANNOTATIONS_PAGE } = {},
+  { filter = "", kind = "all", offset = 0, limit = ANNOTATIONS_PAGE, all = false } = {},
 ) {
   const rows = Number.isSafeInteger(limit)
     ? Math.min(Math.max(limit, 1), ANNOTATIONS_MAX_PAGE)
     : ANNOTATIONS_PAGE;
   const from = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
-  const query = new URLSearchParams({ limit: String(rows), offset: String(from) });
+  // `all` asks for every match in one answer, for an export.
+  const query = new URLSearchParams({ limit: all ? "all" : String(rows), offset: String(from) });
   if (typeof filter === "string" && filter.trim() !== "") {
     query.set("q", filter.trim());
   }
@@ -12264,7 +12263,7 @@ function annotationsRequest(
 
 // A page of the annotations route as the panel holds it: `{ rows, next,
 // total, offset, truncated }`, each row `{ object, address, kind, value,
-// actor, deletable, functionAddress, functionName, symbolName }` with what the
+// actor, deletable, blocked (why it cannot be deleted here), functionAddress, functionName, symbolName }` with what the
 // route does not say as null. A row without a known kind or without text is
 // left out; an address that is no "0x.." text is none. Null for an answer of
 // another form.
@@ -12299,6 +12298,7 @@ function annotationsPage(answer) {
       value: entry.value,
       actor: typeof entry.actor === "string" ? entry.actor : "",
       deletable: entry.deletable === true,
+      blocked: text(entry.blocked),
       functionAddress: address(entry.functionAddress),
       functionName: text(entry.functionName),
       symbolName: text(entry.symbolName),
@@ -12327,17 +12327,21 @@ function annotationRowParts(row) {
       : "";
   const text = stringDisplay(row.value) ?? "";
   const address = typeof row.address === "string" ? row.address : "";
+  const blocked = row.deletable ? "" : (stringDisplay(row.blocked) ?? "");
   return {
     kind: row.kind,
     address,
     function: fn,
     text,
+    blocked,
+    // The whole text is in the title: the list cuts a long one to a few lines.
     title: [
       row.kind,
       address,
       fn === "" ? "" : `in ${fn}${was === "" ? "" : ` (symbol ${was})`}`,
       text,
       row.actor === "" ? "" : `by ${stringDisplay(row.actor)}`,
+      blocked === "" ? "" : `(cannot be deleted here: ${blocked})`,
     ]
       .filter(Boolean)
       .join(" "),
@@ -12345,13 +12349,25 @@ function annotationRowParts(row) {
 }
 
 // The line over the list.
-function annotationsCountText({ total = null, filter = "", kind = "all", loading = false } = {}) {
+function annotationsCountText({
+  total = null,
+  filter = "",
+  kind = "all",
+  loading = false,
+  truncated = false,
+} = {}) {
   if (!Number.isSafeInteger(total) || total < 0) {
     return loading ? "Reading the annotations…" : "";
   }
   const count = String(total).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   if (filter.trim() !== "" || ANNOTATION_KINDS.includes(kind)) {
-    return total === 0 ? "No annotation matches" : `${count} match`;
+    const matches = total === 0 ? "No annotation matches" : `${count} match`;
+    return truncated
+      ? `${matches}, among the first annotations of the project: it holds more than the list keeps`
+      : matches;
+  }
+  if (truncated) {
+    return `${count} annotations: the first ${count}; the project holds more than the list keeps`;
   }
   if (total === 0) {
     return "The project has no renames or comments yet. Press n to rename a function or ; to comment on one.";
@@ -12397,14 +12413,22 @@ function annotationBody(row) {
 }
 
 // A cell of a Markdown table: text that is already shown as `stringDisplay`
-// shows it, with the characters of Markdown made plain so that a note cannot
-// break the table or write markup.
+// shows it, as a code span. In a code span nothing is markup and nothing
+// links (a bare URL, `www.` and `@name` stay text), so a note cannot write
+// markup or notify anyone. The fence is longer than any run of backticks in
+// the text; a pipe is escaped, as a table wants it even in a code span.
 function markdownCell(text) {
-  return text.replace(/[\\|`*_{}\[\]<>()#+!&~]/g, "\\$&");
+  if (text === "") {
+    return "";
+  }
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return `${fence}${pad}${text.replace(/\|/g, "\\|")}${pad}${fence}`;
 }
 
 // The export as Markdown: a heading, the count and a table.
-function annotationsMarkdown(rows, { project = "" } = {}) {
+function annotationsMarkdown(rows, { project = "", truncated = false } = {}) {
   const parts = rows.map((row) => annotationRowParts(row));
   const count = rows.length;
   const lines = [
@@ -12412,6 +12436,12 @@ function annotationsMarkdown(rows, { project = "" } = {}) {
     "",
     `${count} ${count === 1 ? "annotation" : "annotations"}`,
     "",
+    ...(truncated
+      ? [
+          `Only the first ${count} ${count === 1 ? "annotation" : "annotations"} of the project are listed: it holds more.`,
+          "",
+        ]
+      : []),
     "| Kind | Address | Function | Text |",
     "| --- | --- | --- | --- |",
   ];
@@ -12424,11 +12454,12 @@ function annotationsMarkdown(rows, { project = "" } = {}) {
 }
 
 // The export as JSON, with the text as it is stored.
-function annotationsJson(rows, { project = "" } = {}) {
+function annotationsJson(rows, { project = "", truncated = false } = {}) {
   return `${JSON.stringify(
     {
       project,
       count: rows.length,
+      truncated,
       annotations: rows.map((row) => ({
         kind: row.kind,
         address: row.address,
@@ -12473,10 +12504,86 @@ function annotationsKeyAction(key, { ctrl = false, alt = false, meta = false } =
     case "Enter":
       return { act: "open" };
     case "Delete":
-    case "Backspace":
       return { act: "delete" };
     default:
       return null;
+  }
+}
+
+// What the panel deleted, for Ctrl+Z or Cmd+Z. `stack` holds the rows the
+// panel deleted, newest last: one undo writes the newest again and takes it
+// off, but only after the server answers 2xx, so a refused or lost write
+// can be tried again. `restored` is true while the newest thing done to the
+// notes is a restore of the panel: the undo of the server would undo that
+// restore, so while it is true and the stack is empty an undo is held, not
+// passed on. `generation` moves when the history is cleared, so that an
+// answer that comes after is let go.
+function annotationsHistory() {
+  return { stack: [], restored: false, generation: 0 };
+}
+
+// A row the panel deleted, as the newest.
+function annotationsHistoryPush(history, row) {
+  history.stack.push(row);
+}
+
+// Ends what the panel can write again: another note was written, the server
+// undid one, or the file or the project changed.
+function annotationsHistoryReset(history) {
+  history.stack.length = 0;
+  history.restored = false;
+  history.generation += 1;
+}
+
+// One undo. `currentRename(row)` is the rename the function of the row has
+// now (text) or none (null); `write(row)` writes the row through the add
+// route and answers `{ ok, message }`. The outcome is "server" (nothing of
+// the panel's: the server's undo is the caller's), "hold" (the newest thing
+// is a restore of the panel, which is not undone), "restored", "conflict" (a
+// rename was written over meanwhile; the row is dropped, nothing is
+// written), "failed" (the row is kept for another try) or "stale" (the
+// history was cleared while the request was out; nothing is changed).
+async function annotationsHistoryUndo(history, { currentRename, write }) {
+  if (history.stack.length === 0) {
+    return { outcome: history.restored ? "hold" : "server" };
+  }
+  const generation = history.generation;
+  const row = history.stack[history.stack.length - 1];
+  const drop = () => {
+    const index = history.stack.lastIndexOf(row);
+    if (index >= 0) {
+      history.stack.splice(index, 1);
+    }
+  };
+  try {
+    if (row.kind === "rename") {
+      const current = await currentRename(row);
+      if (history.generation !== generation) {
+        return { outcome: "stale" };
+      }
+      if (typeof current === "string") {
+        drop();
+        return {
+          outcome: "conflict",
+          row,
+          message: `The function was renamed to ${stringDisplay(current)} meanwhile, so the rename ${stringDisplay(row.value)} was not written again.`,
+        };
+      }
+    }
+    const result = await write(row);
+    if (history.generation !== generation) {
+      return { outcome: "stale" };
+    }
+    if (!result?.ok) {
+      return { outcome: "failed", row, message: result?.message ?? "The note could not be written again." };
+    }
+    drop();
+    history.restored = true;
+    return { outcome: "restored", row };
+  } catch (error) {
+    return history.generation !== generation
+      ? { outcome: "stale" }
+      : { outcome: "failed", row, message: "The server could not be reached." };
   }
 }
 
@@ -12492,9 +12599,8 @@ const annotationsBox = {
   read: 0,
   timer: null,
   opener: null,
-  // The row the panel deleted last, while that is the newest thing done to
-  // the notes: Ctrl+Z or Cmd+Z writes it again.
-  deleted: null,
+  // The rows the panel deleted: Ctrl+Z or Cmd+Z writes them again.
+  history: annotationsHistory(),
   exporter: null,
 };
 
@@ -12529,6 +12635,12 @@ function annotationRowNode(row, index) {
     line("annotations-function", parts.function),
   );
   node.append(head, line("annotations-text", parts.text));
+  if (!row.deletable && parts.blocked !== "") {
+    // Why there is no delete button: a hover and a screen reader say it.
+    const lock = line("annotations-lock", "read-only");
+    lock.title = `Cannot be deleted here: ${parts.blocked}`;
+    node.append(lock);
+  }
   if (row.deletable) {
     const remove = document.createElement("button");
     remove.type = "button";
@@ -12561,7 +12673,8 @@ function renderAnnotations() {
           filter: box.filter,
           kind: box.kind,
           loading: box.loading,
-        });
+          truncated: page?.truncated === true,
+        }) + (box.exporter !== null ? " Preparing the export…" : "");
   elements.annotationsList.replaceChildren(
     ...(page ? page.rows.map((row, index) => annotationRowNode(row, index)) : []),
   );
@@ -12576,8 +12689,9 @@ function renderAnnotations() {
   elements.annotationsPrevious.disabled = box.offset <= 0;
   elements.annotationsNext.disabled = page === null || box.offset + count >= total;
   const empty = page === null || page.total === 0;
-  elements.annotationsExportMd.disabled = empty;
-  elements.annotationsExportJson.disabled = empty;
+  // One export at a time: the buttons wait for the one that runs.
+  elements.annotationsExportMd.disabled = empty || box.exporter !== null;
+  elements.annotationsExportJson.disabled = empty || box.exporter !== null;
 }
 
 function abortAnnotationsRequest() {
@@ -12634,7 +12748,9 @@ async function readAnnotations({ offset = annotationsBox.offset, keepRows = fals
   box.controller = null;
   // A page past the end, after a delete: the last page that has rows.
   if (page !== null && page.rows.length === 0 && page.total > 0 && offset > 0) {
-    readAnnotations({ offset: Math.max(Math.floor((page.total - 1) / ANNOTATIONS_PAGE) * ANNOTATIONS_PAGE, 0) });
+    await readAnnotations({
+      offset: Math.max(Math.floor((page.total - 1) / ANNOTATIONS_PAGE) * ANNOTATIONS_PAGE, 0),
+    });
     return;
   }
   Object.assign(box, { page, loading: false, failure: page ? "" : failure });
@@ -12696,6 +12812,9 @@ function closeAnnotations() {
   const inside = elements.annotationsPane.contains(document.activeElement);
   elements.annotationsPane.hidden = true;
   elements.annotationsButton.setAttribute("aria-pressed", "false");
+  // A running export is given up with the panel.
+  annotationsBox.exporter?.abort();
+  annotationsBox.exporter = null;
   const opener = annotationsBox.opener;
   annotationsBox.opener = null;
   if (!inside) {
@@ -12739,9 +12858,9 @@ function forgetAnnotations() {
     failure: "",
     loading: false,
     timer: null,
-    deleted: null,
     exporter: null,
   });
+  annotationsHistoryReset(annotationsBox.history);
   annotationsBox.read += 1;
   elements.annotationsFilter.value = "";
   elements.annotationsKind.value = "all";
@@ -12768,9 +12887,11 @@ function openAnnotation(index) {
 }
 
 // Delete on a row: removes the note through the route that removes notes.
-// Only what this server's actor wrote can be removed; the others say so. The
-// server's own undo cannot bring a removed note back, so the panel keeps the
-// row and Ctrl+Z or Cmd+Z writes it again (see `restoreAnnotation`).
+// Only what the page can write again is offered: the server marks a row
+// deletable only when it is this server's own and the route that adds notes
+// takes it back exactly; the others say why. The server's own undo cannot
+// bring a removed note back, so the panel keeps the row in its history and
+// Ctrl+Z or Cmd+Z writes it again (see `restoreAnnotation`).
 async function deleteAnnotation(index) {
   const row = annotationsBox.page?.rows[index];
   if (!row || noteBox.busy || !needProject()) {
@@ -12782,12 +12903,12 @@ async function deleteAnnotation(index) {
     return;
   }
   if (!row.deletable) {
-    setBanner(
-      `This ${row.kind} was written by ${stringDisplay(row.actor) || "another actor"}; only what this page writes can be deleted here.`,
-      "info",
-    );
+    const why = stringDisplay(row.blocked) ?? "the page cannot write it again";
+    setBanner(`This ${row.kind} cannot be deleted here: ${why}.`, "info");
     return;
   }
+  const history = annotationsBox.history;
+  const generation = history.generation;
   noteBox.busy = true;
   try {
     const response = await apiFetch(projectAnnotationsUrl(), {
@@ -12805,84 +12926,101 @@ async function deleteAnnotation(index) {
   } finally {
     noteBox.busy = false;
   }
-  annotationsBox.deleted = row;
+  if (history.generation === generation) {
+    annotationsHistoryPush(history, row);
+  }
   setBanner(`Deleted the ${row.kind}. Press Ctrl+Z or Cmd+Z to write it again.`, "info");
+  // The refresh is awaited: the focus goes to the row that took the place.
   await refreshNotes();
   refreshFunctions();
-  // The focus stays on the row that took its place.
   const rows = elements.annotationsList.querySelectorAll(".annotations-row");
   rows[Math.min(index, rows.length - 1)]?.focus({ preventScroll: true });
 }
 
-// Ctrl+Z or Cmd+Z after a delete of the panel: writes the note again through
-// the route that adds notes. True when there was a deleted note to write, so
-// that the undo of the server is not also run.
+// The rename the function of `row` has now, as the annotations route lists
+// it: its text, or null when it has none. Throws when the answer is not one.
+async function currentRenameOf(row) {
+  const image = state.imageId;
+  const response = await apiFetch(
+    annotationsRequest(image, {
+      filter: row.address ?? "",
+      kind: "rename",
+      limit: ANNOTATIONS_MAX_PAGE,
+    }),
+  );
+  const page = response.ok ? annotationsPage(await response.json()) : null;
+  if (page === null) {
+    throw new Error("the renames could not be read");
+  }
+  return page.rows.find((other) => other.object === row.object)?.value ?? null;
+}
+
+// Writes a deleted row again through the route that adds notes.
+async function writeAnnotationAgain(row) {
+  const body = annotationBody(row);
+  if (body === null) {
+    return { ok: false, message: "This annotation names no function to write it to." };
+  }
+  const response = await apiFetch(projectAnnotationsUrl(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return response.ok ? { ok: true } : { ok: false, message: await refusal(response) };
+}
+
+// Ctrl+Z or Cmd+Z: writes the newest note the panel deleted again, one note
+// for each press. A restore is not an undoable step of this chain: once the
+// panel's notes are all back, the next press is held (and says so) rather
+// than undoing the restore, until another note is written. True when the
+// press was the panel's, so that the undo of the server is not also run.
 async function restoreAnnotation() {
-  const row = annotationsBox.deleted;
-  if (row === null || noteBox.busy || !projectShown()) {
+  const history = annotationsBox.history;
+  if (!projectShown()) {
     return false;
   }
-  const body = annotationBody(row);
-  annotationsBox.deleted = null;
-  if (body === null) {
-    return false;
+  if (noteBox.busy) {
+    return history.stack.length > 0 || history.restored;
   }
   noteBox.busy = true;
+  let result;
   try {
-    const response = await apiFetch(projectAnnotationsUrl(), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+    result = await annotationsHistoryUndo(history, {
+      currentRename: currentRenameOf,
+      write: writeAnnotationAgain,
     });
-    if (!response.ok) {
-      setBanner(await refusal(response));
-      return true;
-    }
-  } catch (error) {
-    setBanner("The server could not be reached.");
-    return true;
   } finally {
     noteBox.busy = false;
   }
-  setBanner(`Wrote the ${row.kind} again.`, "info");
+  switch (result.outcome) {
+    case "server":
+      return false;
+    case "stale":
+      return true;
+    case "hold":
+      setBanner(
+        "The deleted notes are back. Ctrl+Z does not undo a restore; delete a note again with Delete.",
+        "info",
+      );
+      return true;
+    case "conflict":
+      setBanner(result.message, "info");
+      return true;
+    case "failed":
+      setBanner(`${result.message} Press Ctrl+Z or Cmd+Z to try again.`);
+      return true;
+    default:
+      break;
+  }
+  setBanner(`Wrote the ${result.row.kind} again.`, "info");
   await refreshNotes();
   refreshFunctions();
   return true;
 }
 
-// Reads every row the filter and the kind match, a page at a time, for the
-// export. Null when it fails or is given up.
-async function readAllAnnotations(image, signal) {
-  const rows = [];
-  let total = Infinity;
-  for (let page = 0; page < ANNOTATIONS_EXPORT_PAGES && rows.length < total; page += 1) {
-    const response = await apiFetch(
-      annotationsRequest(image, {
-        filter: annotationsBox.filter,
-        kind: annotationsBox.kind,
-        offset: rows.length,
-        limit: ANNOTATIONS_MAX_PAGE,
-      }),
-      signal ? { signal } : {},
-    );
-    if (!response.ok) {
-      return null;
-    }
-    const got = annotationsPage(await response.json());
-    if (got === null) {
-      return null;
-    }
-    total = got.total;
-    if (got.rows.length === 0) {
-      break;
-    }
-    rows.push(...got.rows);
-  }
-  return rows;
-}
-
 // The export buttons: the whole list the filter and the kind show, not only
-// the page, as a file.
+// the page, as a file. The server answers every match in one request; the
+// buttons wait for it and closing the panel gives it up.
 async function exportAnnotations(format) {
   const image = state.imageId;
   if (!image || annotationsBox.exporter !== null || !projectShown()) {
@@ -12891,29 +13029,43 @@ async function exportAnnotations(format) {
   const controller = typeof AbortController === "undefined" ? null : new AbortController();
   const token = { abort: () => controller?.abort() };
   annotationsBox.exporter = token;
-  let rows = null;
+  renderAnnotations();
+  let page = null;
   try {
-    rows = await readAllAnnotations(image, controller?.signal);
+    const response = await apiFetch(
+      annotationsRequest(image, {
+        filter: annotationsBox.filter,
+        kind: annotationsBox.kind,
+        all: true,
+      }),
+      controller ? { signal: controller.signal } : {},
+    );
+    page = response.ok ? annotationsPage(await response.json()) : null;
   } catch (error) {
-    rows = null;
+    page = null;
   }
-  // The file or the project changed meanwhile: nothing to save.
+  // The panel was closed or the file or project changed meanwhile: nothing
+  // to save.
   if (annotationsBox.exporter !== token || state.imageId !== image) {
     return;
   }
   annotationsBox.exporter = null;
-  if (rows === null) {
+  renderAnnotations();
+  if (page === null) {
     setBanner("The annotations could not be read for the export.");
     return;
   }
+  const { rows, truncated } = page;
   const project = state.project?.name ?? "";
   const markdown = format === "md";
   downloadText(
     annotationsExportName(project, markdown ? "md" : "json"),
-    markdown ? annotationsMarkdown(rows, { project }) : annotationsJson(rows, { project }),
+    markdown
+      ? annotationsMarkdown(rows, { project, truncated })
+      : annotationsJson(rows, { project, truncated }),
   );
   setBanner(
-    `Exported ${rows.length} ${rows.length === 1 ? "annotation" : "annotations"} as ${markdown ? "Markdown" : "JSON"}.`,
+    `Exported ${rows.length} ${rows.length === 1 ? "annotation" : "annotations"} as ${markdown ? "Markdown" : "JSON"}${truncated ? "; the project holds more than the list keeps" : ""}.`,
     "info",
   );
 }
@@ -13199,7 +13351,7 @@ async function refreshNotes() {
   renderCalls();
   // And in the annotations panel, which lists the notes themselves.
   if (annotationsOpen() && notes !== null) {
-    readAnnotations({ keepRows: true });
+    await readAnnotations({ keepRows: true });
   }
 }
 
@@ -13301,7 +13453,7 @@ async function submitNote() {
   } finally {
     noteBox.busy = false;
   }
-  annotationsBox.deleted = null;
+  annotationsHistoryReset(annotationsBox.history);
   closeNote();
   setBanner(
     body.kind === "rename" ? `Renamed to ${body.value}.` : "Comment saved.",
@@ -13323,7 +13475,7 @@ async function undoNote() {
       return;
     }
     const undone = (await response.json()).annotation;
-    annotationsBox.deleted = null;
+    annotationsHistoryReset(annotationsBox.history);
     setBanner(
       undone && typeof undone.kind === "string"
         ? `Undid the ${undone.kind} "${undone.value}".`
@@ -17754,6 +17906,10 @@ export {
   annotationRowParts,
   annotationsCountText,
   annotationsExportName,
+  annotationsHistory,
+  annotationsHistoryPush,
+  annotationsHistoryReset,
+  annotationsHistoryUndo,
   annotationsJson,
   annotationsKeyAction,
   annotationsMarkdown,
