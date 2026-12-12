@@ -1388,10 +1388,27 @@ fn run_limited(
     listing: &[String],
     limit: std::time::Duration,
 ) -> Result<Output, String> {
+    // A held index stands for a stuck build: give up on it quickly.
+    run_limited_waiting(project, mode, listing, limit, Some("250"))
+}
+
+/// [`run_limited`] with `DAMSEL_NAV_WAIT_MS` set to `wait` (`None`: not
+/// set, the command's own wait).
+fn run_limited_waiting(
+    project: &Path,
+    mode: Option<&str>,
+    listing: &[String],
+    limit: std::time::Duration,
+    wait: Option<&str>,
+) -> Result<Output, String> {
     use std::process::{Command as Process, Stdio};
     let scratch = scratch_dir("limited");
     let (out_path, err_path) = (scratch.join("stdout"), scratch.join("stderr"));
     let mut command = Process::new(damsel().get_program());
+    match wait {
+        Some(wait) => command.env("DAMSEL_NAV_WAIT_MS", wait),
+        None => command.env_remove("DAMSEL_NAV_WAIT_MS"),
+    };
     match mode {
         Some(mode) => command.env(NAV_INDEX, mode),
         None => command.env_remove(NAV_INDEX),
@@ -1507,7 +1524,8 @@ fn a_listing_waits_for_another_build_and_answers() {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             drop(builder);
         });
-        let out = run_limited(&target, None, listing, LOCK_LIMIT).unwrap_or_else(|m| panic!("{m}"));
+        let out = run_limited_waiting(&target, None, listing, LOCK_LIMIT, None)
+            .unwrap_or_else(|m| panic!("{m}"));
         release.join().unwrap();
         assert_eq!(out.status.code(), Some(0), "{listing:?}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout), text(&want.stdout), "{listing:?}");

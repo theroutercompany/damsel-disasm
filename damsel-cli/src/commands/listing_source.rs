@@ -27,11 +27,37 @@ use std::time::Duration;
 /// The environment variable that picks the source of the listings.
 pub(crate) const NAV_INDEX_ENV: &str = "DAMSEL_NAV_INDEX";
 
-/// How long a listing waits for another process that holds the index (a
-/// build in progress). Past it the listing fails with `store_error`. The
-/// budget bounds waiting only: when nothing holds the index and it is
-/// missing or stale, the listing builds it.
-const INDEX_WAIT: Duration = Duration::from_millis(250);
+/// The environment variable that bounds how long a command waits for
+/// another process that builds the index, in milliseconds.
+pub(crate) const NAV_WAIT_ENV: &str = "DAMSEL_NAV_WAIT_MS";
+
+/// How long a command waits for another process that holds the index (a
+/// build in progress) when [`NAV_WAIT_ENV`] is not set: as long as
+/// `damsel index` waits. A build of a large project takes seconds, and a
+/// reader that starts beside one answers from the index it builds. Past
+/// the wait the command fails with `store_error`. The wait bounds waiting
+/// only: when nothing holds the index and it is missing or stale, the
+/// command builds it.
+const INDEX_WAIT: Duration = Duration::from_secs(600);
+
+/// The wait for another process that holds the index: [`NAV_WAIT_ENV`] in
+/// milliseconds, else [`INDEX_WAIT`]. A value that is not a number of
+/// milliseconds is an error, not the default.
+pub(crate) fn index_wait() -> Result<Duration, String> {
+    match std::env::var_os(NAV_WAIT_ENV) {
+        None => Ok(INDEX_WAIT),
+        Some(value) => value
+            .to_str()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                format!(
+                    "{NAV_WAIT_ENV} must be a number of milliseconds, got `{}`",
+                    value.to_string_lossy()
+                )
+            }),
+    }
+}
 
 /// Rows read from the index per call where a listing scans a table.
 const PAGE: usize = 4096;
@@ -84,7 +110,7 @@ pub(crate) fn index_error(cause: &str) -> CliRunError {
 }
 
 /// The `store_error` for an index that another process still held after
-/// [`INDEX_WAIT`].
+/// [`index_wait`].
 pub(crate) fn busy_error(reason: nav::NotReady) -> CliRunError {
     index_error(&format!(
         "the navigation index is not ready ({reason:?}): another process holds it"
@@ -93,13 +119,14 @@ pub(crate) fn busy_error(reason: nav::NotReady) -> CliRunError {
 
 /// The index of an `auto` or `require` command: a missing, stale or
 /// damaged index is built first, and another process that holds it is
-/// waited for no longer than [`INDEX_WAIT`]. A failure is an error that
+/// waited for no longer than [`index_wait`]. A failure is an error that
 /// names the index; the facts are read only for `off`, which is none.
 pub(crate) fn open_index(store: &StoreHandle, mode: IndexMode) -> Result<Option<Nav>, CliRunError> {
     if mode == IndexMode::Off {
         return Ok(None);
     }
-    match super::demangle::open_index_within(store, INDEX_WAIT) {
+    let wait = index_wait().map_err(CliRunError::invalid_args)?;
+    match super::demangle::open_index_within(store, wait) {
         Ok(Ok(index)) => Ok(Some(index)),
         Ok(Err(reason)) => Err(busy_error(reason)),
         Err(error) => Err(index_error(&map_store_error(error).message)),
