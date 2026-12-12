@@ -134,6 +134,14 @@ impl ElfImage {
         bytes.get(offset..offset + len.min(available)).unwrap_or(&[])
     }
 
+    /// True when address lookups search the load table by address, not by
+    /// scanning it: the table has no overlapping entries. For tests of the
+    /// lookup's cost, which should not depend on the clock.
+    #[doc(hidden)]
+    pub fn load_lookup_is_indexed(&self) -> bool {
+        self.loads.by_address.is_some()
+    }
+
     /// File offset of `vaddr` and the file bytes left in its PT_LOAD from
     /// there. A segment whose end overflows the address space maps nothing.
     fn load_span(&self, vaddr: u64) -> Option<(u64, u64)> {

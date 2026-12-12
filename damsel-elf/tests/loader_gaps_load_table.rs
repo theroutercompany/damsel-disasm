@@ -65,6 +65,10 @@ fn object_with_many_sections() -> Vec<u8> {
 fn reading_every_section_of_a_large_object_file_does_not_scan_the_load_table() {
     let image = load_bytes(Some("many.o".into()), object_with_many_sections()).expect("loads");
     assert_eq!(image.sections.len(), SECTIONS + 1, "every section and .shstrtab");
+    // The object layout is ascending and disjoint, so every lookup is a
+    // search by address. This is the property that matters, and it does not
+    // depend on the machine.
+    assert!(image.load_lookup_is_indexed(), "the load table of an object file is searched");
     let started = Instant::now();
     let mut read = 0usize;
     for section in image.sections.iter().filter(|s| s.allocated) {
@@ -74,10 +78,10 @@ fn reading_every_section_of_a_large_object_file_does_not_scan_the_load_table() {
     }
     let elapsed = started.elapsed();
     assert_eq!(read, SECTIONS);
-    // Linear lookups cost about 19 s here in a debug build; an indexed lookup
-    // costs milliseconds. The bound is far from both.
+    // A backstop for a lookup that is indexed in name only. Linear lookups
+    // cost about 20 s in a debug build; indexed ones about 0.2 s.
     assert!(
-        elapsed.as_secs_f64() < 1.5,
+        elapsed.as_secs_f64() < 10.0,
         "reading {SECTIONS} sections by address took {elapsed:?}"
     );
 }

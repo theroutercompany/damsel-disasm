@@ -690,6 +690,15 @@ fn collect_sections<'a>(
         .collect()
 }
 
+static SEGMENT_INDEX_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many searches of a [`SegmentIndex`] this process has made. For tests
+/// of the open's cost, which should not depend on the clock.
+#[doc(hidden)]
+pub fn segment_index_probes() -> u64 {
+    SEGMENT_INDEX_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The segments of a file by address, for the questions each section asks
 /// of them. A scan of the segment list per section makes a file with many
 /// segments quadratic to open.
@@ -728,6 +737,7 @@ impl Cover {
 
     /// The largest end of the ranges that hold `address`.
     fn end_holding(&self, address: u64) -> Option<u128> {
+        SEGMENT_INDEX_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let at = self.starts.partition_point(|&start| start <= address);
         let end = *self.max_ends.get(at.checked_sub(1)?)?;
         (end > u128::from(address)).then_some(end)
