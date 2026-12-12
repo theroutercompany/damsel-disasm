@@ -113,10 +113,19 @@ fn load_from_source(
         &goblin_mach.segments,
         if goblin_mach.is_64 { 8 } else { 4 },
     );
-    let mut imports = collect_imports(&object_file, &goblin_mach, &binds, &mut diagnostics)?;
+    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut diagnostics)?;
+    // The bind rows and the chained imports both say whether a symbol is
+    // looked up dynamically; the ambiguous ordinal 0xfe is decided by them.
+    let flat_lookup_names = flat_lookup_only_names(&binds, &dyld);
+    let mut imports = collect_imports(
+        &object_file,
+        &goblin_mach,
+        &binds,
+        &flat_lookup_names,
+        &mut diagnostics,
+    )?;
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
-    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut diagnostics)?;
     // The indirect symbol table and the stub helpers add to the metadata a
     // piece at a time, so a failure puts back what the step started with.
     let before = (
@@ -792,6 +801,7 @@ fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
     binds: &[BindRecord<'_>],
+    flat_lookup_names: &HashSet<String>,
     diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<Vec<Import>> {
     // An import without a library ordinal: in a linked flat-namespace
@@ -867,7 +877,9 @@ fn collect_imports<'a>(
     for import in file_imports {
         let dylib = if import.library().is_empty() {
             Cow::Borrowed(dylib_fallback)
-        } else if import.ambiguous_lookup() && bind_names_flat_lookup(binds, import.name()) {
+        } else if import.ambiguous_lookup()
+            && flat_lookup_names.contains(String::from_utf8_lossy(import.name()).as_ref())
+        {
             Cow::Borrowed(FLAT_LOOKUP_DYLIB)
         } else {
             String::from_utf8_lossy(import.library())
@@ -900,24 +912,36 @@ fn collect_imports<'a>(
     Ok(imports)
 }
 
-/// For an ambiguous ordinal 0xfe (254 or more libraries), true when the bind
-/// rows of the symbol name dynamic lookup and not its library. Without a bind
-/// row the legacy reading (the 254th library) stands.
-fn bind_names_flat_lookup(binds: &[BindRecord<'_>], name: &[u8]) -> bool {
-    let name = normalize_import_name(&String::from_utf8_lossy(name));
-    let mut flat = false;
-    let mut library = false;
-    for bind in binds
-        .iter()
-        .filter(|bind| normalize_import_name(bind.name) == name)
-    {
-        if bind.dylib == FLAT_LOOKUP_DYLIB {
-            flat = true;
+/// The names that, for an ambiguous ordinal 0xfe (254 or more libraries),
+/// stand for dynamic lookup and not for the 254th library: every bind row
+/// and every chained import of the exact name says flat lookup, and none
+/// names a library. A symbol with neither keeps the legacy reading (the
+/// 254th library).
+fn flat_lookup_only_names(binds: &[BindRecord<'_>], dyld: &DyldAnalysis) -> HashSet<String> {
+    flat_lookup_only(
+        binds.iter().map(|bind| (bind.name, bind.dylib)).chain(
+            dyld.import_hints
+                .iter()
+                .map(|hint| (hint.name.as_str(), hint.dylib.as_str())),
+        ),
+    )
+}
+
+/// The names are compared as they are: `_Foo`, `__foo` and `foo` are three
+/// symbols.
+fn flat_lookup_only<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
+    let mut flat = HashSet::new();
+    let mut library = HashSet::new();
+    for (name, dylib) in rows {
+        if dylib == FLAT_LOOKUP_DYLIB {
+            flat.insert(name);
         } else {
-            library = true;
+            library.insert(name);
         }
     }
-    flat && !library
+    flat.difference(&library)
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
@@ -1036,7 +1060,7 @@ fn augment_dysymtab_bindings_and_stubs(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho, binds);
+    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
 
     let mut pointer_slots_by_symbol_index = BTreeMap::<u32, Vec<PointerSlotMetadata>>::new();
     for section in macho_file.sections() {
@@ -1696,10 +1720,29 @@ fn read_u32_le(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_import_name, resolve_dylib_name_from_ordinal, resolve_import_for_indirect_symbol,
+        flat_lookup_only, normalize_import_name, resolve_dylib_name_from_ordinal,
+        resolve_import_for_indirect_symbol,
     };
     use damsel_core::Import;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn flat_lookup_names_are_compared_exactly() {
+        let rows = [
+            ("_Foo", "flat-lookup"),
+            ("_foo", "@rpath/libml1.dylib"),
+            ("__bar", "flat-lookup"),
+            ("_bar", "@rpath/libml1.dylib"),
+            ("_both", "flat-lookup"),
+            ("_both", "@rpath/libml2.dylib"),
+            ("_only", "flat-lookup"),
+        ];
+        let mut names = flat_lookup_only(rows.into_iter())
+            .into_iter()
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["_Foo", "__bar", "_only"]);
+    }
 
     #[test]
     fn flat_namespace_image_names_no_library_for_its_indirect_symbols() {
@@ -1712,7 +1755,7 @@ mod tests {
         let mut bytes = std::fs::read(path).expect("read fixture");
         let metadata_dylibs = |bytes: &[u8]| {
             let macho = goblin::mach::MachO::parse(bytes, 0).expect("parse");
-            super::build_indirect_symbol_metadata(&macho, &[])
+            super::build_indirect_symbol_metadata(&macho)
                 .into_values()
                 .map(|entry| (entry.ordinal, entry.dylib))
                 .collect::<Vec<_>>()
@@ -1959,7 +2002,6 @@ mod tests {
 
 fn build_indirect_symbol_metadata(
     macho: &goblin::mach::MachO<'_>,
-    binds: &[BindRecord<'_>],
 ) -> BTreeMap<usize, IndirectSymbolMetadata> {
     let mut result = BTreeMap::new();
     let twolevel = macho.header.flags & object::macho::MH_TWOLEVEL.0 != 0;
@@ -2002,15 +2044,7 @@ fn build_indirect_symbol_metadata(
         // A flat-namespace image carries no library ordinal in n_desc; the
         // symbol table reader (`dysymtab_symbols`) agrees.
         let dylib = if twolevel {
-            let dylib = resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal);
-            if ordinal == u32::from(crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL)
-                && dylib.as_deref() != Some(FLAT_LOOKUP_DYLIB)
-                && bind_names_flat_lookup(binds, name.as_bytes())
-            {
-                Some(FLAT_LOOKUP_DYLIB.to_string())
-            } else {
-                dylib
-            }
+            resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal)
         } else {
             None
         };
@@ -2029,7 +2063,8 @@ fn build_indirect_symbol_metadata(
 fn resolve_dylib_name_from_ordinal(libs: &[&str], ordinal: u32) -> Option<String> {
     // The legacy rule shared with `dysymtab_symbols`: 0xfe names the 254th
     // library when that many are linked, and is dynamic lookup otherwise.
-    // The caller lets the bind rows overrule the 254th library.
+    // `collect_imports` lets the bind rows and chained imports overrule the
+    // 254th library.
     const SELF_LIBRARY_ORDINAL: u32 = crate::dysymtab_symbols::SELF_LIBRARY_ORDINAL as u32;
     const DYNAMIC_LOOKUP_ORDINAL: u32 = crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL as u32;
     const EXECUTABLE_ORDINAL: u32 = crate::dysymtab_symbols::EXECUTABLE_ORDINAL as u32;

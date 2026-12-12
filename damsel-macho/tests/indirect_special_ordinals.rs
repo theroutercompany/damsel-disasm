@@ -110,3 +110,64 @@ fn flat_namespace_symbol_with_two_slots_loads_cleanly() {
             .any(|import| import.name == "_dual_var" && import.dylib == "flat-lookup")
     );
 }
+
+/// Turns every dynamic-lookup symbol of a 64-bit little-endian image with
+/// classic binds into a symbol of the image itself (ordinal 0), in both
+/// places that hold it: the high byte of `n_desc` of the undefined symbols
+/// (0xfe to 0) and the special-ordinal bind opcode of the bind and lazy
+/// bind streams (`BIND_OPCODE_SET_DYLIB_SPECIAL_IMM` -2 to 0). The offsets
+/// of the slots are multiples of 8, so no ULEB byte can be taken for 0x3e.
+/// Returns the number of patched symbols and opcodes.
+fn make_lookups_self(image: &mut [u8]) -> (usize, usize) {
+    fn u32_at(image: &[u8], at: usize) -> usize {
+        u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize
+    }
+    let (mut at, mut symbols, mut opcodes) = (32, 0, 0);
+    let mut streams = Vec::new();
+    let mut undefined = (0, 0);
+    let mut symtab = (0, 0);
+    for _ in 0..u32_at(image, 16) {
+        let (cmd, size) = (u32_at(image, at), u32_at(image, at + 4));
+        match cmd {
+            0x2 => symtab = (u32_at(image, at + 8), u32_at(image, at + 12)),
+            0xb => undefined = (u32_at(image, at + 24), u32_at(image, at + 28)),
+            0x22 | 0x8000_0022 => {
+                streams.push((u32_at(image, at + 16), u32_at(image, at + 20)));
+                streams.push((u32_at(image, at + 32), u32_at(image, at + 36)));
+            }
+            _ => {}
+        }
+        at += size;
+    }
+    for i in undefined.0..undefined.0 + undefined.1 {
+        let entry = symtab.0 + i * 16;
+        if image[entry + 7] == 0xfe {
+            image[entry + 7] = 0;
+            symbols += 1;
+        }
+    }
+    for (offset, size) in streams {
+        for byte in &mut image[offset..offset + size] {
+            if *byte == 0x3e {
+                *byte = 0x30;
+                opcodes += 1;
+            }
+        }
+    }
+    (symbols, opcodes)
+}
+
+#[test]
+fn self_ordinal_symbol_with_two_slots_loads_cleanly() {
+    // Ordinal 0 on the indirect symbol path: a classic image with a symbol
+    // of two slots, whose ordinal and bind opcodes are patched to `self`.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/dual-slot-lookup");
+    let mut data = std::fs::read(path).expect("read fixture");
+    let (symbols, opcodes) = make_lookups_self(&mut data);
+    assert!(
+        symbols >= 1 && opcodes >= 2,
+        "{symbols} symbols, {opcodes} opcodes"
+    );
+    let image = load_bytes(None, data).expect("ordinal 0 must load");
+    assert_clean(&image, "dual-slot-lookup (self)", "_dual_fn", "self");
+}
