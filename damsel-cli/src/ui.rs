@@ -156,8 +156,8 @@ struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
-    /// The call graph of the image, built by the first call-path request.
-    call_index: Arc<OnceLock<call_path::CallIndex>>,
+    /// The call graph of the image, built in steps by the call-path requests.
+    call_index: Arc<call_path::CallState>,
     /// The sections route's answer, measured by the first request.
     sections: Arc<OnceLock<serde_json::Value>>,
     /// The overview route's answer, built by the first request.
@@ -175,7 +175,7 @@ struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
-    call_index: Arc<OnceLock<call_path::CallIndex>>,
+    call_index: Arc<call_path::CallState>,
     sections: Arc<OnceLock<serde_json::Value>>,
     overview: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
@@ -594,7 +594,7 @@ impl ImageStore {
             image,
             labels: Arc::new(OnceLock::new()),
             exports: Arc::new(OnceLock::new()),
-            call_index: Arc::new(OnceLock::new()),
+            call_index: Arc::new(call_path::CallState::default()),
             sections: Arc::new(OnceLock::new()),
             overview: Arc::new(OnceLock::new()),
             origin,

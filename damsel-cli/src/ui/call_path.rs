@@ -7,71 +7,100 @@
 //!
 //! - the **edges** are the direct calls, `bl` on arm64 and `call` on x86-64
 //!   with a target in the instruction, decoded in the executable sections
-//!   (the decoder of the instruction search). Indirect calls (`blr`,
-//!   `call rax`), tail calls (`b`, `jmp`) and calls through a stub or PLT
-//!   entry beyond the stub's own address are not followed; the answer says
-//!   so (`indirect_calls: "not_followed"`);
+//!   (the decoder of the instruction search; a linear sweep, so data in
+//!   code may be read as a call). Indirect calls (`blr`, `call rax`), tail
+//!   calls (`b`, `jmp`) and calls through a stub or PLT entry beyond the
+//!   stub's own address are not followed; the answer says so
+//!   (`indirect_calls: "not_followed"`). A stub or PLT entry is a step
+//!   named by its import (`puts@plt`, `_puts`);
 //! - the **functions** are the code symbols, the targets of the direct
-//!   calls, the entry point and the exported functions. A call site belongs
+//!   calls, the entry points and the exported functions. A call site belongs
 //!   to the nearest function at or below it in its section; this is a
 //!   heuristic where the image has no symbols for a function that nothing
 //!   calls;
-//! - **entries** are the image's entry point and its exported functions.
+//! - the **entry points** are, nearest to the loader first: the entry point
+//!   of the image; `main` (`_main`) where the image has it and the
+//!   constructors of its `.init_array` (ELF); and, only where nothing from
+//!   those reaches the target, the dynamic exports (ELF `.dynsym`, and the
+//!   export trie of a Mach-O that has no entry point, a dylib or bundle).
+//!   A global symbol of `.symtab` is no export.
 //!
-//! The graph is built once per stored image, by the first request, and
-//! kept with the image (`StoredImageHandle::call_index`). That request
-//! decodes at most [`MAX_INDEX_INSTRUCTIONS`] instructions; an index that
-//! stopped there says so (`index.complete: false`) and so does every answer
-//! made from it.
+//! The graph is built once per stored image and kept with it, in steps:
+//! each request decodes at most [`STEP_INSTRUCTIONS`] instructions (or runs
+//! for [`STEP_MILLIS`], whichever ends first) and, until the graph is
+//! complete, answers `index.complete: false` and `stopped:
+//! "index_building"` with the progress (`index.done` of `index.total` bytes
+//! of code, `index.decoded` instructions) and no search; the page asks again.
+//! The server answers one request at a time, so no request holds it for
+//! more than a step. A graph that reached [`MAX_INDEX_INSTRUCTIONS`]
+//! instructions or [`MAX_CALLS`] recorded calls stops there; it says so
+//! (`index.complete: false`, `stopped: "index_budget"`) and so does every
+//! answer made from it.
 //!
-//! The server answers one request at a time, so a search visits at most
-//! [`EDGE_BUDGET`] edges (steps of the walk back over the paths found
-//! count too). A search that ran out says so (`complete: false`,
-//! `stopped: "budget"`). The search is a breadth-first walk; it stops as
-//! soon as the target is reached, because the shortest paths are then
-//! known: they are found again from the target, back over the callers that
-//! are one level nearer, the first `max_paths` of them in address order.
+//! A search visits at most [`EDGE_BUDGET`] edges (steps of the walk back
+//! over the paths found count too). A search that ran out says so
+//! (`complete: false`, `stopped: "budget"`). The search is a breadth-first
+//! walk; it stops as soon as the target is reached, because the shortest
+//! paths are then known: they are found again from the target, back over
+//! the callers that are one level nearer, the first `max_paths` of them in
+//! address order. `more` is true when there are more of them than that.
 //!
 //! `reverse=1` asks who reaches the target: the walk goes over the callers
-//! of the target, and the origins are the entries and the functions
-//! nothing calls, nearest first, one shortest path for each, up to
-//! `max_paths` of them. `from` is not read.
+//! of the target, and the origins are the entry points above and the
+//! functions nothing calls, nearest first, one shortest path for each, up
+//! to `max_paths` of them. `from` is not read.
 //!
 //! The answer:
 //!
 //! ```json
 //! { "from": "entry" | "0x..", "to": "0x..", "reverse": false,
 //!   "found": true,
-//!   "paths": [{ "length": 2, "origin": "entry" | "export" | "root" | "from",
+//!   "paths": [{ "length": 2, "origin": "entry" | "main" | "init" | "export" | "root" | "from",
 //!               "steps": [{ "address": "0x..", "name": "_main", "site": "0x.." },
 //!                         { "address": "0x..", "name": null, "site": null }] }],
+//!   "more": false, "target_is": null | "entry" | "export",
 //!   "complete": true, "stopped": null, "edges_visited": 12,
-//!   "index": { "functions": 3, "edges": 2, "decoded": 40, "complete": true },
+//!   "index": { "functions": 3, "edges": 2, "decoded": 40, "complete": true,
+//!              "done": 160, "total": 160 },
 //!   "indirect_calls": "not_followed" }
 //! ```
 //!
 //! A step is a function; `site` is the address of the call in it that
 //! reaches the next step (the lowest of its calls to that function), null
 //! on the last step. `name` is null for a function with no symbol.
+//! `target_is` says the target is itself an entry point (`"entry"`: the
+//! entry, `main` or a constructor) or a dynamic export (`"export"`); with
+//! `from=entry` such a target is a path of no calls only when it is the
+//! entry point of the image, and otherwise has no path from itself.
 
-use super::exports::ExportRows;
+use super::image::ServedImage;
 use super::find_bytes::disjoint_pieces;
 use super::find_instructions::{DECODE_CHUNK, architecture_of, code_sections, decode};
-use super::image::ServedImage;
 use super::{ApiError, AppState, StoredImageHandle, lookup_image};
 use crate::{CliRunError, parse_address};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use damsel_core::{Architecture, DecodedInstruction, Operand};
+use damsel_core::{Architecture, DecodedInstruction, ExportKind, Operand};
+use damsel_elf::{ElfBinding, ElfVisibility};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-/// The most instructions the first request decodes to build the graph of
-/// an image. Measured in a release build on the 16 MiB `.text` of this
-/// program (3.85 million instructions, 24,000 functions): 3.1 s for the
-/// first request, 1 ms for the next; 0.8 microseconds an instruction, so
-/// the most a first request takes is about 5 s.
-const MAX_INDEX_INSTRUCTIONS: u64 = 6_000_000;
+/// The most instructions one request decodes while the graph is built.
+/// Measured in a release build: 0.8 microseconds an instruction, so a step
+/// takes about 0.2 s.
+const STEP_INSTRUCTIONS: u64 = 250_000;
+/// The longest a request keeps decoding (checked every [`DECODE_CHUNK`]
+/// instructions), for a machine slower than the one above.
+const STEP_MILLIS: u64 = 150;
+/// The most instructions decoded for the graph of an image, over all the
+/// requests that build it (about 26 s of decoding in all in a release
+/// build). The code beyond is not read; the graph says so.
+const MAX_INDEX_INSTRUCTIONS: u64 = 32_000_000;
+/// The most direct calls recorded for the graph (16 bytes each while it is
+/// built, 20 bytes an edge once it is). The code beyond is not read.
+const MAX_CALLS: usize = 4_000_000;
 /// The most edges one search visits (see the module). A search that
 /// visits them all takes about 4 ms in a release build.
 const EDGE_BUDGET: u64 = 2_000_000;
@@ -80,9 +109,14 @@ const EDGE_BUDGET: u64 = 2_000_000;
 const DEFAULT_PATHS: usize = 5;
 const MAX_PATHS: usize = 10;
 
-/// What a function is to the image.
+/// What a function is to the image. `ENTRY`, `MAIN` and `INIT` are the
+/// entry points the loader or the runtime starts; `EXPORT` is a dynamic
+/// export, tried after those.
 const ENTRY: u8 = 1;
 const EXPORT: u8 = 2;
+const MAIN: u8 = 4;
+const INIT: u8 = 8;
+const STARTS: u8 = ENTRY | MAIN | INIT;
 
 /// The call graph of an image: functions by address and the direct calls
 /// between them, in both directions (compressed rows: the edges of function
@@ -91,7 +125,7 @@ const EXPORT: u8 = 2;
 pub(super) struct CallIndex {
     /// The functions, sorted by address, none twice.
     nodes: Vec<u64>,
-    /// `ENTRY` and `EXPORT` of each function.
+    /// `ENTRY`, `EXPORT`, `MAIN` and `INIT` of each function.
     flags: Vec<u8>,
     /// The calls of each function, by callee: the callee and the lowest
     /// address of a call to it.
@@ -106,8 +140,11 @@ pub(super) struct CallIndex {
     /// The code of the image as `(start, end, section start)`, sorted and
     /// disjoint; a function lies in the section of the code it starts in.
     code: Vec<(u64, u64, u64)>,
-    /// Instructions decoded, and whether that was all the code.
+    /// Instructions decoded, the bytes of code they cover and the bytes of
+    /// code there are, and whether that was all the code.
     decoded: u64,
+    done: u64,
+    total: u64,
     complete: bool,
 }
 
@@ -134,99 +171,283 @@ fn entry_of(image: &ServedImage) -> Option<u64> {
     }
 }
 
-impl CallIndex {
-    /// Builds the graph of `image`: the direct calls of its code, with at
-    /// most `budget` instructions decoded.
-    pub(super) fn build(image: &ServedImage, exports: &ExportRows, budget: u64) -> Self {
-        let architecture = architecture_of(image);
-        let listed = code_sections(image);
-        let ranges: Vec<(String, u64, usize)> = listed
+/// The dynamic exports of the image that are code: an ELF's `.dynsym` (not
+/// the global symbols of `.symtab`) and, of a Mach-O that has no entry
+/// point (a dylib or a bundle), its export trie. An executable's exports are
+/// not entry points.
+fn dynamic_exports(image: &ServedImage) -> Vec<u64> {
+    match image {
+        ServedImage::MachO(image) if image.entry_point().is_none() => image
+            .dyld()
+            .exported_symbols
             .iter()
-            .map(|(name, address, size, _)| (name.clone(), *address, *size))
-            .collect();
-        let mut pieces: Vec<(usize, u64, usize)> = disjoint_pieces(&ranges)
-            .into_iter()
-            .filter(|(index, _, _)| listed[*index].3)
-            .collect();
-        pieces.sort_by_key(|(_, address, _)| *address);
-        let code: Vec<(u64, u64, u64)> = pieces
+            .filter(|record| record.kind == ExportKind::Regular && !record.flags.is_absolute)
+            .filter_map(|record| record.address)
+            .collect(),
+        ServedImage::MachO(_) => Vec::new(),
+        ServedImage::Elf(image) => image
+            .symbols
             .iter()
-            .map(|(index, address, size)| {
-                (
-                    *address,
-                    address.saturating_add(*size as u64),
-                    listed[*index].1,
-                )
+            .filter(|symbol| {
+                symbol.dynamic
+                    && symbol.defined
+                    && symbol.is_text
+                    && !symbol.name.is_empty()
+                    && matches!(
+                        symbol.binding,
+                        ElfBinding::Global | ElfBinding::Weak | ElfBinding::Unique
+                    )
+                    && matches!(
+                        symbol.visibility,
+                        ElfVisibility::Default | ElfVisibility::Protected
+                    )
             })
-            .collect();
+            .map(|symbol| symbol.address)
+            .collect(),
+    }
+}
 
-        let mut index = Self {
+/// The constructors an ELF lists in `.preinit_array` and `.init_array`: the
+/// addresses the file holds there (a position-independent file holds the
+/// link-time ones too; a table the file does not fill gives none).
+fn constructors(image: &ServedImage) -> Vec<u64> {
+    let ServedImage::Elf(elf) = image else {
+        return Vec::new();
+    };
+    elf.sections
+        .iter()
+        .filter(|section| {
+            section.allocated && matches!(section.name.as_str(), ".preinit_array" | ".init_array")
+        })
+        .flat_map(|section| {
+            let size = usize::try_from(section.size).unwrap_or(0).min(1 << 20);
+            image
+                .bytes_at(section.address, size)
+                .chunks_exact(8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+                .collect::<Vec<_>>()
+        })
+        .filter(|address| *address != 0)
+        .collect()
+}
+
+/// The address of `main`, where the image has a function of that name.
+fn main_of(image: &ServedImage) -> Option<u64> {
+    image
+        .function_starts()
+        .into_iter()
+        .find(|(_, _, name)| name == "main" || name == "_main")
+        .map(|(address, _, _)| address)
+}
+
+/// The code ranges `(start, end, section start)` of the image, sorted and
+/// disjoint, and the pieces `(address, size)` the decoder reads.
+fn code_ranges(image: &ServedImage) -> (Vec<(u64, u64, u64)>, Vec<(u64, usize)>) {
+    let listed = code_sections(image);
+    let ranges: Vec<(String, u64, usize)> = listed
+        .iter()
+        .map(|(name, address, size, _)| (name.clone(), *address, *size))
+        .collect();
+    let mut pieces: Vec<(usize, u64, usize)> = disjoint_pieces(&ranges)
+        .into_iter()
+        .filter(|(index, _, _)| listed[*index].3)
+        .collect();
+    pieces.sort_by_key(|(_, address, _)| *address);
+    let code = pieces
+        .iter()
+        .map(|(index, address, size)| {
+            (
+                *address,
+                address.saturating_add(*size as u64),
+                listed[*index].1,
+            )
+        })
+        .collect();
+    let pieces = pieces
+        .into_iter()
+        .map(|(_, address, size)| (address, size))
+        .collect();
+    (code, pieces)
+}
+
+/// The end of the code range of `code` that holds `address`, with its
+/// section.
+fn section_of(code: &[(u64, u64, u64)], address: u64) -> Option<u64> {
+    let after = code.partition_point(|(start, _, _)| *start <= address);
+    let (_, end, section) = code.get(after.checked_sub(1)?)?;
+    (address < *end).then_some(*section)
+}
+
+/// The graph of an image on its way: the cursor in the code and the direct
+/// calls found so far.
+#[derive(Debug)]
+pub(super) struct IndexBuilder {
+    architecture: Architecture,
+    code: Vec<(u64, u64, u64)>,
+    pieces: Vec<(u64, usize)>,
+    /// The piece the cursor is in and the offset in it.
+    piece: usize,
+    offset: usize,
+    decoded: u64,
+    done: u64,
+    total: u64,
+    /// The most instructions decoded in all, and the most calls recorded.
+    budget: u64,
+    max_calls: usize,
+    /// The `(site, target)` of each direct call.
+    calls: Vec<(u64, u64)>,
+    /// Decoding is over, because the code ended or a budget did.
+    decoded_all: bool,
+    complete: bool,
+}
+
+/// How far a graph on its way has come.
+#[derive(Debug, Clone)]
+pub(super) struct Progress {
+    decoded: u64,
+    done: u64,
+    total: u64,
+    edges: usize,
+    code: Vec<(u64, u64, u64)>,
+}
+
+impl IndexBuilder {
+    pub(super) fn new(image: &ServedImage, budget: u64) -> Self {
+        let (code, pieces) = code_ranges(image);
+        let total = pieces.iter().map(|(_, size)| *size as u64).sum();
+        Self {
+            architecture: architecture_of(image),
             code,
+            pieces,
+            piece: 0,
+            offset: 0,
+            decoded: 0,
+            done: 0,
+            total,
+            budget,
+            max_calls: MAX_CALLS,
+            calls: Vec::new(),
+            decoded_all: false,
             complete: true,
-            ..Self::default()
-        };
+        }
+    }
+
+    /// Decodes at most `instructions` more instructions, and stops at
+    /// `deadline` (checked before each chunk). True when all the decoding is
+    /// done: the code ended, or a budget did (`complete` is then false).
+    pub(super) fn advance(
+        &mut self,
+        image: &ServedImage,
+        instructions: u64,
+        deadline: Option<Instant>,
+    ) -> bool {
         // The unit an undecodable position is skipped by.
-        let unit = match architecture {
+        let unit = match self.architecture {
             Architecture::X86_64 => 1,
             Architecture::Arm64 | Architecture::Arm64e => 4,
         };
-        let mut calls: Vec<(u64, u64)> = Vec::new();
-        'pieces: for (_, address, size) in &pieces {
-            let bytes = image.bytes_at(*address, *size);
-            let mut offset = 0usize;
-            while offset < bytes.len() {
-                if index.decoded >= budget {
-                    index.complete = false;
-                    break 'pieces;
+        let mut stepped = 0u64;
+        while self.piece < self.pieces.len() {
+            let (address, size) = self.pieces[self.piece];
+            let bytes = image.bytes_at(address, size);
+            while self.offset < bytes.len() {
+                if self.decoded >= self.budget || self.calls.len() >= self.max_calls {
+                    self.complete = false;
+                    self.decoded_all = true;
+                    return true;
                 }
-                let want =
-                    DECODE_CHUNK.min(usize::try_from(budget - index.decoded).unwrap_or(usize::MAX));
-                let Ok(instructions) = decode(
-                    architecture,
-                    &bytes[offset..],
-                    address + offset as u64,
+                if stepped >= instructions || deadline.is_some_and(|at| Instant::now() >= at) {
+                    return false;
+                }
+                let want = DECODE_CHUNK
+                    .min(usize::try_from(self.budget - self.decoded).unwrap_or(usize::MAX))
+                    .min(usize::try_from(instructions - stepped).unwrap_or(usize::MAX));
+                let Ok(decoded) = decode(
+                    self.architecture,
+                    &bytes[self.offset..],
+                    address + self.offset as u64,
                     want,
                 ) else {
-                    offset += unit;
+                    self.offset += unit;
+                    self.done += unit as u64;
                     continue;
                 };
-                let Some(last) = instructions.last() else {
+                let Some(last) = decoded.last() else {
                     break;
                 };
-                offset = (last.address + u64::from(last.size) - address) as usize;
-                index.decoded += instructions.len() as u64;
-                for instruction in &instructions {
-                    if let Some(target) = direct_call_target(architecture, instruction) {
-                        calls.push((instruction.address, target));
+                let next = (last.address + u64::from(last.size) - address) as usize;
+                self.done += (next - self.offset) as u64;
+                self.offset = next;
+                self.decoded += decoded.len() as u64;
+                stepped += decoded.len() as u64;
+                for instruction in &decoded {
+                    if let Some(target) = direct_call_target(self.architecture, instruction) {
+                        self.calls.push((instruction.address, target));
                     }
                 }
             }
+            // The rest of a piece that ends in less than one instruction is
+            // done too.
+            self.done += (size - self.offset.min(size)) as u64;
+            self.piece += 1;
+            self.offset = 0;
         }
+        self.decoded_all = true;
+        true
+    }
 
-        // The functions: what the image names, what is called, and the
-        // entries; only code can be a function.
+    pub(super) fn progress(&self) -> Progress {
+        Progress {
+            decoded: self.decoded,
+            done: self.done.min(self.total),
+            total: self.total,
+            edges: self.calls.len(),
+            code: self.code.clone(),
+        }
+    }
+
+    /// The graph, from the calls found: the functions, the entry points
+    /// and the links.
+    pub(super) fn finish(self, image: &ServedImage) -> CallIndex {
+        let mut index = CallIndex {
+            code: self.code,
+            decoded: self.decoded,
+            done: if self.complete { self.total } else { self.done.min(self.total) },
+            total: self.total,
+            complete: self.complete,
+            ..CallIndex::default()
+        };
+        let calls = self.calls;
         let entry = entry_of(image);
+        let main = main_of(image);
+        let initializers = constructors(image);
+        let exports = dynamic_exports(image);
         let mut nodes: Vec<u64> = image
             .function_starts()
             .into_iter()
             .map(|(address, _, _)| address)
             .chain(calls.iter().map(|(_, target)| *target))
             .chain(entry)
-            .chain(exports.iter().filter_map(|row| row.code_address()))
+            .chain(main)
+            .chain(initializers.iter().copied())
+            .chain(exports.iter().copied())
             .filter(|address| index.in_code(*address).is_some())
             .collect();
         nodes.sort_unstable();
         nodes.dedup();
         index.flags = vec![0; nodes.len()];
         index.nodes = nodes;
-        if let Some(node) = entry.and_then(|address| index.locate(address)) {
-            index.flags[node as usize] |= ENTRY;
-        }
-        for address in exports.iter().filter_map(|row| row.code_address()) {
-            if let Some(node) = index.locate(address) {
-                index.flags[node as usize] |= EXPORT;
+        let mut flag = |addresses: &mut dyn Iterator<Item = u64>, bit: u8| {
+            for address in addresses {
+                if let Ok(node) = index.nodes.binary_search(&address) {
+                    index.flags[node] |= bit;
+                }
             }
-        }
+        };
+        flag(&mut entry.into_iter(), ENTRY);
+        flag(&mut main.into_iter(), MAIN);
+        flag(&mut initializers.iter().copied(), INIT);
+        flag(&mut exports.iter().copied(), EXPORT);
         let edges: Vec<(u32, u32, u64)> = calls
             .into_iter()
             .filter_map(|(site, target)| {
@@ -237,6 +458,30 @@ impl CallIndex {
             .collect();
         index.link(edges);
         index
+    }
+}
+
+/// The graph of an image and the builder of it while it is not complete.
+#[derive(Debug, Default)]
+pub(super) struct CallState {
+    done: OnceLock<CallIndex>,
+    builder: Mutex<Option<IndexBuilder>>,
+}
+
+/// What a request finds of the graph.
+pub(super) enum Step<'a> {
+    Ready(&'a CallIndex),
+    Building(Progress),
+}
+
+impl CallIndex {
+    /// Builds the graph of `image` at once: the direct calls of its code,
+    /// with at most `budget` instructions decoded.
+    #[cfg(test)]
+    pub(super) fn build(image: &ServedImage, budget: u64) -> Self {
+        let mut builder = IndexBuilder::new(image, budget);
+        while !builder.advance(image, u64::MAX, None) {}
+        builder.finish(image)
     }
 
     /// Sets the edges `(caller, callee, site)`: one for each pair, at the
@@ -273,11 +518,9 @@ impl CallIndex {
         self.in_edge = back.iter().map(|(_, _, at)| *at).collect();
     }
 
-    /// The end of the code range that holds `address`, with its section.
+    /// The section of the code range that holds `address`.
     fn in_code(&self, address: u64) -> Option<u64> {
-        let after = self.code.partition_point(|(start, _, _)| *start <= address);
-        let (_, end, section) = self.code.get(after.checked_sub(1)?)?;
-        (address < *end).then_some(*section)
+        section_of(&self.code, address)
     }
 
     /// The function that holds `address`: the nearest at or below it in its
@@ -297,7 +540,7 @@ impl CallIndex {
         self.in_start[node as usize] as usize..self.in_start[node as usize + 1] as usize
     }
 
-    /// Bytes held by the graph.
+    /// The number of edges of the graph.
     #[cfg(test)]
     fn edges(&self) -> usize {
         self.out_node.len()
@@ -318,6 +561,8 @@ struct Found {
     paths: Vec<CallChain>,
     /// The search ran out of budget before it was done.
     cut: bool,
+    /// There are more shortest paths (origins) than `paths` lists.
+    more: bool,
     visited: u64,
 }
 
@@ -380,17 +625,20 @@ impl CallIndex {
         // Back from the target over the callers that are one level nearer.
         // `stack` holds a path from the target (first) to the node the walk
         // is at; `taken[i]` is the call from `stack[i + 1]` to `stack[i]`.
+        // One path more than `max_paths` is looked for: it says there are
+        // more.
         let mut stack: Vec<(u32, usize)> = vec![(target, 0)];
         let mut taken: Vec<usize> = Vec::new();
         'back: while let Some(&(node, from)) = stack.last() {
             let level = distance[node as usize];
             if level == 0 {
+                if found.paths.len() == max_paths {
+                    found.more = true;
+                    break;
+                }
                 let nodes: Vec<u32> = stack.iter().rev().map(|(node, _)| *node).collect();
                 let sites = taken.iter().rev().map(|at| self.out_site[*at]).collect();
                 found.paths.push(CallChain { nodes, sites });
-                if found.paths.len() == max_paths {
-                    break;
-                }
                 stack.pop();
                 taken.pop();
                 continue;
@@ -428,7 +676,9 @@ impl CallIndex {
         let mut queue = vec![target];
         let mut origins: Vec<u32> = Vec::new();
         let mut head = 0;
-        'walk: while origins.len() < max_paths && head < queue.len() {
+        // One origin more than `max_paths` is looked for: it says there are
+        // more.
+        'walk: while origins.len() <= max_paths && head < queue.len() {
             let node = queue[head];
             head += 1;
             for at in self.callers(node) {
@@ -445,22 +695,34 @@ impl CallIndex {
                 queue.push(caller);
                 if self.flags[caller as usize] != 0 || self.callers(caller).is_empty() {
                     origins.push(caller);
-                    if origins.len() == max_paths {
+                    if origins.len() > max_paths {
                         break 'walk;
                     }
                 }
             }
         }
+        if origins.len() > max_paths {
+            found.more = true;
+            origins.truncate(max_paths);
+        }
         // From each origin down to the target over the nearest callee.
-        for origin in origins {
+        'origins: for origin in origins {
             let (mut nodes, mut sites) = (vec![origin], Vec::new());
             let mut node = origin;
             while node != target {
                 let level = distance[node as usize];
-                let next = self.calls(node).find(|at| {
+                let mut next = None;
+                for at in self.calls(node) {
+                    if found.visited >= budget {
+                        found.cut = true;
+                        break 'origins;
+                    }
                     found.visited += 1;
-                    distance[self.out_node[*at] as usize] == level - 1
-                });
+                    if distance[self.out_node[at] as usize] == level - 1 {
+                        next = Some(at);
+                        break;
+                    }
+                }
                 let Some(at) = next else {
                     break;
                 };
@@ -471,12 +733,7 @@ impl CallIndex {
             if node == target {
                 found.paths.push(CallChain { nodes, sites });
             }
-            if found.visited >= budget {
-                found.cut = true;
-                break;
-            }
         }
-        found.visited = found.visited.min(budget);
         found
     }
 }
@@ -554,7 +811,9 @@ fn function_not_found(address: u64) -> ApiError {
 ///
 /// See the module for the answer. An address names the function that holds
 /// it. `from` and `to` that hold no code are a 404 `function_not_found`;
-/// a request that cannot be read is a 400 `invalid_args`.
+/// a request that cannot be read is a 400 `invalid_args`. While the graph of
+/// the image is built, one step at a time, the answer is that it is being
+/// built (`stopped: "index_building"`): the request is asked again.
 pub(super) async fn image_call_path(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
@@ -562,12 +821,21 @@ pub(super) async fn image_call_path(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let request = Request::read(&query)?;
     let stored = lookup_image(&state, &image_id)?;
-    let index = stored.call_index();
+    let index = match stored.call_index_step() {
+        Step::Ready(index) => index,
+        Step::Building(progress) => {
+            for address in std::iter::once(request.to).chain(request.from) {
+                if section_of(&progress.code, address).is_none() {
+                    return Err(function_not_found(address));
+                }
+            }
+            return Ok(Json(building(&request, &progress)));
+        }
+    };
     let target = index
         .locate(request.to)
         .ok_or_else(|| function_not_found(request.to))?;
-    // The functions the search starts from: the one `from` names, or the
-    // entries.
+    // The function `from` names, if it names one.
     let source = match request.from {
         Some(address) => Some(
             index
@@ -576,21 +844,20 @@ pub(super) async fn image_call_path(
         ),
         None => None,
     };
-    let sources: Vec<u32> = match source {
-        Some(source) => vec![source],
-        None => (0..index.nodes.len() as u32)
-            .filter(|node| index.flags[*node as usize] != 0)
-            .collect(),
-    };
-    let ask = if request.reverse {
-        Ask::Reaching { target }
+    let found = if request.reverse {
+        index.search(Ask::Reaching { target }, request.max_paths, EDGE_BUDGET)
+    } else if let Some(source) = source {
+        index.search(
+            Ask::From {
+                sources: &[source],
+                target,
+            },
+            request.max_paths,
+            EDGE_BUDGET,
+        )
     } else {
-        Ask::From {
-            sources: &sources,
-            target,
-        }
+        index.from_entries(target, request.max_paths, EDGE_BUDGET)
     };
-    let found = index.search(ask, request.max_paths, EDGE_BUDGET);
     Ok(Json(answer(
         &stored,
         index,
@@ -603,6 +870,33 @@ pub(super) async fn image_call_path(
     )))
 }
 
+impl CallIndex {
+    /// The shortest paths from the entry points of the image to `target`:
+    /// from the entry point, `main` and the constructors; and only where
+    /// those reach nothing, from the dynamic exports. The target itself is
+    /// a source only when it is the entry point of the image: any other
+    /// entry point has no path of no calls.
+    fn from_entries(&self, target: u32, max_paths: usize, budget: u64) -> Found {
+        let nodes = || 0..self.nodes.len() as u32;
+        let first: Vec<u32> = nodes()
+            .filter(|node| self.flags[*node as usize] & STARTS != 0)
+            .filter(|node| *node != target || self.flags[*node as usize] & ENTRY != 0)
+            .collect();
+        let found = self.search(Ask::From { sources: &first, target }, max_paths, budget);
+        if !found.paths.is_empty() || found.cut {
+            return found;
+        }
+        let then: Vec<u32> = nodes()
+            .filter(|node| self.flags[*node as usize] & (STARTS | EXPORT) == EXPORT)
+            .filter(|node| *node != target)
+            .collect();
+        let rest = budget.saturating_sub(found.visited);
+        let mut second = self.search(Ask::From { sources: &then, target }, max_paths, rest);
+        second.visited += found.visited;
+        second
+    }
+}
+
 /// The functions a request named, found.
 #[derive(Debug, Clone, Copy)]
 struct Resolved {
@@ -611,6 +905,73 @@ struct Resolved {
     /// search.
     source: Option<u32>,
     target: u32,
+}
+
+/// What kind of path starts in a function with these `flags`: how the page
+/// says where it comes from.
+fn origin_of(flags: u8, named: bool) -> &'static str {
+    if named {
+        "from"
+    } else if flags & ENTRY != 0 {
+        "entry"
+    } else if flags & MAIN != 0 {
+        "main"
+    } else if flags & INIT != 0 {
+        "init"
+    } else if flags & EXPORT != 0 {
+        "export"
+    } else {
+        "root"
+    }
+}
+
+/// The answer to a request while the graph of the image is not complete.
+fn building(request: &Request, progress: &Progress) -> serde_json::Value {
+    let hex = |address: u64| format!("{address:#x}");
+    let from = match (request.reverse, request.from) {
+        (true, _) => serde_json::Value::Null,
+        (false, Some(address)) => json!(hex(address)),
+        (false, None) => json!("entry"),
+    };
+    json!({
+        "from": from,
+        "to": hex(request.to),
+        "reverse": request.reverse,
+        "found": false,
+        "paths": [],
+        "more": false,
+        "target_is": null,
+        "complete": false,
+        "stopped": "index_building",
+        "edges_visited": 0,
+        "index": {
+            "functions": 0,
+            "edges": progress.edges,
+            "decoded": progress.decoded,
+            "complete": false,
+            "done": progress.done,
+            "total": progress.total,
+        },
+        "indirect_calls": "not_followed",
+    })
+}
+
+/// The name of the import that the stub or PLT entry at `address` is, if it
+/// is one: `puts@plt` for an ELF, the import's own name for a Mach-O.
+fn stub_name(image: &ServedImage, address: u64) -> Option<String> {
+    match image {
+        ServedImage::MachO(image) => image
+            .dyld()
+            .stubs
+            .iter()
+            .find(|stub| stub.stub_address == address)
+            .and_then(|stub| stub.name.clone())
+            .filter(|name| !name.is_empty()),
+        ServedImage::Elf(image) => image
+            .target_names()
+            .name_at(address)
+            .map(|name| format!("{name}@plt")),
+    }
 }
 
 /// The JSON of a search.
@@ -622,6 +983,14 @@ fn answer(
 ) -> serde_json::Value {
     let labels = stored.labels();
     let hex = |address: u64| format!("{address:#x}");
+    // A function with no symbol may be a stub: named by its import.
+    let name_of = |address: u64| -> Option<String> {
+        labels
+            .at(address)
+            .next()
+            .map(str::to_string)
+            .or_else(|| stub_name(&stored.image, address))
+    };
     let paths: Vec<serde_json::Value> = found
         .paths
         .iter()
@@ -634,22 +1003,13 @@ fn answer(
                     let address = index.nodes[*node as usize];
                     json!({
                         "address": hex(address),
-                        "name": labels.at(address).next(),
+                        "name": name_of(address),
                         "site": path.sites.get(at).map(|site| hex(*site)),
                     })
                 })
                 .collect();
-            let first = path.nodes[0];
-            let flags = index.flags[first as usize];
-            let origin = if resolved.source.is_some() {
-                "from"
-            } else if flags & ENTRY != 0 {
-                "entry"
-            } else if flags & EXPORT != 0 {
-                "export"
-            } else {
-                "root"
-            };
+            let flags = index.flags[path.nodes[0] as usize];
+            let origin = origin_of(flags, resolved.source.is_some());
             json!({ "length": path.sites.len(), "origin": origin, "steps": steps })
         })
         .collect();
@@ -665,12 +1025,22 @@ fn answer(
         (false, Some(source)) => json!(hex(index.nodes[source as usize])),
         (false, None) => json!("entry"),
     };
+    let flags = index.flags[resolved.target as usize];
+    let target_is = if flags & STARTS != 0 {
+        Some("entry")
+    } else if flags & EXPORT != 0 {
+        Some("export")
+    } else {
+        None
+    };
     json!({
         "from": from,
         "to": hex(index.nodes[resolved.target as usize]),
         "reverse": resolved.reverse,
         "found": !paths.is_empty(),
         "paths": paths,
+        "more": found.more,
+        "target_is": target_is,
         "complete": stopped.is_none(),
         "stopped": stopped,
         "edges_visited": found.visited,
@@ -679,17 +1049,40 @@ fn answer(
             "edges": index.out_node.len(),
             "decoded": index.decoded,
             "complete": index.complete,
+            "done": index.done,
+            "total": index.total,
         },
         "indirect_calls": "not_followed",
     })
 }
 
 impl StoredImageHandle {
-    /// The call graph of the image. Built on first use and kept for as long
-    /// as the image is stored.
-    fn call_index(&self) -> &CallIndex {
-        self.call_index
-            .get_or_init(|| CallIndex::build(&self.image, self.exports(), MAX_INDEX_INSTRUCTIONS))
+    /// The call graph of the image, or how far it is: this request decodes
+    /// one more step of the code (at most [`STEP_INSTRUCTIONS`]
+    /// instructions or [`STEP_MILLIS`] milliseconds), and the request after
+    /// the last step builds the links. The graph is kept for as long as the
+    /// image is stored.
+    fn call_index_step(&self) -> Step<'_> {
+        let state = &*self.call_index;
+        if let Some(index) = state.done.get() {
+            return Step::Ready(index);
+        }
+        let mut builder = state
+            .builder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = state.done.get() {
+            return Step::Ready(index);
+        }
+        let started =
+            builder.get_or_insert_with(|| IndexBuilder::new(&self.image, MAX_INDEX_INSTRUCTIONS));
+        if !started.decoded_all {
+            let deadline = Instant::now() + Duration::from_millis(STEP_MILLIS);
+            started.advance(&self.image, STEP_INSTRUCTIONS, Some(deadline));
+            return Step::Building(started.progress());
+        }
+        let index = builder.take().expect("a builder").finish(&self.image);
+        Step::Ready(state.done.get_or_init(|| index))
     }
 }
 
@@ -944,7 +1337,7 @@ mod tests {
     #[test]
     fn the_graph_of_an_image_is_built_from_its_direct_calls() {
         let image = fixture("arm64-symbolized");
-        let index = CallIndex::build(&image, &Vec::new(), MAX_INDEX_INSTRUCTIONS);
+        let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
         assert!(index.complete);
         assert_eq!(index.decoded, 40);
         // _exported_sum, _helper, _main and the stub _main calls.
@@ -961,12 +1354,80 @@ mod tests {
     #[test]
     fn an_image_decoded_only_in_part_says_so() {
         let image = fixture("arm64-symbolized");
-        let index = CallIndex::build(&image, &Vec::new(), 20);
+        let index = CallIndex::build(&image, 20);
         assert!(!index.complete);
         assert_eq!(index.decoded, 20);
         // The call at 0x100000488 is the 11th instruction: kept; those of
         // _main come after the 20th and are not.
         assert_eq!(index.edges(), 1);
+    }
+
+    /// A graph built in steps of `step` instructions.
+    fn stepped(image: &ServedImage, step: u64) -> (CallIndex, u64) {
+        let mut builder = IndexBuilder::new(image, MAX_INDEX_INSTRUCTIONS);
+        let mut steps = 1;
+        while !builder.advance(image, step, None) {
+            steps += 1;
+            assert!(builder.progress().done <= builder.progress().total);
+        }
+        (builder.finish(image), steps)
+    }
+
+    #[test]
+    fn a_graph_built_in_steps_is_the_graph_built_at_once() {
+        for name in ["arm64-symbolized", "elf-x86_64-sample", "elf-plt-x86_64"] {
+            let image = fixture(name);
+            let whole = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
+            for step in [1, 3, 7, 4096] {
+                let (parts, steps) = stepped(&image, step);
+                assert_eq!(parts.nodes, whole.nodes, "{name} by {step}");
+                assert_eq!(parts.flags, whole.flags, "{name} by {step}");
+                assert_eq!(parts.out_node, whole.out_node, "{name} by {step}");
+                assert_eq!(parts.out_site, whole.out_site, "{name} by {step}");
+                assert_eq!(parts.in_node, whole.in_node, "{name} by {step}");
+                assert_eq!((parts.decoded, parts.complete), (whole.decoded, true));
+                assert_eq!((parts.done, parts.total), (whole.total, whole.total));
+                assert_eq!(steps, whole.decoded.div_ceil(step).max(1), "{name} by {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_graph_over_the_call_cap_stops_there_and_says_so() {
+        let image = fixture("arm64-symbolized");
+        let mut builder = IndexBuilder::new(&image, MAX_INDEX_INSTRUCTIONS);
+        builder.max_calls = 2;
+        assert!(builder.advance(&image, u64::MAX, None));
+        let index = builder.finish(&image);
+        assert!(!index.complete);
+        assert!(index.done < index.total);
+        // The cap is checked at each chunk of instructions.
+        assert!(index.edges() >= 2);
+    }
+
+    #[test]
+    fn a_step_stops_at_its_deadline() {
+        let image = fixture("arm64-symbolized");
+        let mut builder = IndexBuilder::new(&image, MAX_INDEX_INSTRUCTIONS);
+        assert!(!builder.advance(&image, u64::MAX, Some(Instant::now())));
+        assert_eq!(builder.progress().decoded, 0);
+        assert!(builder.advance(&image, u64::MAX, None));
+    }
+
+    #[test]
+    fn the_entry_main_and_constructors_come_before_the_dynamic_exports() {
+        let image = fixture("elf-x86_64-dynamic");
+        let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
+        let flags = |address: u64| index.flags[index.locate(address).expect("function") as usize];
+        // `_start` is the entry; `main` is MAIN and not an export, as it is
+        // in `.symtab` only.
+        assert_eq!(flags(0x1080), ENTRY);
+        assert_eq!(flags(0x118a), MAIN);
+        assert_eq!(flags(0x1169), 0);
+        let shared = CallIndex::build(&fixture("elf-x86_64-shared"), MAX_INDEX_INSTRUCTIONS);
+        let flags = |address: u64| shared.flags[shared.locate(address).expect("function") as usize];
+        assert_eq!(flags(0x1159), EXPORT);
+        assert_eq!(flags(0x117a), MAIN | EXPORT);
     }
 
     #[test]
