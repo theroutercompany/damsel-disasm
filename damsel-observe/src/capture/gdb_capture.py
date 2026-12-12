@@ -171,6 +171,11 @@ fork_points = set()
 exec_points = set()
 
 
+def debug(text):
+    with open("/tmp/damsel-b333-debug.log", "a") as handle:
+        handle.write(text + "\n")
+
+
 def emit(**event):
     events.write(json.dumps(event, separators=(",", ":")) + "\n")
 
@@ -826,9 +831,11 @@ def finish_shmdt(pending, inferior):
     if lines is None:
         return
     now = {(line[0], line[1], line[4]) for line in lines}
+    debug("shmdt return parts=%s now_missing=%s" % ([(hex(a), hex(b), c) for a, b, c in pending["parts"]], [(hex(a), hex(b), c) for a, b, c in pending["parts"] if (a, b, c) not in now]))
     for part in pending["parts"]:
         if part not in now:
             forget_writable(inferior.pid, part[0], part[1] - part[0])
+    debug("after forget ever=%s" % [(hex(a), hex(b)) for a, b in ever_writable.get(inferior.pid, [])])
 
 
 def check_shared_executable(syscall, low, high, inferior, thread):
@@ -965,6 +972,8 @@ def handle():
     if syscall == "shmdt":
         lines = shm_maps(inferior.pid)
         parts = attachment_parts(lines, args[0]) if lines else []
+        debug("shmdt entry %x parts=%s ever=%s" % (args[0], [(hex(a), hex(b), c) for a, b, c in parts], [(hex(a), hex(b)) for a, b in ever_writable.get(inferior.pid, [])]))
+        debug("maps:\n" + open("/proc/%d/maps" % inferior.pid).read())
         if parts:
             keep_pending(key, {"syscall": "shmdt", "parts": parts})
         return
