@@ -57,6 +57,12 @@ Fixture inventory (checked in under `fixtures/bin`):
 - `classic-many-libs-fold`: arm64 executable with classic bind opcodes linked
   against the same 254 dylibs: `_ml_F7` is looked up dynamically (0xfe) and
   `_ml_f7` is bound from library 7. The names differ only in case.
+- `same-lib-fold-classic`, `same-lib-fold-chained`: arm64 executables linked
+  against one dylib (`@rpath/libslf.dylib`, not checked in) that exports
+  `_exit_like`, `__exit_like` and `_Exit_like`; the executable calls all
+  three. The names fold to one name but are three imports of one library.
+  Classic binds (with `-undefined dynamic_lookup` for `dyld_stub_binder`) and
+  chained fixups.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -92,6 +98,9 @@ Sources:
   builds `classic-many-libs` against all 254 dylibs with
   `-no_fixup_chains`, and `chained-many-libs-254` with `-fixup_chains`.
   `src/many-libs-fold.c` builds `classic-many-libs-fold` the same way.
+  `src/same-lib-fold-lib.c` builds `libslf.dylib` (`-dylib -install_name
+  @rpath/libslf.dylib`) and `src/same-lib-fold.c` the two `same-lib-fold-*`
+  executables against it (`-no_fixup_chains` / `-fixup_chains`).
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
