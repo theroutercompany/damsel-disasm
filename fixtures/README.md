@@ -30,6 +30,12 @@ Fixture inventory (checked in under `fixtures/bin`):
   uses classic bind opcodes, the second chained fixups.
 - `bundle-loader-plugin`: arm64 bundle linked with `-bundle_loader`, so its
   undefined symbol carries ordinal 0xff (`EXECUTABLE_ORDINAL`).
+- `dual-slot-lookup`, `dual-slot-plugin`: arm64 images with classic bind
+  opcodes in which each imported symbol has two bind slots (a call and its
+  address stored in data). `dual-slot-lookup` is linked with
+  `-undefined dynamic_lookup` (ordinal 0xfe); `dual-slot-plugin` is a
+  bundle linked with `-bundle_loader` (ordinal 0xff for the host symbols,
+  0xfe for `dyld_stub_binder`).
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -52,6 +58,12 @@ Sources:
   the plugin `-bundle -bundle_loader <host> -fixup_chains`, where `<host>`
   is `bundle-host.c` linked with `-undefined dynamic_lookup
   -export_dynamic -no_fixup_chains -e _main` (not checked in).
+  `src/dual-slot-lookup.c`, `src/dual-slot-host.c` and
+  `src/dual-slot-plugin.c` build the two dual-slot fixtures the same way:
+  `-undefined dynamic_lookup -no_fixup_chains -e _main`, and for the
+  plugin `-bundle -bundle_loader <host> -undefined dynamic_lookup
+  -no_fixup_chains`, where `<host>` is `dual-slot-host.c` linked like the
+  executable with `-export_dynamic` (not checked in).
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
