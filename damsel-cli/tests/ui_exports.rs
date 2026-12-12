@@ -721,3 +721,59 @@ fn two_versions_of_one_name_are_listed_with_their_version() {
     let answer = server.exports_ok(&macho, "");
     assert_eq!(entry(&answer, "_main")["version"], Value::Null);
 }
+
+/// `(name, version)` of every row of `answer`, sorted.
+fn name_versions(answer: &Value) -> Vec<(String, Option<String>)> {
+    let mut rows: Vec<_> = answer["exports"]
+        .as_array()
+        .expect("exports")
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("name").to_owned(),
+                row["version"].as_str().map(str::to_owned),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn an_unstripped_versioned_library_lists_each_export_once_with_its_version() {
+    // `versioned-exports-unstripped.so` is the same library with its
+    // `.symtab`: every export is there twice, as the versioned `.dynsym`
+    // symbol and as the `.symtab` copy of it (no version of its own).
+    let server = UiServer::spawn();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/versioned-exports-unstripped.so");
+    let image = server.open_path(&path);
+    let answer = server.exports_ok(&image, "");
+    let row = |name: &str, version: &str| (name.to_owned(), Some(version.to_owned()));
+    assert_eq!(
+        name_versions(&answer),
+        [
+            row("data_v", "VERS_2"),
+            row("foo", "VERS_1"),
+            row("foo", "VERS_2"),
+            row("plain", "VERS_2"),
+        ],
+        "{answer}"
+    );
+    assert_eq!(answer["total"], 4, "{answer}");
+}
+
+#[test]
+fn the_filter_matches_the_name_with_its_version_as_displayed() {
+    let server = UiServer::spawn();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/versioned-exports.so");
+    let image = server.open_path(&path);
+    let one = |query: &str| name_versions(&server.exports_ok(&image, query));
+    let foo_2 = vec![("foo".to_owned(), Some("VERS_2".to_owned()))];
+    assert_eq!(one("?q=foo@VERS_2"), foo_2);
+    assert_eq!(one("?q=FOO@vers_2"), foo_2);
+    assert_eq!(one("?q=o%40V"), one("?q=o@V"));
+    assert_eq!(one("?q=o@V").len(), 2);
+    assert!(one("?q=plain@VERS_1").is_empty());
+    assert!(one("?q=foo@VERS_3").is_empty());
+}
