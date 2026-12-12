@@ -9051,7 +9051,7 @@ function exportsRequest(imageId, options = {}) {
 }
 
 // A page of the exports route as the list holds it: `{ rows, next, total,
-// sort }`, each row `{ name, address, kind, section }` with what the image
+// sort }`, each row `{ name, address, kind, section, version }` with what the image
 // does not say as null; a kind other than "code" and "data" is none. Null for
 // an answer of another form.
 function exportsPage(answer) {
@@ -9077,6 +9077,7 @@ function exportsPage(answer) {
           : null,
       kind: entry.kind === "code" || entry.kind === "data" ? entry.kind : null,
       section: typeof entry.section === "string" && entry.section !== "" ? entry.section : null,
+      version: typeof entry.version === "string" && entry.version !== "" ? entry.version : null,
     });
   }
   return { rows, next: null, total: answer.total, sort: null };
@@ -9084,9 +9085,11 @@ function exportsPage(answer) {
 
 // What an export row shows, as text: the address, the name and the section
 // with what would hide or reorder text escaped (both are the binary's own),
-// and the detail "code · __text" with what the image says.
+// and the detail "code · __text" with what the image says. A versioned
+// symbol shows its version after the name, "foo@VERS_1".
 function exportRowParts(row) {
-  const name = stringDisplay(row.name) ?? "";
+  const version = typeof row.version === "string" ? (stringDisplay(row.version) ?? "") : "";
+  const name = (stringDisplay(row.name) ?? "") + (version === "" ? "" : `@${version}`);
   const section = typeof row.section === "string" ? (stringDisplay(row.section) ?? "") : "";
   const detail = [row.kind ?? "", section].filter(Boolean).join(" · ");
   return {

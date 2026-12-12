@@ -90,6 +90,14 @@ test("export_row_parts_show_text_and_never_markup", async () => {
   assert.match(parts.title, /_main/);
   assert.match(parts.title, /__text/);
 
+  // A versioned symbol shows its version after the name.
+  const versioned = exportRowParts(entry("foo", { version: "VERS_1" }));
+  assert.equal(versioned.name, "foo@VERS_1");
+  assert.match(versioned.title, /foo@VERS_1/);
+  assert.equal(exportRowParts(entry("foo", { version: null })).name, "foo");
+  const hostileVersion = exportRowParts(entry("foo", { version: "V‮\n" }));
+  assert.ok(!hostileVersion.name.includes("‮") && !hostileVersion.name.includes("\n"));
+
   const bare = exportRowParts(entry("_abs", { kind: null, section: null }));
   assert.equal(bare.detail, "");
   const dataOnly = exportRowParts(entry("_d", { section: null, kind: "data" }));

@@ -150,6 +150,7 @@ impl StoreInner {
 struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    exports: Arc<OnceLock<exports::ExportRows>>,
     /// The file the image was read from, for an image opened by path: its
     /// requests check that it is still that file. `None` for an upload.
     origin: Option<Arc<open_path::Origin>>,
@@ -162,6 +163,7 @@ struct StoredImage {
 struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
+    exports: Arc<OnceLock<exports::ExportRows>>,
     origin: Option<Arc<open_path::Origin>>,
 }
 
@@ -170,6 +172,7 @@ impl StoredImage {
         StoredImageHandle {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
+            exports: Arc::clone(&self.exports),
             origin: self.origin.clone(),
         }
     }
@@ -180,6 +183,13 @@ impl StoredImageHandle {
     /// as long as the image is stored.
     fn labels(&self) -> &output::RowLabels {
         self.labels.get_or_init(|| self.image.row_labels())
+    }
+
+    /// The image's exports, sorted. Built on first use and kept for as long
+    /// as the image is stored.
+    fn exports(&self) -> &exports::ExportRows {
+        self.exports
+            .get_or_init(|| exports::image_exports(&self.image))
     }
 }
 
@@ -566,6 +576,7 @@ impl ImageStore {
         let stored = StoredImage {
             image,
             labels: Arc::new(OnceLock::new()),
+            exports: Arc::new(OnceLock::new()),
             origin,
             digest,
             len,

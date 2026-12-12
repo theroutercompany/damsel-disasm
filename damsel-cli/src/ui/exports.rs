@@ -5,6 +5,12 @@
 //! Exported means defined, with external (Mach-O) or global/weak (ELF)
 //! binding. A Mach-O says so in `Symbol::global`; an ELF symbol says it in
 //! the binding, visibility and type the loader keeps (see `elf_exported`).
+//!
+//! The rows are built once per stored image (the first request that asks
+//! for them) and kept, sorted by name and address, for as long as the image
+//! is stored: a page or a filter only reads them. Building a row finds the
+//! section of an address in a table of disjoint ranges ([`SectionIndex`]),
+//! so it costs a binary search and not a walk over the sections.
 
 use super::image::ServedImage;
 use super::imports::{DEFAULT_LIMIT, MAX_LIMIT, paging_value};
@@ -14,17 +20,24 @@ use axum::extract::{Path, Query, State};
 use damsel_core::SymbolKind;
 use damsel_elf::{ElfBinding, ElfSymbol, ElfSymbolType, ElfVisibility};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// One export as the page lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ExportRow {
+pub(super) struct ExportRow {
     name: String,
     address: u64,
     /// `code` or `data`, where the section (or the symbol) says.
     kind: Option<&'static str>,
-    section: Option<String>,
+    /// The section's name. One allocation per section, shared by its rows.
+    section: Option<Arc<str>>,
+    /// The version of a versioned ELF symbol (`.gnu.version`), if any.
+    version: Option<String>,
 }
+
+/// The exports of an image, sorted by name and then by address.
+pub(super) type ExportRows = Vec<ExportRow>;
 
 impl ExportRow {
     fn to_json(&self) -> serde_json::Value {
@@ -32,7 +45,8 @@ impl ExportRow {
             "name": self.name,
             "address": format!("{:#x}", self.address),
             "kind": self.kind,
-            "section": self.section,
+            "section": self.section.as_deref(),
+            "version": self.version,
         })
     }
 }
@@ -67,10 +81,104 @@ fn elf_exported(symbol: &ElfSymbol) -> bool {
             && symbol.address == 0)
 }
 
-/// Every export of the image, once per name and address.
-fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
-    match image {
+/// The section that holds an address, by binary search.
+///
+/// Sections may overlap (`.tbss` lies over the sections after it). The
+/// table cuts the address space at every start and end of a section into
+/// disjoint ranges, each naming the first section (in file order) that
+/// covers it, which is the section a walk over the sections in order would
+/// find. Building it costs a sort; a lookup costs a binary search.
+struct SectionIndex {
+    /// `(start, end, section)`, sorted, not overlapping; `end` is exclusive.
+    ranges: Vec<(u128, u128, usize)>,
+}
+
+impl SectionIndex {
+    /// From `(address, size)` of each section, in order; a section of size
+    /// 0 holds no address. A section is named by its position in `sections`.
+    fn new(sections: impl Iterator<Item = (u64, u64)>) -> Self {
+        let sections: Vec<(u128, u128)> = sections
+            .map(|(address, size)| {
+                let start = u128::from(address);
+                (
+                    start,
+                    if size == 0 {
+                        start
+                    } else {
+                        start + u128::from(size)
+                    },
+                )
+            })
+            .collect();
+        let mut starts: Vec<(u128, usize)> = Vec::new();
+        let mut ends: Vec<(u128, usize)> = Vec::new();
+        for (index, &(start, end)) in sections.iter().enumerate() {
+            if end > start {
+                starts.push((start, index));
+                ends.push((end, index));
+            }
+        }
+        starts.sort_unstable();
+        ends.sort_unstable();
+        let mut cuts: Vec<u128> = starts.iter().chain(&ends).map(|&(at, _)| at).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let (mut next_start, mut next_end) = (0, 0);
+        let mut active = BTreeSet::new();
+        let mut ranges = Vec::new();
+        for (position, &cut) in cuts.iter().enumerate() {
+            while next_end < ends.len() && ends[next_end].0 <= cut {
+                active.remove(&ends[next_end].1);
+                next_end += 1;
+            }
+            while next_start < starts.len() && starts[next_start].0 <= cut {
+                active.insert(starts[next_start].1);
+                next_start += 1;
+            }
+            if let (Some(&first), Some(&upto)) = (active.first(), cuts.get(position + 1)) {
+                ranges.push((cut, upto, first));
+            }
+        }
+        Self { ranges }
+    }
+
+    /// The position of the first section that holds `address`.
+    fn find(&self, address: u64) -> Option<usize> {
+        let address = u128::from(address);
+        let after = self
+            .ranges
+            .partition_point(|&(start, _, _)| start <= address);
+        let &(_, end, section) = self.ranges.get(after.checked_sub(1)?)?;
+        (address < end).then_some(section)
+    }
+}
+
+/// One shared name per section.
+fn shared_names<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<&'a str, Arc<str>> {
+    let mut shared = HashMap::new();
+    for name in names {
+        shared.entry(name).or_insert_with(|| Arc::from(name));
+    }
+    shared
+}
+
+/// Every export of the image, once per name and address, sorted by name
+/// and then by address.
+pub(super) fn image_exports(image: &ServedImage) -> ExportRows {
+    let mut rows = match image {
         ServedImage::MachO(image) => {
+            let sections = image.sections();
+            let index = SectionIndex::new(
+                sections
+                    .iter()
+                    .map(|section| (section.address, section.size)),
+            );
+            let names = shared_names(
+                image
+                    .symbols()
+                    .iter()
+                    .filter_map(|symbol| symbol.section.as_deref()),
+            );
             let mut seen = HashSet::new();
             image
                 .symbols()
@@ -78,11 +186,7 @@ fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
                 .filter(|symbol| symbol.defined && symbol.global && !symbol.name.is_empty())
                 .filter(|symbol| seen.insert((symbol.name.as_str(), symbol.address)))
                 .map(|symbol| {
-                    let in_section = image.sections().iter().find(|section| {
-                        section.size > 0
-                            && section.address <= symbol.address
-                            && symbol.address - section.address < section.size
-                    });
+                    let in_section = index.find(symbol.address).map(|at| &sections[at]);
                     let kind = match (in_section, &symbol.kind) {
                         (Some(section), _) => Some(kind_of(section.executable)),
                         (None, SymbolKind::Text) => Some("code"),
@@ -93,10 +197,14 @@ fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
                         name: symbol.name.clone(),
                         address: symbol.address,
                         kind,
-                        section: symbol.section.clone(),
+                        section: symbol
+                            .section
+                            .as_deref()
+                            .and_then(|name| names.get(name).cloned()),
+                        version: None,
                     }
                 })
-                .collect()
+                .collect::<Vec<_>>()
         }
         ServedImage::Elf(image) => {
             // A `name@VER` or `name@@VER` of `.symtab` is the versioned
@@ -111,6 +219,14 @@ fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
                 .iter()
                 .map(|symbol| (symbol.name.as_str(), symbol.address))
                 .collect();
+            let allocated = |section: &&damsel_elf::ElfSection| section.allocated;
+            let sections: Vec<_> = image.sections.iter().filter(allocated).collect();
+            let index = SectionIndex::new(
+                sections
+                    .iter()
+                    .map(|section| (section.address, section.size)),
+            );
+            let names = shared_names(sections.iter().map(|section| section.name.as_str()));
             let mut seen = HashSet::new();
             exported
                 .into_iter()
@@ -119,14 +235,15 @@ fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
                         bare_name.is_empty() || !bare.contains(&(bare_name, symbol.address))
                     })
                 })
-                .filter(|symbol| seen.insert((symbol.name.as_str(), symbol.address)))
+                .filter(|symbol| {
+                    seen.insert((
+                        symbol.name.as_str(),
+                        symbol.address,
+                        symbol.version.as_deref(),
+                    ))
+                })
                 .map(|symbol| {
-                    let section = image.sections.iter().find(|section| {
-                        section.allocated
-                            && section.size > 0
-                            && section.address <= symbol.address
-                            && symbol.address - section.address < section.size
-                    });
+                    let section = index.find(symbol.address).map(|at| sections[at]);
                     ExportRow {
                         name: symbol.name.clone(),
                         address: symbol.address,
@@ -135,27 +252,58 @@ fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
                         } else {
                             section.map(|section| kind_of(section.executable))
                         },
-                        section: section.map(|section| section.name.clone()),
+                        section: section
+                            .and_then(|section| names.get(section.name.as_str()).cloned()),
+                        version: symbol.version.clone(),
                     }
                 })
                 .collect()
         }
-    }
-}
-
-/// The rows whose name contains `needle` (any case; all rows for an empty
-/// one), by name and then by address.
-fn filtered_sorted(mut rows: Vec<ExportRow>, needle: &str) -> Vec<ExportRow> {
-    let needle = needle.trim().to_lowercase();
-    if !needle.is_empty() {
-        rows.retain(|row| row.name.to_lowercase().contains(&needle));
-    }
+    };
     rows.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
             .then_with(|| left.address.cmp(&right.address))
+            .then_with(|| left.version.cmp(&right.version))
     });
     rows
+}
+
+/// Whether `name` contains `needle`, which is already in lower case.
+fn name_matches(name: &str, needle: &str) -> bool {
+    if name.is_ascii() && needle.is_ascii() {
+        let (name, needle) = (name.as_bytes(), needle.as_bytes());
+        needle.is_empty()
+            || name
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        name.to_lowercase().contains(needle)
+    }
+}
+
+/// The page of the rows whose name contains `needle` (any case; all rows
+/// for an empty one), and the number of those rows. The rows are sorted.
+fn page_of<'a>(
+    rows: &'a [ExportRow],
+    needle: &str,
+    offset: usize,
+    limit: usize,
+) -> (Vec<&'a ExportRow>, usize) {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        let page = rows.iter().skip(offset).take(limit).collect();
+        return (page, rows.len());
+    }
+    let mut total = 0;
+    let mut page = Vec::new();
+    for row in rows.iter().filter(|row| name_matches(&row.name, &needle)) {
+        if total >= offset && page.len() < limit {
+            page.push(row);
+        }
+        total += 1;
+    }
+    (page, total)
 }
 
 /// GET /api/images/{id}/exports?q=&offset=&limit= — the image's exports.
@@ -167,12 +315,25 @@ fn filtered_sorted(mut rows: Vec<ExportRow>, needle: &str) -> Vec<ExportRow> {
 ///
 /// ```json
 /// { "exports": [{ "name": "_main", "address": "0x1000004b8",
-///                 "kind": "code", "section": "__text" }],
+///                 "kind": "code", "section": "__text", "version": null }],
 ///   "total": 3, "offset": 0, "limit": 100 }
 /// ```
 ///
 /// `kind` and `section` are `null` where the image does not say (an
-/// absolute symbol has no section).
+/// absolute symbol has no section). `version` is the ELF symbol version
+/// (`foo@VERS_1` and `foo@@VERS_2` are two rows of the name `foo` at
+/// different addresses), `null` for an unversioned symbol and in Mach-O.
+///
+/// What counts as an export (see `elf_exported`): a defined symbol of
+/// external (Mach-O) or global, weak or unique (ELF) binding and default or
+/// protected visibility, that is not a section or file symbol. The symbol
+/// GNU ld and lld write for each version definition (ABS, OBJECT, size 0,
+/// value 0, named like the version, such as `VERS_1`) is not an export. A
+/// `name@VER` of `.symtab` is left out where the bare `name` is exported at
+/// the same address.
+///
+/// The rows are built by the first request on an image and kept with it;
+/// every later page and filter reads them (`StoredImageHandle::exports`).
 pub(super) async fn image_exports_page(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
@@ -181,20 +342,17 @@ pub(super) async fn image_exports_page(
     let stored = lookup_image(&state, &image_id)?;
     let offset = paging_value(&query, "offset")?.unwrap_or(0);
     let limit = paging_value(&query, "limit")?;
-    let rows = filtered_sorted(
-        image_exports(&stored.image),
-        query.get("q").map_or("", String::as_str),
-    );
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let page: Vec<_> = rows
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(ExportRow::to_json)
-        .collect();
+    let (page, total) = page_of(
+        stored.exports(),
+        query.get("q").map_or("", String::as_str),
+        offset,
+        limit,
+    );
+    let page: Vec<_> = page.into_iter().map(ExportRow::to_json).collect();
     Ok(Json(json!({
         "exports": page,
-        "total": rows.len(),
+        "total": total,
         "offset": offset,
         "limit": limit,
     })))
@@ -253,14 +411,35 @@ mod tests {
             address,
             kind: None,
             section: None,
+            version: None,
         };
-        let rows = vec![row("_b", 2), row("_A", 9), row("_b", 1)];
-        let all = filtered_sorted(rows.clone(), " ");
-        let order: Vec<_> = all
-            .iter()
-            .map(|row| (row.name.as_str(), row.address))
-            .collect();
-        assert_eq!(order, [("_A", 9), ("_b", 1), ("_b", 2)]);
-        assert_eq!(filtered_sorted(rows, "A").len(), 1);
+        let rows = vec![row("_A", 9), row("_b", 1), row("_b", 2)];
+        let (all, total) = page_of(&rows, " ", 1, 5);
+        assert_eq!((all.len(), total), (2, 3));
+        assert_eq!(all[0].address, 1);
+        let (found, total) = page_of(&rows, "A", 0, 5);
+        assert_eq!((found.len(), total), (1, 1));
+        let (second, total) = page_of(&rows, "B", 1, 1);
+        assert_eq!((second.len(), total, second[0].address), (1, 2, 2));
+        assert_eq!(page_of(&rows, "é", 0, 5).1, 0);
+    }
+
+    #[test]
+    fn the_section_index_finds_the_first_section_that_holds_an_address() {
+        // .text 0x1000..0x1010, a zero-size one, an overlapping one
+        // (.tbss-like) 0x1008..0x1020, then 0x2000..0x2004.
+        let index = SectionIndex::new(
+            [(0x1000, 0x10), (0x1004, 0), (0x1008, 0x18), (0x2000, 4)].into_iter(),
+        );
+        assert_eq!(index.find(0x0fff), None);
+        assert_eq!(index.find(0x1000), Some(0));
+        assert_eq!(index.find(0x100f), Some(0));
+        assert_eq!(index.find(0x1010), Some(2));
+        assert_eq!(index.find(0x101f), Some(2));
+        assert_eq!(index.find(0x1020), None);
+        assert_eq!(index.find(0x2003), Some(3));
+        assert_eq!(index.find(0x2004), None);
+        assert_eq!(index.find(u64::MAX), None);
+        assert_eq!(SectionIndex::new(std::iter::empty()).find(0), None);
     }
 }
