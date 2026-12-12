@@ -12,6 +12,7 @@ use super::common::{
     map_store_error, project_image_source, project_json, resolve_project_dir,
 };
 use super::demangle::display_name;
+use super::listing_source::IndexMode;
 use crate::output;
 use clap::Args;
 use damsel_project::nav::resolve::{
@@ -31,7 +32,7 @@ const EXPR_HELP: &str = "Address or expression: 0x1f00, 1f00h, 7936, a function 
 #[group(id = "Resolve")]
 #[command(
     about = "Resolve an expression to an address and its function, section and segment",
-    long_about = "Resolve an expression to an address and its function, section and segment.\n\nForms, the first that matches wins: a number (0x1f00, decimal 7936; never a name); a function name, a renamed name or a symbol name, tried as the whole text before any split; import:NAME (an import has no address); sub_1f00 (the printed name of a function without one); SECTION:offset (__TEXT:__text:0x40, __text:0x40, .text:0x40); 1f00h (a leading digit is required); and any of these with + or - one offset (_main+0x10).\n\nReads the project only, never the binary: the navigation index when it is up to date, the stored facts otherwise, with the same answer. An address in no section of the project is reported as `unmapped`."
+    long_about = "Resolve an expression to an address and its function, section and segment.\n\nForms, the first that matches wins: a number (0x1f00, decimal 7936; never a name); a function name, a renamed name or a symbol name, tried as the whole text before any split; import:NAME (an import has no address); sub_1f00 (the printed name of a function without one); SECTION:offset (__TEXT:__text:0x40, __text:0x40, .text:0x40); 1f00h (a leading digit is required); and any of these with + or - one offset (_main+0x10).\n\nReads the project only, never the binary: the navigation index when it is up to date, the stored facts otherwise, with the same answer. An address in no section of the project is reported as `unmapped`. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it)."
 )]
 pub(crate) struct ResolveArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -44,7 +45,7 @@ pub(crate) struct ResolveArgs {
 #[group(id = "At")]
 #[command(
     about = "Show what is at an address: segment, section, function and offset, string",
-    long_about = "Show what is at an address: segment, section, function and offset, and the string that holds it.\n\nTakes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it."
+    long_about = "Show what is at an address: segment, section, function and offset, and the string that holds it.\n\nTakes the expressions of `damsel resolve`. The text of a string is read from the analyzed binary; when the binary cannot be read, the string is reported without it. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it)."
 )]
 pub(crate) struct AtArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -57,7 +58,7 @@ pub(crate) struct AtArgs {
 #[group(id = "Inspect")]
 #[command(
     about = "Report on one function: name, bound, seeds, callers, callees, strings",
-    long_about = "Report on one function: name, bound, seeds, callers, callees and the strings it refers to.\n\nThe target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does."
+    long_about = "Report on one function: name, bound, seeds, callers, callees and the strings it refers to.\n\nThe target is an expression of `damsel resolve` that lands at or inside a function. Each list prints its exact total and at most --limit items. Callers and callees follow the stored bound, as `damsel query --callers-of` does. DAMSEL_NAV_INDEX=auto|off|require picks the source; these commands never build the index, so require fails without a fresh one (`damsel functions` builds it)."
 )]
 pub(crate) struct InspectArgs {
     #[arg(help = "Project directory or analyzed binary")]
@@ -83,7 +84,17 @@ pub(crate) fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError
 /// The typed error of a failed resolution. `function` is true where the
 /// expression selects a function: a name that is not found is then
 /// `function_not_found`, as for every `--function` flag.
-pub(crate) fn resolve_error(error: ResolveError, function: bool) -> CliRunError {
+pub(crate) fn resolve_error(error: ResolveError, function: bool, expr: &str) -> CliRunError {
+    // A base that is not found inside `base+offset` names the whole
+    // expression too.
+    let expr = expr.trim();
+    let within = |name: &str| {
+        if name == expr {
+            String::new()
+        } else {
+            format!(", in `{expr}`")
+        }
+    };
     match error {
         ResolveError::Invalid(message) => CliRunError::invalid_args(message),
         ResolveError::UnknownName { name, suggestions } => CliRunError {
@@ -93,9 +104,9 @@ pub(crate) fn resolve_error(error: ResolveError, function: bool) -> CliRunError 
                 "symbol_not_found"
             },
             message: if function {
-                format!("no function named `{name}`")
+                format!("no function named `{name}`{}", within(&name))
             } else {
-                format!("no name `{name}` in the project")
+                format!("no name `{name}` in the project{}", within(&name))
             },
             details: suggestions_text(&suggestions),
         },
@@ -131,6 +142,28 @@ pub(crate) fn resolve_error(error: ResolveError, function: bool) -> CliRunError 
             details: Some(candidates.join(", ")),
         },
         ResolveError::Store(error) => map_store_error(error),
+    }
+}
+
+/// The resolver of a project as `DAMSEL_NAV_INDEX` says, as for the
+/// listings: `auto` reads the index when a fresh one exists and the facts
+/// otherwise, `off` the facts, `require` the index only. The three
+/// commands never build an index, so `require` without a fresh one is a
+/// `store_error`.
+fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, CliRunError> {
+    match mode {
+        IndexMode::Auto => Resolver::open(store).map_err(map_store_error),
+        IndexMode::Off => Resolver::open_on_facts(store).map_err(map_store_error),
+        IndexMode::Require => Resolver::open_indexed(store)
+            .map_err(map_store_error)?
+            .map_err(|reason| CliRunError {
+                code: "store_error",
+                message: format!("the navigation index is not ready ({reason:?})"),
+                details: Some(
+                    "`damsel functions <project>` builds it; DAMSEL_NAV_INDEX=auto reads the stored facts instead"
+                        .to_string(),
+                ),
+            }),
     }
 }
 
@@ -221,11 +254,12 @@ pub(crate) fn handle_resolve(
     args: ResolveArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (_, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.expr, NameSpace::All)
-        .map_err(|error| resolve_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.expr))?;
     let kind = resolved.kind.as_str();
     if output_settings.format == output::OutputFormat::Json {
         println!(
@@ -275,11 +309,12 @@ pub(crate) fn handle_at(
     args: AtArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (project_dir, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.expr, NameSpace::All)
-        .map_err(|error| resolve_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.expr))?;
     let Some(address) = resolved.address else {
         return Err(CliRunError::invalid_args(
             "an import has no address; `damsel resolve` describes it",
@@ -440,11 +475,12 @@ pub(crate) fn handle_inspect(
     args: InspectArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (project_dir, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.target, NameSpace::Functions)
-        .map_err(|error| resolve_error(error, true))?;
+        .map_err(|error| resolve_error(error, true, &args.target))?;
     let Some(function) = &resolved.function else {
         let message = match (resolved.kind, resolved.address) {
             (Kind::Import, _) | (_, None) => "an import is not a function of the project".into(),

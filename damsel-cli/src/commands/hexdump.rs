@@ -179,7 +179,7 @@ pub(crate) fn handle_hexdump(
     let resolver = Resolver::open(&store).map_err(map_store_error)?;
     let resolved = resolver
         .resolve(&args.place, NameSpace::All)
-        .map_err(|error| resolve_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.place))?;
     let Some(address) = resolved.address else {
         return Err(CliRunError::invalid_args(
             "an import has no address; `damsel resolve` describes it",

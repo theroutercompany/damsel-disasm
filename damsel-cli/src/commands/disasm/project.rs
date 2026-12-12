@@ -311,7 +311,7 @@ pub(crate) fn handle_project_disasm(
         (Some(place), _) => {
             let resolved = resolver
                 .resolve(place, NameSpace::Functions)
-                .map_err(|error| resolve_error(error, true))?;
+                .map_err(|error| resolve_error(error, true, place))?;
             let Some(found) = &resolved.function else {
                 let message = match resolved.address {
                     Some(address) => format!("no function at or around {address:#x}"),
@@ -348,7 +348,7 @@ pub(crate) fn handle_project_disasm(
         (None, Some(place)) => {
             let resolved = resolver
                 .resolve(place, NameSpace::All)
-                .map_err(|error| resolve_error(error, false))?;
+                .map_err(|error| resolve_error(error, false, place))?;
             let Some(address) = resolved.address else {
                 return Err(CliRunError::invalid_args(
                     "an import has no address; `damsel resolve` describes it",
