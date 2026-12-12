@@ -227,6 +227,18 @@ public final class WorkbenchStore: ObservableObject {
     /// True when the project has more names than one search reads.
     @Published public private(set) var projectSearchTruncated = false
     @Published public private(set) var projectSearchLoad: ProjectSearchLoad = .idle
+    // MARK: Coverage navigator state (issue 531)
+    /// The sections of the image with what the analysis recovered in each.
+    @Published public private(set) var projectCoverageSections: [ProjectCoverageSection] = []
+    /// How far the Coverage navigator is.
+    @Published public private(set) var projectCoverageLoad: ProjectCoverageLoad = .idle
+    /// The id of the section that shows its ranges, nil when none does.
+    @Published public private(set) var expandedCoverageSectionID: String?
+    /// The strip and the ranges of the opened section, nil until they
+    /// come.
+    @Published public private(set) var coverageDetail: ProjectCoverageDetail?
+    /// How far the ranges of the opened section are.
+    @Published public private(set) var coverageDetailLoad: ProjectCoverageLoad = .idle
     // MARK: Calls panel state (issue 402)
     /// True while the Calls panel shows in the inspector.
     @Published public private(set) var showsCallsPanel = false
@@ -276,6 +288,12 @@ public final class WorkbenchStore: ObservableObject {
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
     private var projectStringsRequestID = 0
+    /// Counts the requests for the sections of the Coverage navigator, and
+    /// the images and projects that were shown. An answer for an older
+    /// count is dropped (issue 531).
+    private var projectCoverageRequestID = 0
+    /// The same for the ranges of one section.
+    private var coverageDetailRequestID = 0
     /// Counts the texts of the Search list, and the images and projects
     /// that were shown. An answer for an older count is dropped
     /// (issue 489).
@@ -4570,6 +4588,8 @@ public final class WorkbenchStore: ObservableObject {
         resetProjectStrings()
         // The calls belong to the project that was shown.
         resetProjectCalls()
+        // So does the coverage.
+        resetProjectCoverage()
         // So does the summary of the function.
         resetFunctionSummary()
         // So does the search.
@@ -5602,6 +5622,145 @@ extension WorkbenchStore {
         callsFunctionStart = function
         callsSelectionAddress = selection
         await loadCalls(callsDirection)
+    }
+}
+
+// MARK: - Coverage of the sections (issue 531)
+
+@MainActor
+extension WorkbenchStore {
+    /// Asks for the sections when the open project was not asked yet. The
+    /// navigator calls this when it is shown.
+    public func loadProjectCoverageIfNeeded() async {
+        guard project != nil, projectCoverageLoad == .idle else {
+            return
+        }
+        await loadProjectCoverage()
+    }
+
+    /// Asks the server for the sections in place of the rows that were
+    /// listed, and closes the opened section. Without an open project the
+    /// list is empty. An answer that arrives after a newer request, or
+    /// after another project or binary was opened, is dropped. A refusal
+    /// shows the message of the server in the navigator.
+    public func loadProjectCoverage() async {
+        projectCoverageRequestID += 1
+        let requestID = projectCoverageRequestID
+        projectCoverageSections = []
+        closeCoverageSection()
+        guard let opened = project else {
+            projectCoverageLoad = .idle
+            return
+        }
+        projectCoverageLoad = .loading
+        await bootstrap()
+        guard requestID == projectCoverageRequestID, project?.id == opened.id else {
+            return
+        }
+        guard let client else {
+            projectCoverageLoad = .failed(ProjectCoverageList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectCoverage(projectId: opened.id)
+            guard requestID == projectCoverageRequestID, project?.id == opened.id else {
+                return
+            }
+            projectCoverageSections = answer.sections
+            projectCoverageLoad = .loaded
+        } catch {
+            guard requestID == projectCoverageRequestID, project?.id == opened.id else {
+                return
+            }
+            projectCoverageLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    /// A click on a section row: shows its ranges, or closes them when
+    /// they show. Another section takes the place of the opened one. A
+    /// section with no bytes has no ranges and does nothing.
+    public func toggleCoverageSection(_ section: ProjectCoverageSection) async {
+        guard section.size > 0 else {
+            return
+        }
+        if expandedCoverageSectionID == section.id {
+            closeCoverageSection()
+            return
+        }
+        await loadCoverageDetail(of: section)
+    }
+
+    /// Asks the server for the buckets of `section` and shows its strip
+    /// and ranges. An answer that arrives after the section was closed or
+    /// another was opened, or after another project was opened, is
+    /// dropped. A refusal shows its message under the row.
+    private func loadCoverageDetail(of section: ProjectCoverageSection) async {
+        coverageDetailRequestID += 1
+        let requestID = coverageDetailRequestID
+        coverageDetail = nil
+        guard let opened = project else {
+            expandedCoverageSectionID = nil
+            coverageDetailLoad = .idle
+            return
+        }
+        expandedCoverageSectionID = section.id
+        coverageDetailLoad = .loading
+        await bootstrap()
+        guard requestID == coverageDetailRequestID, project?.id == opened.id else {
+            return
+        }
+        guard let client else {
+            coverageDetailLoad = .failed(ProjectCoverageList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectCoverageBuckets(
+                projectId: opened.id,
+                section: section.name,
+                buckets: ProjectCoverageList.bucketCount
+            )
+            guard requestID == coverageDetailRequestID, project?.id == opened.id else {
+                return
+            }
+            guard answer.section.start == section.start, answer.section.end == section.end else {
+                // The server answers the first section of a name.
+                coverageDetailLoad = .failed(ProjectCoverageList.sameNameMessage)
+                return
+            }
+            coverageDetail = ProjectCoverageList.detail(from: answer)
+            coverageDetailLoad = .loaded
+        } catch {
+            guard requestID == coverageDetailRequestID, project?.id == opened.id else {
+                return
+            }
+            coverageDetailLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Closes the opened section. An answer that is still on its way is
+    /// dropped.
+    private func closeCoverageSection() {
+        coverageDetailRequestID += 1
+        expandedCoverageSectionID = nil
+        coverageDetail = nil
+        coverageDetailLoad = .idle
+    }
+
+    /// A click on a range: goes to its first address on the jump path, so
+    /// Back returns. Returns false when the jump did not happen.
+    @discardableResult
+    public func openCoverageGap(_ gap: ProjectCoverageGap) async -> Bool {
+        await jumpReportingResult(to: gap.start)
+    }
+
+    /// Empties the Coverage navigator for another image or project. An
+    /// answer that is still on its way is dropped. The navigator that was
+    /// chosen stays.
+    fileprivate func resetProjectCoverage() {
+        projectCoverageRequestID += 1
+        projectCoverageSections = []
+        projectCoverageLoad = .idle
+        closeCoverageSection()
     }
 }
 
