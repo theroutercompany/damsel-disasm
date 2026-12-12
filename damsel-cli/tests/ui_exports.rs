@@ -427,6 +427,12 @@ const SHN_ABS: u16 = 0xfff1;
 /// A small ET_EXEC ELF64 (x86-64, little endian): a 16-byte `.text` at
 /// 0x1000 (section 1), then `.symtab`, `.strtab` and `.shstrtab`.
 fn crafted_elf(strtab: &[u8], symbols: &[RawSymbol]) -> Vec<u8> {
+    crafted_elf_with(strtab, symbols, 0)
+}
+
+/// [`crafted_elf`] with `extra` more SHT_SYMTAB section headers, all of
+/// them pointing at the one symbol table.
+fn crafted_elf_with(strtab: &[u8], symbols: &[RawSymbol], extra: usize) -> Vec<u8> {
     let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
     let mut symtab = vec![0u8; 24];
     for &(name, info, other, shndx, value, size) in symbols {
@@ -453,7 +459,7 @@ fn crafted_elf(strtab: &[u8], symbols: &[RawSymbol]) -> Vec<u8> {
     out.extend(64u16.to_le_bytes()); // e_ehsize
     out.extend([0u8; 4]); // phentsize, phnum
     out.extend(64u16.to_le_bytes()); // e_shentsize
-    out.extend(5u16.to_le_bytes()); // e_shnum
+    out.extend((5 + extra as u16).to_le_bytes()); // e_shnum
     out.extend(4u16.to_le_bytes()); // e_shstrndx
     out.extend([0x90u8; 16]);
     out.extend(&symtab);
@@ -519,6 +525,20 @@ fn crafted_elf(strtab: &[u8], symbols: &[RawSymbol]) -> Vec<u8> {
         0,
         0,
     );
+    for _ in 0..extra {
+        header(
+            &mut out,
+            7,
+            2,
+            0,
+            0,
+            symtab_at,
+            symtab.len() as u64,
+            3,
+            1,
+            24,
+        );
+    }
     out
 }
 
@@ -617,4 +637,87 @@ fn a_version_definition_symbol_and_versioned_duplicates_are_not_listed() {
     let (image, _file) = open_crafted(&server, "versions", &bytes);
     let answer = server.exports_ok(&image, "");
     assert_eq!(names(&answer), ["bar@@VERS_1", "foo"]);
+}
+
+#[test]
+fn exports_of_many_sections_and_many_symbols_are_answered_quickly_and_correctly() {
+    // 40,000 section headers and 40,000 global functions at 0x1000 + index,
+    // where only the first 16 bytes are in a section: a lookup of the
+    // section of each export that walks the sections is 1.6 billion steps.
+    const COUNT: u32 = 40_000;
+    let labels: Vec<String> = (0..COUNT).map(|index| format!("fn_{index:05}")).collect();
+    let (strtab, at) = strtab_of(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+    let symbols: Vec<RawSymbol> = (0..COUNT)
+        .map(|index| {
+            (
+                at[index as usize],
+                GLOBAL_FUNC,
+                0,
+                1,
+                0x1000 + u64::from(index),
+                0,
+            )
+        })
+        .collect();
+    let bytes = crafted_elf_with(&strtab, &symbols, COUNT as usize);
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "many-sections", &bytes);
+
+    let started = Instant::now();
+    let answer = server.exports_ok(&image, "?limit=5&offset=10");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "answered in {took:?}");
+    assert_eq!(answer["total"], COUNT);
+    assert_eq!(
+        names(&answer),
+        ["fn_00010", "fn_00011", "fn_00012", "fn_00013", "fn_00014"]
+    );
+    // The first 16 are in `.text`; the rest are in no section.
+    let first = server.exports_ok(&image, "?q=fn_00000");
+    assert_eq!(entry(&first, "fn_00000")["section"], ".text");
+    assert_eq!(entry(&first, "fn_00000")["kind"], "code");
+    let beyond = server.exports_ok(&image, "?q=fn_00016");
+    assert_eq!(entry(&beyond, "fn_00016")["section"], Value::Null);
+
+    // The rows are kept: a second page and a filter are quick as well.
+    let started = Instant::now();
+    server.exports_ok(&image, "?q=fn_1&limit=3");
+    server.exports_ok(&image, "?offset=39990");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "later pages in {took:?}");
+}
+
+#[test]
+fn two_versions_of_one_name_are_listed_with_their_version() {
+    // `versioned-exports.so` (gcc -shared with a version script, then
+    // stripped) defines `foo@VERS_1` and `foo@@VERS_2` and `plain@@VERS_2`:
+    // two rows of the name `foo`, told apart by their version.
+    let server = UiServer::spawn();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/versioned-exports.so");
+    let image = server.open_path(&path);
+    let answer = server.exports_ok(&image, "?q=foo");
+    let rows: Vec<(&str, &str, &Value)> = answer["exports"]
+        .as_array()
+        .expect("exports")
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("name"),
+                row["address"].as_str().expect("address"),
+                &row["version"],
+            )
+        })
+        .collect();
+    let foo: Vec<_> = rows.iter().filter(|row| row.0 == "foo").collect();
+    assert_eq!(foo.len(), 2, "{answer}");
+    assert_ne!(foo[0].1, foo[1].1, "{answer}");
+    let mut versions: Vec<_> = foo.iter().filter_map(|row| row.2.as_str()).collect();
+    versions.sort_unstable();
+    assert_eq!(versions, ["VERS_1", "VERS_2"], "{answer}");
+    let plain = server.exports_ok(&image, "?q=plain");
+    assert_eq!(entry(&plain, "plain")["version"], "VERS_2");
+    // An image without versions has the field, null.
+    let macho = server.open("arm64-symbolized");
+    let answer = server.exports_ok(&macho, "");
+    assert_eq!(entry(&answer, "_main")["version"], Value::Null);
 }
