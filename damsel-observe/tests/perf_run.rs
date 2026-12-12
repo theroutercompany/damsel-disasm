@@ -131,6 +131,7 @@ fn the_record_arguments_sample_the_clock_with_frame_pointer_call_graphs() {
         [
             "record",
             "-q",
+            "-N",
             "-e",
             "cpu-clock",
             "-F",
@@ -163,4 +164,17 @@ fn the_script_arguments_hold_the_fixed_field_list_and_a_stack_limit() {
             "127"
         ]
     );
+}
+
+#[test]
+fn the_record_arguments_leave_the_build_id_cache_alone() {
+    // Without `-N` perf copies every profiled binary into ~/.debug.
+    let arguments = strings(&record_arguments(
+        Path::new("d"),
+        99,
+        CallGraph::Off,
+        &[OsString::from("p")],
+    ));
+    let before_program = &arguments[..arguments.iter().position(|a| a == "--").expect("--")];
+    assert!(before_program.contains(&"-N".to_string()), "{arguments:?}");
 }

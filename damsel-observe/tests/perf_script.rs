@@ -296,3 +296,102 @@ fn the_time_of_a_sample_that_is_not_a_time_makes_the_line_unknown() {
     assert_eq!(profile.samples.len(), 0);
     assert_eq!(profile.unknown_lines, 2);
 }
+
+fn frame_line(offset: u64) -> String {
+    format!("\t   {:x} (/bin/x+{offset:#x})\n", 0x400000 + offset)
+}
+
+#[test]
+fn a_command_name_that_looks_like_a_header_does_not_forge_the_header() {
+    // `prctl(PR_SET_NAME, "a 1/2 3.5: 7 x:")`: the real header follows it.
+    let text = format!(
+        "a 1/2 3.5: 7 x: 296/297 1000.000001: 2004008 cpu-clock: \n{}\n",
+        frame_line(0x1000)
+    );
+    let profile = parse(&text, PerfLimits::default());
+    assert_eq!(profile.samples.len(), 1);
+    assert_eq!((profile.samples[0].pid, profile.samples[0].tid), (296, 297));
+    assert_eq!(profile.samples[0].time_us, 1_000_000_001);
+    assert_eq!(profile.events[0].name, "cpu-clock");
+    assert_eq!(profile.unknown_lines, 0);
+    assert_eq!(profile.frames.len(), 1);
+}
+
+#[test]
+fn a_command_name_that_looks_like_a_header_does_not_forge_it_with_the_frame_on_the_line() {
+    let text = "a 1/2 3.5: 7 x: 296/297 1000.000001: 2004008 cpu-clock:   401000 (/bin/x+0x1000)\n";
+    let profile = parse(text, PerfLimits::default());
+    assert_eq!(profile.samples.len(), 1);
+    assert_eq!((profile.samples[0].pid, profile.samples[0].tid), (296, 297));
+    assert_eq!(profile.events[0].name, "cpu-clock");
+    assert_eq!(profile.frames.len(), 1);
+}
+
+#[test]
+fn a_line_whose_header_is_followed_by_something_that_is_not_a_frame_opens_no_sample() {
+    let text = format!(
+        "x 1/2 3.5: 7 ev: this is not a frame\n{}\n",
+        frame_line(0x1000)
+    );
+    let profile = parse(&text, PerfLimits::default());
+    assert_eq!(profile.samples.len(), 0);
+    // The line, and the frame that follows it and belongs to no sample.
+    assert_eq!(profile.unknown_lines, 2);
+    assert!(profile.events.is_empty());
+}
+
+#[test]
+fn a_line_that_is_not_a_frame_closes_the_open_sample() {
+    let text = format!(
+        "{HEADER}{}garbage in the middle\n{}\n",
+        frame_line(0x1000),
+        frame_line(0x2000)
+    );
+    let profile = parse(&text, PerfLimits::default());
+    assert_eq!(profile.samples.len(), 1);
+    assert_eq!(profile.samples[0].frames, 1);
+    // The garbage, and the frame after it, which has no sample.
+    assert_eq!(profile.unknown_lines, 2);
+}
+
+#[test]
+fn the_different_events_are_limited_and_the_rest_counted_under_one_entry() {
+    let mut text = String::new();
+    for n in 0..500 {
+        text.push_str(&format!("p 1/1 {}.000001: 1 event{n}: \n\n", n + 1));
+    }
+    let profile = parse(&text, PerfLimits::default());
+    assert!(profile.events.len() <= 65, "{}", profile.events.len());
+    let counted: u64 = profile.events.iter().map(|event| event.samples).sum();
+    assert_eq!(counted, 500);
+    let last = profile.events.last().expect("events");
+    assert!(last.name.contains("other"), "{}", last.name);
+    assert!(last.samples >= 500 - 64);
+}
+
+#[test]
+fn the_time_to_read_does_not_grow_with_the_square_of_the_different_events() {
+    let mut text = String::new();
+    for n in 0..80_000 {
+        text.push_str(&format!("p 1/1 1.000001: 1 e{n}: \n"));
+    }
+    let started = std::time::Instant::now();
+    let profile = parse(&text, PerfLimits::default());
+    let took = started.elapsed();
+    assert!(profile.events.len() <= 65);
+    // 80,000 lines took 17 s when every event name was kept (debug build).
+    assert!(took.as_secs_f64() < 3.0, "took {took:?}");
+}
+
+#[test]
+fn an_event_name_is_cut_to_a_limit() {
+    let name = "e".repeat(40_000);
+    let text = format!("p 1/1 1.000001: 1 {name}: \n\n");
+    let profile = parse(&text, PerfLimits::default());
+    assert_eq!(profile.samples.len(), 1);
+    assert!(
+        profile.events[0].name.len() <= 128,
+        "{}",
+        profile.events[0].name.len()
+    );
+}

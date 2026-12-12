@@ -448,3 +448,128 @@ fn an_empty_profile_is_a_report_of_no_samples_and_a_note() {
     assert!(report.functions.is_empty());
     assert!(report.notes.iter().any(|note| note.contains("no samples")));
 }
+
+/// `/work/noret` of `noreturn-call.txt`: `caller` ends in a call to
+/// `spin`, which does not return, and `victim`, which is never called,
+/// starts at the return address of that call.
+fn noret_image() -> ModuleImage {
+    ModuleImage {
+        layout: ModuleLayout {
+            segments: vec![
+                segment(0x400000, 0, 0x500, false),
+                segment(0x401000, 0x1000, 0x1a9, true),
+                segment(0x402000, 0x2000, 0x140, false),
+                segment(0x403df8, 0x2df8, 0x228, false),
+            ],
+        },
+        symbols: SymbolIndex::from_entries(
+            [
+                (0x401050, 44, "main".to_string()),
+                (0x401166, 27, "spin".to_string()),
+                (0x401181, 13, "caller".to_string()),
+                (0x40118e, 12, "victim".to_string()),
+            ],
+            [(0x401000, 0x4011a9)],
+        ),
+        build_id: None,
+    }
+}
+
+#[test]
+fn a_caller_is_looked_up_at_its_call_not_at_the_return_address() {
+    // The call to `spin` is the last instruction of `caller`: its return
+    // address is the first byte of `victim`, which never ran.
+    let profile = read("noreturn-call.txt");
+    let report = heat(&profile, &mut files(&[("/work/noret", noret_image())]));
+    assert!(report.samples > 50, "{}", report.samples);
+    let spin = function(&report, "spin");
+    assert_eq!(spin.self_samples, report.samples);
+    let caller = function(&report, "caller");
+    assert_eq!(caller.total_samples, report.samples);
+    assert_eq!(caller.self_samples, 0);
+    assert_eq!(function(&report, "main").total_samples, report.samples);
+    assert!(
+        report
+            .functions
+            .iter()
+            .all(|function| function.name.as_deref() != Some("victim")),
+        "a function that never ran is listed: {:?}",
+        report.functions
+    );
+    // Four functions known, three sampled: `victim` is not.
+    let module = &report.modules[0];
+    assert_eq!(module.functions_known, Some(4));
+    assert_eq!(module.functions_sampled, 3);
+}
+
+#[test]
+fn the_first_user_frame_after_kernel_frames_is_where_the_thread_was_not_a_return_address() {
+    // The thread was interrupted in the kernel at the very first
+    // instruction of `caller`: that address is exact, so the function
+    // before it is not the one that ran.
+    let text = "p 1/1 1.000001: 1 cpu-clock: \n\tffffffff81000000 ([kernel.kallsyms])\n\t  401181 (/work/noret+0x1181)\n\t  401050 (/work/noret+0x1050)\n\n";
+    let profile = parse_script(text.as_bytes(), PerfLimits::default()).expect("parse");
+    let report = heat(&profile, &mut files(&[("/work/noret", noret_image())]));
+    assert_eq!(function(&report, "caller").total_samples, 1);
+    assert!(
+        report
+            .functions
+            .iter()
+            .all(|function| function.name.as_deref() != Some("spin"))
+    );
+}
+
+#[test]
+fn a_recursive_function_is_counted_once_in_total_and_its_self_samples_once() {
+    // hot -> hot -> hot, called from main; the sample is in the innermost.
+    let text = "p 1/1 1.000001: 1 cpu-clock: \n\t  401140 (/work/t+0x1140)\n\t  401150 (/work/t+0x1150)\n\t  401150 (/work/t+0x1150)\n\t  4011e0 (/work/t+0x11e0)\n\n";
+    let text = text.repeat(3);
+    let profile = parse_script(text.as_bytes(), PerfLimits::default()).expect("parse");
+    let report = heat(&profile, &mut files(&[("/work/t", t_image())]));
+    assert_eq!(report.samples, 3);
+    let hot = function(&report, "hot");
+    assert_eq!(hot.self_samples, 3);
+    assert_eq!(hot.total_samples, 3);
+    assert_eq!(hot.total_percent, 100.0);
+    assert_eq!(function(&report, "main").total_samples, 3);
+}
+
+/// A project that fails every time it is asked for a function.
+struct Failing;
+
+impl FunctionSource for Failing {
+    fn project_of(&mut self, _module: &str) -> Option<ProjectUse> {
+        Some(ProjectUse {
+            path: "/p.damsel".to_string(),
+            used: true,
+            identity: "unverified",
+            detail: None,
+        })
+    }
+
+    fn function_at(&mut self, _: &str, address: u64) -> Result<Option<ProjectFunction>, String> {
+        Err(format!("broken at {address:#x}"))
+    }
+
+    fn function_count(&mut self, _module: &str) -> Result<Option<u64>, String> {
+        Ok(Some(5))
+    }
+}
+
+#[test]
+fn a_project_that_fails_is_told_as_a_count_and_the_first_message() {
+    let profile = read("callgraph-nopie.txt");
+    let report = build_heat(
+        &profile,
+        &mut files(&[("/work/t", t_image())]),
+        Some(&mut Failing),
+        HeatLimits::default(),
+    );
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.contains("project failed"))
+        .unwrap_or_else(|| panic!("{:?}", report.notes));
+    assert!(note.contains("broken at"), "{note}");
+    assert_eq!(note.matches("broken at").count(), 1, "{note}");
+}

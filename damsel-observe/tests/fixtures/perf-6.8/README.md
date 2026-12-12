@@ -58,3 +58,32 @@ floating point, a `qsort` of random numbers, a loop of `write` calls, and
 a function that copies a loop into an anonymous page and calls it.
 
 `version.txt`: `perf --version` of the same binary.
+
+## `noreturn-call.txt`
+
+`-F 99 -g ./noret`, a program that ends after one second (`alarm`).
+`noret` is built with `gcc -Os -fno-omit-frame-pointer
+-mno-omit-leaf-frame-pointer -fno-align-functions -fno-inline -no-pie`.
+`caller` ends in a call to `spin`, which does not return; `victim`
+follows `caller` in the file and is never called, so the return address
+of the call (`0x40118e`) is the first byte of `victim`. Every sample has
+`spin` as its sampled place and the chain `caller`, `main`, libc start
+code, with the return address of the call in `caller` as the second
+frame. About 100 samples.
+
+`nm` of `noret`: `main` 0x401050 (44 bytes), `spin` 0x401166 (27),
+`caller` 0x401181 (13), `victim` 0x40118e (12). `readelf -l`: LOAD file
+offset 0x1000, address 0x401000, size 0x1a9, executable; others at 0x0
+(0x500), 0x2000 (0x140), 0x2df8 (0x228).
+
+```c
+#include <unistd.h>
+__attribute__((noinline, noreturn)) void spin(void) { volatile long s = 0; for (;;) s++; }
+__attribute__((noinline)) void caller(void) { spin(); }
+__attribute__((noinline)) long victim(long n) { return n * 3 + 1; }
+int main(int c, char **v) {
+  alarm(1);
+  if (c > 5) return (int)victim(c);
+  caller();
+}
+```

@@ -540,6 +540,131 @@ fn a_run_needs_a_program_or_an_import_and_a_frequency_has_bounds() {
     assert!(error.contains("frequency"), "{error}");
 }
 
+fn perf_help() -> String {
+    let output = damsel()
+        .args(["observe", "perf", "--help"])
+        .output()
+        .expect("run");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_help_says_which_perf_is_used_first() {
+    let help = perf_help();
+    assert!(
+        help.contains("the one `--perf` names when it is given"),
+        "{help}"
+    );
+    assert!(
+        !help.contains("else the one `--perf` names"),
+        "the order of the sentence is backwards"
+    );
+}
+
+#[test]
+fn the_help_says_that_the_exit_status_of_the_program_is_not_passed_on() {
+    let help = perf_help();
+    assert!(
+        help.contains("The exit status of the program is not passed on"),
+        "{help}"
+    );
+}
+
+#[test]
+fn the_help_warns_about_the_perf_data_of_someone_else() {
+    let help = perf_help();
+    assert!(help.contains("from someone you do not trust"), "{help}");
+    assert!(help.contains("opens the files"), "{help}");
+}
+
+/// A stand-in for perf that prints a version, writes the arguments of
+/// every other call to `log`, and prints no samples.
+#[cfg(target_os = "linux")]
+fn recording_perf(dir: &Path, log: &Path) -> PathBuf {
+    let fake = dir.join("perf");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'perf version 6.8.12'; exit 0; fi\necho \"$@\" >> {}\nexit 0\n",
+            log.display()
+        ),
+    )
+    .expect("write");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    fake
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn perf_data_is_read_through_the_file_that_was_checked_not_through_its_path_again() {
+    let _alone = alone();
+    let dir = work_dir("fd");
+    let data = dir.join("perf.data");
+    let mut bytes = b"PERFILE2".to_vec();
+    bytes.resize(4096, 0);
+    std::fs::write(&data, bytes).expect("write");
+    let log = dir.join("args.log");
+    let fake = recording_perf(&dir, &log);
+    let output = damsel()
+        .args(["observe", "perf", "--format", "json", "--perf"])
+        .arg(&fake)
+        .arg("--import")
+        .arg(&data)
+        .output()
+        .expect("run");
+    assert!(output.status.success(), "{output:?}");
+    let logged = std::fs::read_to_string(&log).expect("perf was asked to read");
+    assert!(logged.contains("script -i /proc/self/fd/"), "{logged}");
+    assert!(!logged.contains(data.to_str().expect("utf-8")), "{logged}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dangling_link_named_perf_data_in_the_kept_directory_is_refused() {
+    let _alone = alone();
+    let dir = work_dir("dangling");
+    let kept = dir.join("kept");
+    std::fs::create_dir(&kept).expect("mkdir");
+    std::os::unix::fs::symlink(dir.join("somewhere-else"), kept.join("perf.data")).expect("link");
+    let log = dir.join("args.log");
+    let fake = recording_perf(&dir, &log);
+    let error = error_of(
+        damsel()
+            .args(["observe", "perf", "--format", "json", "--perf"])
+            .arg(&fake)
+            .arg("--keep")
+            .arg(&kept)
+            .args(["--", "/bin/true"]),
+        1,
+    );
+    assert!(error.contains("perf_unwritable"), "{error}");
+    assert!(!log.exists(), "perf was run");
+    assert!(!dir.join("somewhere-else").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stripped_file_says_that_there_are_no_symbols_to_know_functions_from() {
+    let dir = work_dir("stripped-text");
+    let program_path = dir.join("stripped");
+    write_program(&program_path, false);
+    let script = dir.join("samples.txt");
+    std::fs::write(&script, script_text(&program_path, &[(0x1024, 3)])).expect("write");
+    let output = damsel()
+        .args(["observe", "perf", "--import"])
+        .arg(&script)
+        .output()
+        .expect("run");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert!(text.contains("no symbols to know functions from"), "{text}");
+    assert!(!text.contains("0 of 0 functions"), "{text}");
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn the_command_is_a_typed_error_where_perf_does_not_exist() {
@@ -635,5 +760,136 @@ mod live {
         assert_eq!(second["run"]["mode"], "import");
         assert_eq!(second["samples"], first["samples"]);
         assert_eq!(second["functions"][0]["name"], "hot");
+    }
+
+    /// Stops the process when dropped: a test that fails must not leave
+    /// the program it started running.
+    struct KillOnDrop(PathBuf);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Ok(pid) = std::fs::read_to_string(&self.0) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", pid.trim()])
+                    .output();
+            }
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .starts_with('Z'),
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn a_program_that_ignores_sigterm_is_killed_and_the_profile_of_the_part_that_ran_is_shown() {
+        let _alone = alone();
+        if let Err(reason) = perf_here() {
+            eprintln!("skipped: perf cannot record here: {reason}");
+            return;
+        }
+        let dir = work_dir("ignores-term");
+        let pidfile = dir.join("pid");
+        let _guard = KillOnDrop(pidfile.clone());
+        let script = format!(
+            "exec >/dev/null 2>&1; echo $$ > {}; trap '' TERM; while :; do :; done",
+            pidfile.display()
+        );
+        let report = json_of(
+            damsel()
+                .args([
+                    "observe",
+                    "perf",
+                    "--format",
+                    "json",
+                    "--max-seconds",
+                    "1",
+                    "--frequency",
+                    "999",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                ])
+                .arg(&script),
+        );
+        assert_eq!(report["run"]["stopped_early"], "time", "{report:#}");
+        assert!(
+            report["samples"].as_u64().expect("samples") > 5,
+            "{report:#}"
+        );
+        let pid = std::fs::read_to_string(&pidfile).expect("pid");
+        assert!(!alive(pid.trim()), "the program is still running");
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_is_said_not_to_have_started() {
+        let _alone = alone();
+        if let Err(reason) = perf_here() {
+            eprintln!("skipped: perf cannot record here: {reason}");
+            return;
+        }
+        let error = error_of(
+            damsel().args([
+                "observe",
+                "perf",
+                "--format",
+                "json",
+                "--",
+                "/nonexistent/program",
+            ]),
+            1,
+        );
+        assert!(error.contains("tool_failed"), "{error}");
+        assert!(error.contains("did not start"), "{error}");
+    }
+
+    #[test]
+    fn a_hangup_that_was_ignored_before_is_ignored_during_the_run() {
+        let _alone = alone();
+        if let Err(reason) = perf_here() {
+            eprintln!("skipped: perf cannot record here: {reason}");
+            return;
+        }
+        // As under `nohup`: the signal is ignored when the command starts.
+        let binary = assert_cmd::cargo::cargo_bin("damsel-cli");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap '' HUP; exec \"$0\" \"$@\"",
+                binary.to_str().expect("utf-8"),
+            ])
+            .args([
+                "observe",
+                "perf",
+                "--format",
+                "json",
+                "--",
+                "/bin/sleep",
+                "3",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let _ = std::process::Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .output();
+        let started = std::time::Instant::now();
+        let mut out = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().expect("stdout"), &mut out)
+            .expect("read");
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "{status:?} {out}");
+        let report: Value = serde_json::from_str(&out).expect("JSON");
+        assert!(report["run"]["stopped_early"].is_null(), "{report:#}");
+        assert!(started.elapsed().as_millis() > 800, "stopped early");
     }
 }
