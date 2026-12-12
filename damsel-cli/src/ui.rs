@@ -241,7 +241,8 @@ async fn project_xrefs(
     };
     // The navigation index answers this, brought up to date first
     // (`open_for_reader`: a missing, stale or damaged index is built, and
-    // a build by another process is waited for a short while). When it
+    // a build by another process is waited for, as `DAMSEL_NAV_WAIT_MS`
+    // or 600 s allow). When it
     // cannot be had the answer is an error, never a scan of the facts.
     // So this reader can build the index, and then it writes `nav.db`.
     // The UI runtime is current-thread: while one request builds, the

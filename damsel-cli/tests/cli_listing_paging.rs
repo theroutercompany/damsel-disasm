@@ -1388,10 +1388,27 @@ fn run_limited(
     listing: &[String],
     limit: std::time::Duration,
 ) -> Result<Output, String> {
+    // A held index stands for a stuck build: give up on it quickly.
+    run_limited_waiting(project, mode, listing, limit, Some("250"))
+}
+
+/// [`run_limited`] with `DAMSEL_NAV_WAIT_MS` set to `wait` (`None`: not
+/// set, the command's own wait).
+fn run_limited_waiting(
+    project: &Path,
+    mode: Option<&str>,
+    listing: &[String],
+    limit: std::time::Duration,
+    wait: Option<&str>,
+) -> Result<Output, String> {
     use std::process::{Command as Process, Stdio};
     let scratch = scratch_dir("limited");
     let (out_path, err_path) = (scratch.join("stdout"), scratch.join("stderr"));
     let mut command = Process::new(damsel().get_program());
+    match wait {
+        Some(wait) => command.env("DAMSEL_NAV_WAIT_MS", wait),
+        None => command.env_remove("DAMSEL_NAV_WAIT_MS"),
+    };
     match mode {
         Some(mode) => command.env(NAV_INDEX, mode),
         None => command.env_remove(NAV_INDEX),
@@ -1462,9 +1479,9 @@ fn fresh_index_and_facts_output() -> (ScratchDir, PathBuf, PathBuf, Vec<Output>)
     (dir, target, project_dir, expected)
 }
 
-/// With the index held by another connection a listing in `auto` does not
-/// wait: it fails at once with a `store_error` that names the index, and
-/// `off` reads the facts.
+/// With the index held by another connection past `DAMSEL_NAV_WAIT_MS` (a
+/// stuck build), a listing in `auto` fails with a `store_error` that names
+/// the index, and `off` reads the facts.
 #[test]
 fn listings_do_not_wait_behind_a_locked_index() {
     let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
@@ -1488,6 +1505,51 @@ fn listings_do_not_wait_behind_a_locked_index() {
         assert_eq!(out.status.code(), want.status.code(), "off {listing:?}");
         assert_eq!(text(&out.stdout), text(&want.stdout), "off {listing:?}");
     }
+}
+
+/// A listing that starts while another process builds the index waits
+/// for that build and answers from the index, the same as from the facts:
+/// a build beside a reader is ordinary, not an error.
+#[test]
+fn a_listing_waits_for_another_build_and_answers() {
+    let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
+    for (listing, want) in four_listings().iter().zip(&expected) {
+        remove_index(&project_dir);
+        // Another process starts a build: it holds a new index file.
+        let builder = rusqlite::Connection::open(project_dir.join("nav.db")).unwrap();
+        builder
+            .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE building (a);")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            drop(builder);
+        });
+        let out = run_limited_waiting(&target, None, listing, LOCK_LIMIT, None)
+            .unwrap_or_else(|m| panic!("{m}"));
+        release.join().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{listing:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), text(&want.stdout), "{listing:?}");
+    }
+}
+
+/// `DAMSEL_NAV_WAIT_MS` takes milliseconds up to the index's own longest
+/// wait (600 s); any other value is an error, not quietly another wait.
+#[test]
+fn a_bad_index_wait_is_an_error() {
+    let (_dir, target, _project_dir, _expected) = fresh_index_and_facts_output();
+    for wait in ["soon", "-1", "600001"] {
+        let out = run_limited_waiting(&target, None, &args(&["functions"]), LOCK_LIMIT, Some(wait))
+            .unwrap_or_else(|m| panic!("{m}"));
+        assert_eq!(out.status.code(), Some(1), "{wait}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("invalid_args") && stderr.contains("DAMSEL_NAV_WAIT_MS"),
+            "{wait}: {stderr}"
+        );
+    }
+    let out = run_limited_waiting(&target, None, &args(&["functions"]), LOCK_LIMIT, Some("600000"))
+        .unwrap_or_else(|m| panic!("{m}"));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
 }
 
 /// In `require` the same held index is an error, reported at once as
