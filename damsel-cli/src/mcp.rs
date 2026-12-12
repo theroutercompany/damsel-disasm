@@ -419,7 +419,7 @@ fn handle_list_tools() -> Value {
                         "callers_of": { "type": "string", "description": "List the callers of this function instead (0xADDR or name)" },
                         "callees_of": { "type": "string", "description": "List the callees of this function instead (0xADDR or name); not with callers_of" },
                         "depth": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Levels of callers_of/callees_of to follow, 1 to 32 (default 1); above 1 the answer is a tree" },
-                        "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Most functions in a callers_of/callees_of answer, 1 to 1000000; without it depth 1 lists every function and deeper answers stop at 10000" },
+                        "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Most functions in a callers_of/callees_of answer, 1 to 1000000. Without it depth 1 lists every function, and a deeper answer stops at the nodes max_bytes can show (about max_bytes / 24). A larger value is lowered to that bound for depth above 1, and omitted_rows then counts only the nodes the walk reached" },
                         "taint_from": { "type": "string", "description": "Taint source: function whose parameters are the taint source" },
                         "taint_to": { "type": "string", "description": "Taint sink: does the source reach this function's parameters?" }
                     },
@@ -630,6 +630,7 @@ fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<Stri
         }
         "damsel_query" => {
             let mut options = Vec::new();
+            let present = |key: &str| arguments.get(key).and_then(|v| v.as_str()).is_some();
             for (key, flag) in [
                 ("from", "--from"),
                 ("to", "--to"),
@@ -642,16 +643,21 @@ fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<Stri
                     options.push(format!("{flag}={value}"));
                 }
             }
-            if let Some(depth) = get_usize(arguments, "depth") {
+            let depth = get_usize(arguments, "depth");
+            if let Some(depth) = depth {
                 options.push(format!("--depth={depth}"));
             }
-            // The answer is read whole, so the walk stops at the nodes
+            // A tree answer is read whole, so the walk stops at the nodes
             // the byte bound can show: a bigger answer would be cut anyway.
-            let max_bytes = get_usize(arguments, "max_bytes").unwrap_or(DEFAULT_MAX_BYTES);
-            let byte_bound = (max_bytes / MIN_NODE_BYTES + 1).min(QUERY_MAX_NODES);
-            if arguments.get("callers_of").is_some() || arguments.get("callees_of").is_some() {
-                let max_nodes =
-                    get_usize(arguments, "max_nodes").map_or(byte_bound, |n| n.min(byte_bound));
+            // A depth-1 list is bounded by the functions of the program and
+            // keeps the CLI's own bound, so its omitted count stays exact.
+            let mut max_nodes = get_usize(arguments, "max_nodes");
+            if (present("callers_of") || present("callees_of")) && depth.unwrap_or(1) > 1 {
+                let max_bytes = get_usize(arguments, "max_bytes").unwrap_or(DEFAULT_MAX_BYTES);
+                let byte_bound = (max_bytes / MIN_NODE_BYTES + 1).min(QUERY_MAX_NODES);
+                max_nodes = Some(max_nodes.map_or(byte_bound, |n| n.min(byte_bound)));
+            }
+            if let Some(max_nodes) = max_nodes {
                 options.push(format!("--max-nodes={max_nodes}"));
             }
             run_cli("query", &options, &[get_str(arguments, "project")])
@@ -1384,5 +1390,57 @@ fn run_cli(command: &str, options: &[String], positionals: &[&str]) -> Result<St
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod keep_first_nodes_tests {
+    use super::*;
+
+    fn node(name: &str, children: Vec<Value>) -> Value {
+        json!({ "name": name, "children": children })
+    }
+
+    fn names(tree: &Value, out: &mut Vec<String>) {
+        out.push(tree["name"].as_str().unwrap().to_string());
+        for child in tree["children"].as_array().unwrap() {
+            names(child, out);
+        }
+    }
+
+    /// root -> a(a1, a2), b(b1)
+    fn sample() -> Value {
+        node(
+            "r",
+            vec![
+                node("a", vec![node("a1", vec![]), node("a2", vec![])]),
+                node("b", vec![node("b1", vec![])]),
+            ],
+        )
+    }
+
+    fn kept(keep: usize) -> Vec<String> {
+        let mut tree = sample();
+        keep_first_nodes(&mut tree, keep);
+        let mut found = Vec::new();
+        names(&tree, &mut found);
+        assert_eq!(found.len(), tree_nodes(&tree));
+        found
+    }
+
+    #[test]
+    fn keeps_whole_levels_then_the_first_nodes_of_the_cut_level() {
+        assert_eq!(kept(1), ["r"]);
+        assert_eq!(kept(2), ["r", "a"]);
+        assert_eq!(kept(3), ["r", "a", "b"]);
+        assert_eq!(kept(4), ["r", "a", "a1", "b"]);
+        assert_eq!(kept(5), ["r", "a", "a1", "a2", "b"]);
+        assert_eq!(kept(6), ["r", "a", "a1", "a2", "b", "b1"]);
+        assert_eq!(kept(99), ["r", "a", "a1", "a2", "b", "b1"]);
+    }
+
+    #[test]
+    fn never_cuts_the_root() {
+        assert_eq!(kept(0), ["r"]);
     }
 }

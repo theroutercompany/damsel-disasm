@@ -345,10 +345,12 @@ GitHub prerelease conventions:
   The JSON of `query` trees and `callgraph` is written as it is produced with
   the same bytes: a 1,000,000-node answer peaks at 80 MB, not 1.8 GB.
   The MCP tool `damsel_query` takes `callees_of`, `depth` (1 to 32) and
-  `max_nodes` (1 to 1000000). It stops the walk at the nodes its `max_bytes`
-  can show, so a request for 1,000,000 nodes no longer makes the server hold
-  1 GB, and a tree over `max_bytes` keeps its first nodes level by level
-  (`truncated: true`, `omitted_rows` under `/tree`) instead of only its root.
+  `max_nodes` (1 to 1000000). For depth above 1 it stops the walk at the
+  nodes its `max_bytes` can show, so a request for 1,000,000 nodes no longer
+  makes the server hold 1 GB; a depth-1 list is not cut, so its
+  `omitted_rows` stays exact. A tree over `max_bytes` keeps its first nodes
+  level by level (`truncated: true`, `omitted_rows` under `/tree`) instead of
+  only its root.
 - A Mach-O file with a malformed optional dyld table now loads. The bind
   and lazy bind streams, the export trie, the chained fixups, the indirect
   symbol table and the stub helpers are skipped when they cannot be read,
