@@ -104,7 +104,6 @@ const INDEXES: &str = r#"
     CREATE INDEX nav_function_name ON nav_function (name, addr, source_id) WHERE name IS NOT NULL;
     CREATE INDEX nav_xref_dst ON nav_xref (dst, src, n) WHERE dst IS NOT NULL;
     CREATE INDEX nav_xref_obj ON nav_xref (dst_obj, src, n) WHERE dst_obj IS NOT NULL;
-    INSERT INTO name_fts (name_fts) VALUES ('rebuild');
 "#;
 
 /// The Swift names (`$s` or `_$s` first), with every column a search
@@ -214,6 +213,11 @@ fn build_token() -> String {
         BUILDS.fetch_add(1, Ordering::Relaxed)
     )
 }
+
+/// The FTS5 `automerge` setting the name index keeps (FTS5's default).
+/// The build turns merging off while it fills the index in one pass and
+/// sets this back afterwards, so later patches merge as usual.
+const FTS_AUTOMERGE: i64 = 4;
 
 /// Fill `nav` from `project`. Runs inside the caller's transaction on
 /// `nav`; the caller holds one read snapshot of `project`.
@@ -563,6 +567,17 @@ pub(super) fn build(
     drop(insert_annotation);
     drop(insert_name);
     nav.execute_batch(INDEXES)?;
+    // A rebuild reads every name in one pass. Incremental merges during
+    // it only rewrite segments the pass is still adding to.
+    nav.execute(
+        "INSERT INTO name_fts (name_fts, rank) VALUES ('automerge', 0)",
+        [],
+    )?;
+    nav.execute("INSERT INTO name_fts (name_fts) VALUES ('rebuild')", [])?;
+    nav.execute(
+        "INSERT INTO name_fts (name_fts, rank) VALUES ('automerge', ?1)",
+        [FTS_AUTOMERGE],
+    )?;
     nav.execute_batch(&swift_name_index())?;
     nav.execute(
         "INSERT INTO nav_meta (key, value) VALUES ('key', ?1)",
@@ -698,9 +713,10 @@ fn patch_name(
     if name == old_name {
         return Ok(());
     }
-    // A patch has no display function. In an index that holds readable
-    // names, a name that may be mangled would go without one: leave the
-    // index stale, the next build with the function sets it.
+    // In an index that holds readable names, a name that may be mangled
+    // gets its readable form from the process's patch display when that
+    // agrees with the index's builds. Without one it would go without:
+    // leave the index stale, the next build with the function sets it.
     let shows: Option<String> = nav
         .query_row(
             "SELECT value FROM nav_meta WHERE key = 'display'",
@@ -708,11 +724,17 @@ fn patch_name(
             |r| r.get(0),
         )
         .optional()?;
-    if shows.is_some_and(|id| !id.is_empty()) && name.as_deref().is_some_and(wants_display) {
-        return Err(StoreError::Io(std::io::Error::other(
-            "a patched name would need a display",
-        )));
-    }
+    let display = match (shows.filter(|id| !id.is_empty()), name.as_deref()) {
+        (Some(id), Some(new)) if wants_display(new) => {
+            let Some(patch) = super::patch_display().filter(|patch| patch.id == id) else {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "a patched name would need a display",
+                )));
+            };
+            (patch.render)(new).filter(|text| text != new)
+        }
+        _ => None,
+    };
     // The name index row is addressed by rowid, old text first.
     if let (Some(id), Some(old)) = (name_id, &old_name) {
         let old_display: Option<String> =
@@ -727,15 +749,15 @@ fn patch_name(
     let name_id = match (&name, name_id) {
         (Some(new), Some(id)) => {
             nav.execute(
-                "UPDATE nav_name SET name = ?1, display = NULL WHERE id = ?2",
-                params![new, id],
+                "UPDATE nav_name SET name = ?1, display = ?2 WHERE id = ?3",
+                params![new, display, id],
             )?;
             Some(id)
         }
         (Some(new), None) => {
             nav.execute(
-                "INSERT INTO nav_name (kind, name, addr) VALUES (0, ?1, ?2)",
-                params![new, addr],
+                "INSERT INTO nav_name (kind, name, addr, display) VALUES (0, ?1, ?2, ?3)",
+                params![new, addr, display],
             )?;
             Some(nav.last_insert_rowid())
         }
@@ -747,8 +769,8 @@ fn patch_name(
     };
     if let (Some(id), Some(new)) = (name_id, &name) {
         nav.execute(
-            "INSERT INTO name_fts (rowid, name) VALUES (?1, ?2)",
-            params![id, new],
+            "INSERT INTO name_fts (rowid, name, display) VALUES (?1, ?2, ?3)",
+            params![id, new, display],
         )?;
     }
     nav.execute(

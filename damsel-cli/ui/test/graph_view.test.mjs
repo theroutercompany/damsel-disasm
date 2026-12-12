@@ -847,14 +847,15 @@ test("graph_command_is_in_the_table_and_its_key_is_free", async () => {
     null,
   );
 
-  // No other command answers to the same key, in any chord.
+  // No other command starts with the same key. `f` as the second key of the
+  // `c` chord (copy the function as text) is another key press.
   for (const other of SHORTCUTS) {
     if (other.action === "graph") {
       continue;
     }
     assert.ok(
-      !other.match.some((step) => step.key === "f" || step.key.toLowerCase() === "f"),
-      `${other.action} does not use f`,
+      other.match[0].key.toLowerCase() !== "f",
+      `${other.action} does not start with f`,
     );
   }
   assert.deepEqual(shortcutAction("f"), { action: "graph", prefix: null });
@@ -864,8 +865,10 @@ test("graph_command_is_in_the_table_and_its_key_is_free", async () => {
   assert.deepEqual(shortcutAction("f", { typing: true }), { action: null, prefix: null });
   assert.deepEqual(shortcutAction("f", { ctrl: true }), { action: null, prefix: null });
   assert.deepEqual(shortcutAction("f", { modal: true }), { action: null, prefix: null });
-  // After the first key of a pair, f is the second key of none: no action.
-  assert.deepEqual(shortcutAction("f", { prefix: "c" }), { action: null, prefix: null });
+  // After `c`, f is the second key of the copy-function chord only; after
+  // any other first key it is nothing.
+  assert.deepEqual(shortcutAction("f", { prefix: "c" }), { action: "copy-function-listing", prefix: null });
+  assert.deepEqual(shortcutAction("f", { prefix: "x" }), { action: null, prefix: null });
 
   // The help list and the palette read the entry.
   assert.deepEqual(shortcutKeys(command), ["f"]);

@@ -10,6 +10,19 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Decompiler: a direct call to an imported function that never returns
+  (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
+  `__chk_fail`, `__fortify_fail`, `__longjmp_chk`, `__assert_rtn`,
+  `__assert_fail`, `__cxa_throw`, `__cxa_rethrow`, `__cxa_pure_virtual`,
+  `_Unwind_Resume`, `objc_terminate`, `objc_exception_throw`,
+  `pthread_exit`, `longjmp`, `siglongjmp`, `err`, `errx`, `verr`, `verrx`,
+  `swift_unexpectedError`, `std::terminate`) now ends its block, on arm64
+  and x86_64. The call still renders, followed by `// does not return`;
+  the bytes after it start a block of their own instead of reading as
+  running after the call. Only an import counts, matched by exact C name
+  (one Mach-O leading underscore removed); a function defined in the image
+  or a name the user gave never ends a path. Today that is the Mach-O stub
+  imports; ELF PLT calls are not named yet (#515).
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts
@@ -428,6 +441,11 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Undoing a rename of a C++ function, or renaming a function to a C++
+  name, keeps the navigation index fresh with the readable name. Before,
+  it left the index stale, and the web UI and single-function lookups
+  read the whole project on every request until the next index build
+  (on a large binary, a UI search went from 4 ms to 0.4 s).
 - Lifting arm64 or x86_64 code that ends at the top of the address space
   (the last instruction ends at 2^64) no longer panics in a debug build
   or wraps to address 0 in a release build. The last block ends there

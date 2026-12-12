@@ -455,12 +455,52 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         Task { await store.selectReference(.previous) }
     }
 
+    @objc private func nextFunction(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextFunction).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectFunction(.next) }
+    }
+
+    @objc private func previousFunction(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousFunction).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.selectFunction(.previous) }
+    }
+
+    @objc private func nextUnexploredRange(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextUnexploredRange).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.stepUnexploredRange(forward: true) }
+    }
+
+    @objc private func previousUnexploredRange(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousUnexploredRange).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.stepUnexploredRange(forward: false) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
             return
         }
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    @objc private func reloadLoadedFile(_ sender: Any?) {
+        guard store.commandAvailability(for: .reloadFile).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.reopenFile() }
     }
 
     @objc private func copyLoadedBinaryPath(_ sender: Any?) {
@@ -608,6 +648,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.revealBinary, action: #selector(revealLoadedBinary(_:))))
         menu.addItem(commandMenuItem(.copyBinaryPath, action: #selector(copyLoadedBinaryPath(_:))))
+        menu.addItem(commandMenuItem(.reloadFile, action: #selector(reloadLoadedFile(_:))))
         menu.addItem(.separator())
         menu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
             .keyEquivalentModifierMask = [.command]
@@ -694,6 +735,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.followSelection, action: #selector(toggleFollowSelection(_:))))
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.showStrings, action: #selector(showStrings(_:))))
+        menu.addItem(commandMenuItem(.searchNames, action: #selector(searchNames(_:))))
         return menu
     }
 
@@ -728,6 +770,10 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.showReferences, action: #selector(showReferences(_:))))
         menu.addItem(commandMenuItem(.nextReference, action: #selector(nextReference(_:))))
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
+        menu.addItem(commandMenuItem(.nextFunction, action: #selector(nextFunction(_:))))
+        menu.addItem(commandMenuItem(.previousFunction, action: #selector(previousFunction(_:))))
+        menu.addItem(commandMenuItem(.nextUnexploredRange, action: #selector(nextUnexploredRange(_:))))
+        menu.addItem(commandMenuItem(.previousUnexploredRange, action: #selector(previousUnexploredRange(_:))))
         menu.addItem(commandMenuItem(.stringXrefs, action: #selector(showStringXrefs(_:))))
         menu.addItem(commandMenuItem(.showCallers, action: #selector(showCalls(_:))))
         menu.addItem(commandMenuItem(.showCallees, action: #selector(showCalls(_:))))
@@ -951,6 +997,19 @@ extension DamselWorkbenchApplication {
             return
         }
         Task { await store.showReferencesToSelectedString() }
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension DamselWorkbenchApplication {
+    @objc private func searchNames(_ sender: Any?) {
+        guard store.commandAvailability(for: .searchNames).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        Task { await store.showSearch() }
     }
 }
 

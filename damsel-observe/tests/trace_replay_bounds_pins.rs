@@ -141,7 +141,10 @@ impl Threads {
 #[test]
 fn the_thread_that_ran_execve_is_gone_and_its_id_does_not_keep_the_old_memory() {
     // Thread 101 shares the memory of 100, runs `execve` and takes the
-    // id 100; the line that says so is all the log holds of it. The id
+    // id 100; the line that says so, and the half of the call that its
+    // log ends in, are all the log holds of it (the lines under the id
+    // 101 stand for a later thread that got the id again; the half is
+    // written last here, so that it is not an event among them). The id
     // 101 is gone with the old program: a call under it is not in the
     // memory that was written before.
     let mut threads = Threads::new();
@@ -153,6 +156,10 @@ fn the_thread_that_ran_execve_is_gone_and_its_id_does_not_keep_the_old_memory() 
     threads.call(100, "+++ superseded by execve in pid 101 +++");
     let probe = threads.probe(101, A + 0x10);
     threads.protect(101, A, 4096, RX);
+    threads.call(
+        101,
+        "execve(\"./next\", [\"./next\"], 0x7ffd0 /* 1 var */ <pid changed to 100 ...>",
+    );
     let report = threads.report();
     assert_eq!(kinds(&report), Vec::<Vec<&str>>::new());
     assert!(frame_memory(&report, probe).is_null());
@@ -161,11 +168,13 @@ fn the_thread_that_ran_execve_is_gone_and_its_id_does_not_keep_the_old_memory() 
 const BASE: u64 = 0x7f10_0000_0000;
 
 #[test]
-fn a_fork_is_charged_for_every_range_it_copies() {
-    // 3,000 mappings and 4,000 forks of the process that holds them:
-    // twelve million units of work for a log of about half a megabyte,
-    // which allows less than ten million. A fork that cost one unit
-    // whatever it copies would never stop the replay.
+fn a_child_that_changes_its_ranges_is_charged_for_every_range_it_copies() {
+    // 3,000 mappings and 4,000 forks of the process that holds them,
+    // whose children each go over a page of them: a child holds the
+    // ranges of its parent until then, and copies them when it does,
+    // twelve million units of work for a log of about half a
+    // megabyte, which allows less than ten million. A copy that cost
+    // one unit whatever it copies would never stop the replay.
     const RANGES: u64 = 3_000;
     const FORKS: u32 = 4_000;
     let mut text = String::new();
@@ -181,15 +190,27 @@ fn a_fork_is_charged_for_every_range_it_copies() {
     for index in 0..FORKS {
         writeln!(text, "2.{index:06} fork() = {}", 1_000 + index).expect("write to a string");
     }
-    let report = report(read(&[(100, &text)]));
+    let children: Vec<(u32, String)> = (0..FORKS)
+        .map(|index| {
+            (
+                1_000 + index,
+                format!("2.{index:06} mprotect({BASE:#x}, 4096, {RW}) = 0\n"),
+            )
+        })
+        .collect();
+    let mut threads: Vec<(u32, &str)> = vec![(100, text.as_str())];
+    threads.extend(children.iter().map(|(tid, text)| (*tid, text.as_str())));
+    let report = report(read(&threads));
     let stopped = report["replay_stopped_at"].as_u64().expect("stopped");
+    // The forks and the calls of the children alternate from event
+    // 3,000 on.
     let first_fork = RANGES;
     assert!(
-        (first_fork..first_fork + u64::from(FORKS)).contains(&stopped),
+        (first_fork..first_fork + 2 * u64::from(FORKS)).contains(&stopped),
         "{stopped}"
     );
-    // Ten million units at 3,001 a fork: not past the 3,500th.
-    assert!(stopped < first_fork + 3_500, "{stopped}");
+    // Ten million units at 3,001 a copy: not past the 3,500th.
+    assert!(stopped < first_fork + 2 * 3_500, "{stopped}");
     assert!(
         notes(&report)
             .iter()

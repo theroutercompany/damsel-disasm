@@ -4,7 +4,9 @@
 
 use crate::resolve::{LoadSegment, ModuleLayout};
 use damsel_elf::ElfImage;
-use object::read::elf::{ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader};
+use object::read::elf::{
+    ElfFile64, FileHeader, NoteIterator, ProgramHeader, SectionHeader, Sym as _,
+};
 use object::{Endianness, Object, ObjectSection, ObjectSymbol, SectionFlags, elf};
 use serde::Serialize;
 
@@ -39,7 +41,7 @@ pub(crate) struct ModuleParts {
 }
 
 /// Bytes one entry of the symbol index takes besides its name.
-const INDEX_ENTRY_BYTES: u64 = 40;
+const INDEX_ENTRY_BYTES: u64 = 48;
 
 /// The longest build id that is taken for one. The linkers write 8 to
 /// 32 bytes.
@@ -65,14 +67,20 @@ const MAX_CODE_SECTIONS: usize = 4096;
 /// - The names that are looked at are at most as long together as the
 ///   file. Many symbols can name one long string, and the names of an
 ///   honest file cannot be longer than the string tables they sit in.
-/// - The symbol index, 40 bytes for an entry and its name, takes at
+/// - The symbol index, 48 bytes for an entry and its name, takes at
 ///   most `index_budget` bytes.
 /// - A file past either limit gives no symbols at all. Part of an
 ///   index would name the wrong function for an address.
 ///
 /// A file without section headers gives its segments and no symbols.
 pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts, String> {
-    let file = ElfFile64::<Endianness>::parse(bytes).map_err(|error| error.to_string())?;
+    // Object 0.41 reads the section names and the symbol tables' names while it
+    // parses, and a dynamic section's names when that section is read. The parser gets
+    // a copy in which a string table past the end of the file keeps its names
+    // unreadable, as it did under object 0.39.
+    let tolerant = damsel_elf::tolerate_string_tables(bytes);
+    let file =
+        ElfFile64::<Endianness>::parse(tolerant.as_ref()).map_err(|error| error.to_string())?;
     let endian = file.endian();
     if endian != Endianness::Little {
         return Err("only little-endian ELF64 is supported".to_string());
@@ -91,7 +99,7 @@ pub(crate) fn read_module(bytes: &[u8], index_budget: u64) -> Result<ModuleParts
                 address: segment.p_vaddr(endian),
                 file_offset: segment.p_offset(endian),
                 file_size: segment.p_filesz(endian),
-                executable: segment.p_flags(endian) & elf::PF_X != 0,
+                executable: segment.p_flags(endian).0 & elf::PF_X.0 != 0,
             })
             .collect(),
     };
@@ -165,10 +173,10 @@ fn code_symbols(
 ) -> Result<(SymbolIndex, u64), String> {
     let mut code_ranges = Vec::new();
     for section in file.sections() {
-        let SectionFlags::Elf { sh_flags } = section.flags() else {
+        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
             continue;
         };
-        if sh_flags & u64::from(elf::SHF_EXECINSTR) == 0 {
+        if sh_flags.0 & elf::SHF_EXECINSTR.0 == 0 {
             continue;
         }
         if code_ranges.len() == MAX_CODE_SECTIONS {
@@ -206,7 +214,8 @@ fn code_symbols(
         if scanned > file_size {
             return Err("its symbol names are longer together than the file".to_string());
         }
-        let address = symbol.address();
+        // A linked file's symbol keeps its value, as object 0.39 gave it, even for SHN_COMMON.
+        let address = symbol.elf_symbol().st_value(file.endian());
         if name.is_empty() || symbol.is_undefined() || !in_code(address) {
             continue;
         }
@@ -254,8 +263,12 @@ pub struct SymbolIndex {
     /// holds under one name: a function often has several (`mprotect`
     /// and `__mprotect`). Looked up by name only.
     aliases: Vec<(u64, String)>,
-    /// (start, end) of the ranges that hold code, sorted by start.
-    code_ranges: Vec<(u64, u64)>,
+    /// For each of `symbols` of unknown size, the largest end of the
+    /// code ranges that start at or below it: the symbol holds the
+    /// addresses below it. Worked out when the index is made, with a
+    /// search over the ranges, so that a lookup does not go over the
+    /// ranges of a file that has thousands. 0 for a symbol with a size.
+    reach: Vec<u64>,
     /// The symbols by name, made when a name is first asked for.
     by_name: std::sync::OnceLock<ByName>,
 }
@@ -332,10 +345,31 @@ impl SymbolIndex {
         kept.shrink_to_fit();
         let mut code_ranges: Vec<(u64, u64)> = code_ranges.into_iter().collect();
         code_ranges.sort_unstable();
+        // The largest end among each range and the ranges before it.
+        let mut largest = 0;
+        let ends: Vec<u64> = code_ranges
+            .iter()
+            .map(|(_, end)| {
+                largest = largest.max(*end);
+                largest
+            })
+            .collect();
+        let reach = kept
+            .iter()
+            .map(|(address, size, _)| {
+                if *size != 0 {
+                    return 0;
+                }
+                code_ranges
+                    .partition_point(|range| range.0 <= *address)
+                    .checked_sub(1)
+                    .map_or(0, |last| ends[last])
+            })
+            .collect();
         Self {
             symbols: kept,
             aliases,
-            code_ranges,
+            reach,
             by_name: std::sync::OnceLock::new(),
         }
     }
@@ -453,8 +487,8 @@ impl SymbolIndex {
             let (address, _, name) = &self.symbols[index];
             (name.as_str(), *address, static_address - address)
         };
-        let (address, size, _) = &self.symbols[nearest];
-        if *size == 0 && self.in_one_code_range(*address, static_address) {
+        let (_, size, _) = &self.symbols[nearest];
+        if *size == 0 && static_address < self.reach[nearest] {
             return Some(hit(nearest));
         }
         let lowest = nearest.saturating_sub(NESTING_SEARCH);
@@ -465,12 +499,6 @@ impl SymbolIndex {
                 static_address - address < *size
             })
             .map(hit)
-    }
-
-    fn in_one_code_range(&self, symbol: u64, address: u64) -> bool {
-        self.code_ranges
-            .iter()
-            .any(|(start, end)| symbol >= *start && address >= *start && address < *end)
     }
 }
 
@@ -643,14 +671,14 @@ mod tests {
             "f42"
         );
         assert_eq!(parts.note, None);
-        // 40 bytes for each entry, and its name.
-        assert_eq!(parts.index_bytes, 100 * 40 + names);
+        // 48 bytes for each entry, and its name.
+        assert_eq!(parts.index_bytes, 100 * 48 + names);
     }
 
     #[test]
     fn symbols_that_take_more_than_the_budget_are_left_out_whole() {
         let (file, names) = with_functions(100);
-        let cost = 100 * 40 + names;
+        let cost = 100 * 48 + names;
         assert_eq!(
             read_module(&file, cost).expect("an image").symbols.len(),
             100
