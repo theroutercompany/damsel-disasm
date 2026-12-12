@@ -523,11 +523,16 @@ fn an_unknown_image_is_not_found_and_the_token_is_needed() {
 /// per `(address, bytes)`, readable and executable, one after the other in
 /// the file.
 fn elf_with_loads(loads: &[(u64, &[u8])]) -> Vec<u8> {
+    elf_with_loads_for(62, loads)
+}
+
+/// The same for the machine `machine` (62 x86_64, 183 arm64).
+fn elf_with_loads_for(machine: u16, loads: &[(u64, &[u8])]) -> Vec<u8> {
     let mut file = Vec::new();
     file.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
     file.extend_from_slice(&[0; 8]);
     file.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    file.extend_from_slice(&62u16.to_le_bytes()); // x86_64
+    file.extend_from_slice(&machine.to_le_bytes());
     file.extend_from_slice(&1u32.to_le_bytes());
     file.extend_from_slice(&loads[0].0.to_le_bytes()); // entry
     file.extend_from_slice(&64u64.to_le_bytes()); // phoff
@@ -634,8 +639,11 @@ fn a_request_decodes_a_bounded_amount_and_the_cursor_continues_it() {
 
 #[test]
 fn a_match_on_a_page_boundary_is_not_lost_or_repeated() {
-    // `ret` bytes all through a range the size of two budgets: paging by
-    // `limit` of 1000 finds every one once, whatever the budget cuts.
+    // 5000 `ret` bytes, fewer than one budget: a page ends at each 1000th
+    // match and the next one starts after it, so paging by `limit` of 1000
+    // finds every one once, whatever the page boundary cuts. (Budget stops
+    // are in `matches_across_budget_stops_are_all_found_once` and its
+    // arm64 and undecodable-bytes siblings.)
     let server = UiServer::spawn();
     let file = elf_with_loads(&[(0x400000, &vec![0xc3u8; 5000])]);
     let image = image_id(&server.upload("rets.elf", file));
@@ -650,4 +658,154 @@ fn a_match_on_a_page_boundary_is_not_lost_or_repeated() {
         after = format!("&after={}", answer["next"].as_str().expect("next"));
     }
     assert_eq!(seen, (0x400000..0x400000 + 5000).collect::<Vec<u64>>());
+}
+
+/// Every page of `q` in `image`, following `next`, with the number of pages
+/// that stopped on the budget.
+fn all_pages(server: &UiServer, image: &str, q: &str, limit: u32) -> (Vec<u64>, usize) {
+    let mut found = Vec::new();
+    let mut budget_stops = 0;
+    let mut after = String::new();
+    for _ in 0..2000 {
+        let answer = server.find_ok(image, q, &format!("&limit={limit}{after}"));
+        found.extend(addresses(&answer));
+        if answer["complete"] == true {
+            return (found, budget_stops);
+        }
+        if answer["stopped"] == "budget" {
+            budget_stops += 1;
+        }
+        after = format!("&after={}", answer["next"].as_str().expect("next"));
+    }
+    panic!("the search does not end");
+}
+
+fn assert_found_once_in_order(found: &[u64], expected: &[u64]) {
+    assert_eq!(found, expected, "the union of the pages is the whole answer");
+    let mut sorted = found.to_vec();
+    sorted.dedup();
+    assert_eq!(sorted.len(), found.len(), "no address twice");
+}
+
+#[test]
+fn a_prefixed_x86_instruction_is_found_by_its_bare_mnemonic() {
+    // `rep stosq [rdi], rax`, `lock cmpxchg [rdi], rcx`, `ret`: the
+    // decoder's mnemonic of the first two holds a space.
+    let server = UiServer::spawn();
+    let code: [u8; 9] = [0xf3, 0x48, 0xab, 0xf0, 0x48, 0x0f, 0xb1, 0x0f, 0xc3];
+    let image = image_id(&server.upload("prefixed.elf", elf_with_loads(&[(0x400000, &code)])));
+    let rep = vec![0x400000u64];
+    let lock = vec![0x400003u64];
+    for (q, expected) in [
+        ("rep stosq", &rep),
+        ("REP   STOSQ", &rep),
+        ("rep stosq [rdi], rax", &rep),
+        ("rep", &rep),
+        ("rep*", &rep),
+        ("rep *", &rep),
+        ("stosq", &rep),
+        ("stosq *", &rep),
+        ("stos*", &rep),
+        ("lock", &lock),
+        ("lock cmpxchg", &lock),
+        ("cmpxchg", &lock),
+        ("cmpxchg *", &lock),
+        ("cmpxchg [rdi],rcx", &lock),
+        ("*", &vec![0x400000, 0x400003, 0x400008]),
+        ("r*", &vec![0x400000, 0x400008]),
+        ("stosb", &vec![]),
+        ("cmpxchg [rsi]", &vec![]),
+        ("ret", &vec![0x400008]),
+    ] {
+        let answer = server.find_ok(&image, q, "");
+        assert_eq!(&addresses(&answer), expected, "{q}: {answer}");
+    }
+}
+
+#[test]
+fn a_prefixed_instruction_shows_the_text_of_the_listing() {
+    let server = UiServer::spawn();
+    let code: [u8; 3] = [0xf3, 0x48, 0xab];
+    let image = image_id(&server.upload("prefixed1.elf", elf_with_loads(&[(0x400000, &code)])));
+    let answer = server.find_ok(&image, "stosq", "");
+    let text = answer["matches"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with("rep stosq"), "{text}");
+}
+
+#[test]
+fn matches_across_budget_stops_are_all_found_once() {
+    // 300000 `nop` with a `ret` before, between and after the budget
+    // boundaries (a request decodes 100000): the pages together hold each
+    // `ret` once and in order.
+    let server = UiServer::spawn();
+    let mut code = vec![0x90u8; 300_000];
+    let at = [5usize, 99_999, 100_000, 100_001, 150_000, 199_999, 200_000, 299_999];
+    for position in at {
+        code[position] = 0xc3;
+    }
+    let image = image_id(&server.upload("budget.elf", elf_with_loads(&[(0x400000, &code)])));
+    let expected: Vec<u64> = at.iter().map(|position| 0x400000 + *position as u64).collect();
+    for limit in [1, 3, 1000] {
+        let (found, budget_stops) = all_pages(&server, &image, "ret", limit);
+        assert_found_once_in_order(&found, &expected);
+        assert!(budget_stops >= 1, "limit {limit}: {budget_stops} budget stops");
+    }
+}
+
+#[test]
+fn matches_across_budget_stops_are_all_found_once_on_arm64() {
+    let server = UiServer::spawn();
+    let nop = 0xd503_201fu32.to_le_bytes();
+    let ret = 0xd65f_03c0u32.to_le_bytes();
+    let count = 300_000usize;
+    let at = [5usize, 99_999, 100_000, 100_001, 150_000, 199_999, 200_000, 299_999];
+    let mut code = Vec::with_capacity(count * 4);
+    for index in 0..count {
+        code.extend_from_slice(if at.contains(&index) { &ret } else { &nop });
+    }
+    let file = elf_with_loads_for(183, &[(0x400000, &code)]);
+    let image = image_id(&server.upload("budget-arm64.elf", file));
+    let expected: Vec<u64> = at.iter().map(|index| 0x400000 + 4 * *index as u64).collect();
+    for limit in [1, 3, 1000] {
+        let (found, budget_stops) = all_pages(&server, &image, "ret", limit);
+        assert_found_once_in_order(&found, &expected);
+        assert!(budget_stops >= 1, "limit {limit}: {budget_stops} budget stops");
+    }
+}
+
+#[test]
+fn undecodable_x86_bytes_do_not_hide_or_repeat_the_matches_around_them() {
+    // `06` is no instruction in 64-bit mode; the decoder says so and goes
+    // on. Bytes of that kind among 300000 `nop`, rets on both sides of
+    // them and of the budget boundaries.
+    let server = UiServer::spawn();
+    let mut code = vec![0x90u8; 300_000];
+    let bad = [10usize, 99_998, 100_000, 100_002, 200_000];
+    for position in bad {
+        code[position] = 0x06;
+    }
+    let at = [5usize, 11, 99_999, 100_001, 100_003, 200_001, 299_999];
+    for position in at {
+        code[position] = 0xc3;
+    }
+    let image = image_id(&server.upload("bad.elf", elf_with_loads(&[(0x400000, &code)])));
+    let expected: Vec<u64> = at.iter().map(|position| 0x400000 + *position as u64).collect();
+    for limit in [2, 1000] {
+        let (found, _) = all_pages(&server, &image, "ret", limit);
+        assert_found_once_in_order(&found, &expected);
+    }
+}
+
+#[test]
+fn a_mnemonic_with_no_space_before_the_operands_is_read_as_if_it_had_one() {
+    let server = UiServer::spawn();
+    // `nop [rax]` (0f 1f 00) and `ret`.
+    let code: [u8; 4] = [0x0f, 0x1f, 0x00, 0xc3];
+    let image = image_id(&server.upload("nopmem.elf", elf_with_loads(&[(0x400000, &code)])));
+    for q in ["nop [rax]", "nop[rax]", "NOP[RAX]", "nop *[rax]", "nop*[rax]", "nop[*]"] {
+        let answer = server.find_ok(&image, q, "");
+        assert_eq!(addresses(&answer), [0x400000], "{q}: {answer}");
+    }
+    let answer = server.find_ok(&image, "nop[rbx]", "");
+    assert_eq!(addresses(&answer), Vec::<u64>::new(), "{answer}");
 }

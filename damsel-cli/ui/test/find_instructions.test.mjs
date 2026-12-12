@@ -173,3 +173,94 @@ test("find_instructions_is_one_entry_of_the_shortcut_table", async () => {
     .map((shortcut) => shortcut.match[0].key);
   assert.equal(keys.filter((key) => key === "a").length, 1, "a is taken once");
 });
+
+test("find_instructions_goes_on_by_itself_after_a_budget_stop_with_too_few_rows", async () => {
+  const { findInstructionsContinues, FIND_INSTRUCTIONS_MAX_CONTINUATIONS, FIND_INSTRUCTIONS_PAGE } =
+    await loadApp();
+  assert.equal(FIND_INSTRUCTIONS_MAX_CONTINUATIONS, 40);
+  const stop = { complete: false, stopped: "budget", held: 3, wanted: FIND_INSTRUCTIONS_PAGE, continuations: 0 };
+  assert.equal(findInstructionsContinues(stop), true);
+  assert.equal(findInstructionsContinues({ ...stop, held: 0 }), true);
+  // The page is full: More is the reader's.
+  assert.equal(findInstructionsContinues({ ...stop, held: FIND_INSTRUCTIONS_PAGE }), false);
+  // A page that ended on the limit, or the end of the code, is not a budget stop.
+  assert.equal(findInstructionsContinues({ ...stop, stopped: "limit" }), false);
+  assert.equal(findInstructionsContinues({ ...stop, complete: true, stopped: null }), false);
+  // A hard cap on the requests that one search makes by itself.
+  assert.equal(findInstructionsContinues({ ...stop, continuations: 39 }), true);
+  assert.equal(findInstructionsContinues({ ...stop, continuations: 40 }), false);
+  // After More the page wants the rows it held and a page more.
+  assert.equal(
+    findInstructionsContinues({ ...stop, held: 150, wanted: 100 + FIND_INSTRUCTIONS_PAGE }),
+    true,
+  );
+});
+
+test("find_instructions_progress_says_how_much_code_was_searched", async () => {
+  const { findInstructionsProgress } = await loadApp();
+  const sections = [
+    { name: ".plt", address: "0x1000", size: "0x1000", executable: true },
+    { name: ".data", address: "0x2000", size: "0x1000", executable: false },
+    { name: ".text", address: "0x3000", size: "0x3000", executable: true },
+  ];
+  // Data is not code; the cursor is an address.
+  assert.deepEqual(findInstructionsProgress("0x3800", sections, ""), { searched: 0x1800, total: 0x4000 });
+  assert.deepEqual(findInstructionsProgress("0x1010", sections, ""), { searched: 0x11, total: 0x4000 });
+  assert.deepEqual(findInstructionsProgress("0x3800", sections, ".text"), { searched: 0x800, total: 0x3000 });
+  assert.deepEqual(findInstructionsProgress("0x9000", sections, ""), { searched: 0x4000, total: 0x4000 });
+  assert.equal(findInstructionsProgress("nonsense", sections, ""), null);
+  assert.equal(findInstructionsProgress("0x3800", [], ""), null);
+});
+
+test("find_instructions_status_while_searching_names_the_progress_and_the_stop", async () => {
+  const { findInstructionsSearching } = await loadApp();
+  assert.equal(
+    findInstructionsSearching({ searched: 12 * 1048576, total: 64 * 1048576 }),
+    "Searching… 12 MiB of 64 MiB of code searched. Stop ends the search.",
+  );
+  assert.equal(findInstructionsSearching(null), "Searching… Stop ends the search.");
+});
+
+test("find_instructions_failure_is_not_next_to_no_instruction_found", async () => {
+  const { findInstructionsStatus } = await loadApp();
+  assert.equal(findInstructionsStatus({ shown: 0, complete: true, stopped: null, failed: true }), "");
+  assert.equal(findInstructionsStatus({ shown: 4, complete: false, stopped: "limit", failed: true }), "");
+  assert.equal(findInstructionsStatus({ shown: 0, complete: true, stopped: null }), "No instruction found.");
+});
+
+test("find_instructions_answer_that_is_not_json_is_not_unreachable", async () => {
+  const { readFindInstructionsResponse } = await loadApp();
+  const notJson = { ok: true, json: async () => { throw new SyntaxError("Unexpected token <"); } };
+  const read = await readFindInstructionsResponse(notJson);
+  assert.equal(read.page, null);
+  assert.equal(read.failure, "The server did not answer with matches.");
+  const wrong = await readFindInstructionsResponse({ ok: true, json: async () => ({ hello: 1 }) });
+  assert.equal(wrong.page, null);
+  assert.equal(wrong.failure, "The server did not answer with matches.");
+  const good = await readFindInstructionsResponse({
+    ok: true,
+    json: async () => ({ matches: [], complete: true, next: null, scanned: 3, stopped: null }),
+  });
+  assert.equal(good.failure, null);
+  assert.deepEqual(good.page.matches, []);
+});
+
+test("find_instructions_list_keys_fold_case_and_leave_a_chord_alone", async () => {
+  const { findInstructionsStep, findInstructionsListKey } = await loadApp();
+  // Shift or Caps Lock: N and P are n and p.
+  assert.equal(findInstructionsStep(3, 0, "N"), 1);
+  assert.equal(findInstructionsStep(3, 0, "P"), 2);
+  assert.equal(findInstructionsListKey("N", { prefix: null }), "n");
+  assert.equal(findInstructionsListKey("p", { prefix: null }), "p");
+  assert.equal(findInstructionsListKey("ArrowDown", { prefix: null }), "ArrowDown");
+  // A pending `c` is the first key of a chord (`c p`): the key is the chord's.
+  assert.equal(findInstructionsListKey("p", { prefix: "c" }), null);
+  assert.equal(findInstructionsListKey("n", { prefix: "c" }), null);
+  assert.equal(findInstructionsListKey("ArrowDown", { prefix: "c" }), null);
+});
+
+test("find_instructions_hint_says_how_immediates_and_operands_are_written", async () => {
+  const { FIND_INSTRUCTIONS_HINT } = await loadApp();
+  assert.match(FIND_INSTRUCTIONS_HINT, /#0x/);
+  assert.match(FIND_INSTRUCTIONS_HINT, /\*/);
+});
