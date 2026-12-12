@@ -948,10 +948,13 @@ const MAX_PIECE: usize = 12;
 /// them is the cost of a miss.
 pub const MAX_PIECE_ROWS: usize = 512;
 /// The most matches of the trigram table one piece is asked for, of any
-/// kind, in row order (the rows of functions come first). A piece that
-/// names more is common in the project; names of the kind asked for that
-/// come after that many matches of other kinds are not seen. This bounds
-/// the cost of a probe by a number that does not grow with the project.
+/// kind, in row order (the rows of functions come first). A piece that names
+/// more is common in the project; names of the kind asked for that come
+/// after that many matches of other kinds are not seen. A piece is also
+/// run only if one of its trigrams names at most this many rows, so that
+/// the rows the table examines for a piece that nothing contains do not
+/// grow with the project: with this limit the work of a statement is the
+/// matches it is asked for and the rows of its rarest trigram.
 pub const MAX_PIECE_MATCHES: usize = 2048;
 /// The longest query that is looked up whole.
 const MAX_WHOLE: usize = 8;
@@ -979,7 +982,9 @@ impl Nav {
     /// the middle of a short query; many in a long one); a name whose
     /// intact pieces are all common (name more rows than that, which are
     /// read in row order); a name of the kind that follows
-    /// [`MAX_PIECE_MATCHES`] matches of a piece, of any kind; a query of 1
+    /// [`MAX_PIECE_MATCHES`] matches of a piece, of any kind; a name
+    /// reached only by pieces whose trigrams all name more rows than that
+    /// (such a piece is not looked up); a query of 1
     /// or 2 characters, which the trigram table cannot answer and which
     /// finds nothing here (the caller probes by prefix, so names that
     /// start with it are seen, and names that merely are short or
@@ -1030,6 +1035,8 @@ impl Nav {
             pieces.push(piece(0, MAX_PIECE));
         }
         let mut tried: std::collections::HashSet<String> = Default::default();
+        // Rows each trigram names, up to the limit, for this pass.
+        let mut named: std::collections::HashMap<String, usize> = Default::default();
         for text in pieces {
             if left == 0 {
                 break;
@@ -1037,11 +1044,58 @@ impl Nav {
             if !tried.insert(text.clone()) {
                 continue;
             }
+            if !self.piece_is_selective(&text, &mut named)? {
+                continue;
+            }
             let cap = left.min(MAX_PIECE_ROWS);
             let rows = self.name_phrase(&text, kind, cap)?;
             take(rows, &mut left);
         }
         Ok(names)
+    }
+
+    /// Whether a piece can be looked up for a cost that is bounded: at
+    /// least one of its trigrams names at most [`MAX_PIECE_MATCHES`] rows,
+    /// and none names no row (then nothing contains the piece). The
+    /// trigram table finds the matches of a phrase from its rarest
+    /// trigram only when it has one; when every trigram of the piece is
+    /// common and the piece itself is not, it examines every row that has
+    /// them all, and the limit on matches does not bound that. `named`
+    /// keeps what each trigram was asked, by its lower-case form.
+    fn piece_is_selective(
+        &self,
+        text: &str,
+        named: &mut std::collections::HashMap<String, usize>,
+    ) -> Result<bool, StoreError> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut selective = false;
+        for window in chars.windows(3) {
+            let trigram: String = window.iter().collect();
+            let rows = match named.get(&trigram.to_lowercase()) {
+                Some(rows) => *rows,
+                None => {
+                    let rows = self.rows_named_up_to(&trigram, MAX_PIECE_MATCHES + 1)?;
+                    named.insert(trigram.to_lowercase(), rows);
+                    rows
+                }
+            };
+            if rows == 0 {
+                return Ok(false);
+            }
+            selective |= rows <= MAX_PIECE_MATCHES;
+        }
+        Ok(selective)
+    }
+
+    /// How many rows contain `trigram`, counted up to `limit`.
+    fn rows_named_up_to(&self, trigram: &str, limit: usize) -> Result<usize, StoreError> {
+        let query = format!("name : \"{}\"", trigram.replace('"', "\"\""));
+        let mut statement = self.conn.prepare_cached(
+            "SELECT count(*) FROM
+               (SELECT rowid FROM name_fts WHERE name_fts MATCH ?1 LIMIT ?2)",
+        )?;
+        let rows: i64 = statement.query_row(params![query, sql_limit(limit)], |r| r.get(0))?;
+        Ok(usize::try_from(rows).unwrap_or(0))
     }
 
     /// Up to `limit` function names that start with `prefix`.
