@@ -63,6 +63,11 @@
  *   dtsplit               a two-page attachment written in page two, page one
  *                         made R, all detached, a file page at page two made RX
  *                         (not a flip)
+ *   dthole                a three-page attachment with no mapping at its
+ *                         address (page one unmapped), page three written, R;
+ *                         all detached, a file page at page three made RX
+ *                         (not a flip)
+ *   shmagain              attached RW and R, the second made R+X three times
  *   shmrev2, shmro2late   attached R and made R+X, then attached RW; attached
  *                         RW and R, the second made R+X by mprotect
  *   shmcapdt N, shmheld N N segments attached and detached before one that is
@@ -539,6 +544,42 @@ static int detach_split(void) {
     return read_only_at(segment + size);
 }
 
+/* A three-page attachment whose first page is unmapped (nothing starts at
+ * its address), its third page written and made R; shmdt of the address
+ * detaches the pages that are left; a new read-only page at the third
+ * page's address made RX: not a flip. */
+static int detach_with_hole(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, 3 * size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *segment = shmat(id, NULL, 0);
+    if (segment == (void *)-1) return 2;
+    shmctl(id, IPC_RMID, NULL);
+    memcpy(segment + 2 * size, CODE, sizeof CODE);
+    if (mprotect(segment + 2 * size, size, PROT_READ) != 0) return 3;
+    if (munmap(segment, size) != 0) return 4;
+    if (shmdt(segment) != 0) return 5;
+    return read_only_at(segment + 2 * size);
+}
+
+/* Attached RW and written, attached R, the second made R+X three times
+ * (the same pair of mappings each time). */
+static int shared_made_exec_again(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *first = shmat(id, NULL, 0);
+    if (first == (void *)-1) return 2;
+    memcpy(first, CODE, sizeof CODE);
+    char *second = shmat(id, NULL, SHM_RDONLY);
+    if (second == (void *)-1) return 3;
+    shmctl(id, IPC_RMID, NULL);
+    for (int round = 0; round < 3; round++) {
+        if (mprotect(second, size, PROT_READ | PROT_EXEC) != 0) return 4;
+    }
+    return call(second);
+}
+
 /* Attached R, made R+X, a second attachment RW, written: noted when the
  * second attach is made. */
 static int shared_exec_by_mprotect_then_writable(void) {
@@ -773,6 +814,8 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "shmdt") == 0) return shared_detached();
     if (strcmp(mode, "dtdrop") == 0) return detach_leaves_page();
     if (strcmp(mode, "dtsplit") == 0) return detach_split();
+    if (strcmp(mode, "dthole") == 0) return detach_with_hole();
+    if (strcmp(mode, "shmagain") == 0) return shared_made_exec_again() == 42 ? 0 : 1;
     if (strcmp(mode, "shmrev2") == 0) return shared_exec_by_mprotect_then_writable() == 42 ? 0 : 1;
     if (strcmp(mode, "shmro2late") == 0) return shared_made_exec_with_writable_other() == 42 ? 0 : 1;
     if (strcmp(mode, "shmcapdt") == 0 && argc > 2) return many_segments_then_one(atoi(argv[2]));

@@ -192,17 +192,33 @@ fn json_of(command: &mut Command) -> Value {
 /// `extra` options, into a new directory; the report and the directory.
 fn capture(name: &str, extra: &[&str], arguments: &[&str]) -> (Value, PathBuf) {
     let out = work_dir(name).join("out");
-    let report = json_of(
-        damsel()
-            .args(["observe", "capture", "--format", "json"])
-            .args(extra)
-            .arg("--out")
-            .arg(&out)
-            .arg("--")
-            .arg(fixture())
-            .args(arguments),
-    );
-    (report, out)
+    let mut command = damsel();
+    command
+        .args(["observe", "capture", "--format", "json"])
+        .args(extra)
+        .arg("--out")
+        .arg(&out)
+        .arg("--")
+        .arg(fixture())
+        .args(arguments);
+    let output = command.output().expect("run damsel-cli");
+    if !output.status.success() {
+        // The events the script wrote are what tells a run that ended early
+        // from one that failed: they go into the message.
+        let events = std::fs::read(out.join("capture.jsonl")).unwrap_or_default();
+        let events = String::from_utf8_lossy(&events);
+        let events: String = events.chars().take(20_000).collect();
+        panic!(
+            "{name}: exit {:?}\nstdout: {}\nstderr: {}\nevents: {events}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    (
+        serde_json::from_slice(&output.stdout).expect("JSON on stdout"),
+        out,
+    )
 }
 
 fn address_of(capture: &Value) -> u64 {
@@ -1575,6 +1591,31 @@ fn a_detach_of_an_attachment_that_mprotect_split_forgets_all_its_parts() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_detach_of_an_address_with_no_mapping_forgets_the_attachment_above_it() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // Nothing starts at the address, the kernel detaches the pages above it.
+    no_flip_of("dthole");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_note_of_a_segment_pair_is_made_once_however_often_mprotect_repeats() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("shmagain", &[], &["shmagain"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let notes = notes_of(&report, "shared_writable_and_executable");
+    assert_eq!(notes.len(), 1, "{report:#}");
+    assert_eq!(notes[0]["syscall"], "mprotect", "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_full_table_of_written_segments_is_noted_and_a_later_executable_attach_is_captured() {
     if !tools_here() {
         return;
@@ -1831,6 +1872,18 @@ fn a_child_that_kills_gdb_is_ended_and_the_run_exits_non_zero_with_a_note() {
                 && note["why"]
                     .as_str()
                     .is_some_and(|why| why.contains("it was killed or it failed"))),
+        "{report:#}"
+    );
+    // The note says how gdb ended: here the child killed it.
+    assert!(
+        report["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .any(|note| note["kind"] == "gdb_stopped"
+                && note["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("gdb was ended by signal 9"))),
         "{report:#}"
     );
     assert_eq!(status.code(), Some(3), "{status:?}");
