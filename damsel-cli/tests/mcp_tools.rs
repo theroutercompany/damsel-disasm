@@ -1442,6 +1442,11 @@ fn build_call_graph(dir: &Path, functions: usize, calls: usize) -> Option<PathBu
     }
     source.push_str(".globl _start\n.type _start,@function\n_start:\n\tcall f0\n\tret\n");
     source.push_str(".size _start, .-_start\n");
+    build_from_source(dir, &source)
+}
+
+/// Assemble and link `source` as a static x86_64 ELF and analyze it.
+fn build_from_source(dir: &Path, source: &str) -> Option<PathBuf> {
     let asm = dir.join("graph.s");
     std::fs::write(&asm, source).expect("write source");
     let target = dir.join("graph");
@@ -1467,6 +1472,72 @@ fn build_call_graph(dir: &Path, functions: usize, calls: usize) -> Option<PathBu
         .assert()
         .success();
     Some(dir.join("graph.damsel"))
+}
+
+/// An analyzed ELF where `callers` functions `c0`, `c1`, ... each call `f0`.
+fn build_fan_in(dir: &Path, callers: usize) -> Option<PathBuf> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let mut source = String::from(".text\n");
+    source.push_str(".globl f0\n.type f0,@function\nf0:\n\tret\n.size f0, .-f0\n");
+    for at in 0..callers {
+        source.push_str(&format!(".globl c{at}\n.type c{at},@function\nc{at}:\n"));
+        source.push_str(&format!("\tcall f0\n\tret\n.size c{at}, .-c{at}\n"));
+    }
+    source.push_str(".globl _start\n.type _start,@function\n_start:\n\tcall f0\n\tret\n");
+    source.push_str(".size _start, .-_start\n");
+    build_from_source(dir, &source)
+}
+
+/// A flat list of callers at depth 1 keeps the exact count of the rows
+/// that did not fit: the walk is not cut before the answer is.
+#[test]
+fn damsel_query_callers_of_counts_every_caller_at_depth_one() {
+    let dir = smoke_dir("query-fan-in");
+    let Some(project) = build_fan_in(&dir, 5_999) else {
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
+        return;
+    };
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let response = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": project.display().to_string(), "callers_of": "f0" }),
+    );
+    assert!(!tool_failed(&response), "{response:#}");
+    let document = structured(&response);
+    assert_eq!(document["truncated"], true);
+    let shown = document["callers"].as_array().expect("callers").len() as u64;
+    let omitted = document["omitted_rows"]["/callers"].as_u64().expect("omitted");
+    // 5,999 callers plus _start.
+    assert_eq!(shown + omitted, 6_000, "{} shown, {omitted} omitted", shown);
+}
+
+/// The fields of the path query that the CLI rejects are rejected here too,
+/// and a null caller or callee field is an absent one.
+#[test]
+fn damsel_query_path_call_takes_no_node_bound_and_null_means_absent() {
+    let dir = smoke_dir("query-path-fields");
+    let Some(project) = build_call_graph(&dir, 20, 2) else {
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
+        return;
+    };
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let path = project.display().to_string();
+    let response = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": path, "from": "f0", "to": "f1", "max_nodes": 5 }),
+    );
+    assert!(tool_failed(&response), "{response:#}");
+    for field in ["callers_of", "callees_of"] {
+        let response = session.call_tool(
+            "damsel_query",
+            serde_json::json!({ "project": path, "from": "f0", "to": "f1", field: null }),
+        );
+        assert!(!tool_failed(&response), "{field}: {response:#}");
+    }
 }
 
 /// The functions of a `tree` value, the root included.
@@ -1510,6 +1581,25 @@ fn damsel_query_tree_over_max_bytes_keeps_the_nodes_that_fit() {
         assert!(
             nodes > 10,
             "depth {depth}, max_bytes {max_bytes}: {nodes} nodes in {text}"
+        );
+        // The kept and the omitted nodes are the nodes the CLI walks for
+        // the same bound.
+        let bound = max_bytes / 24 + 1;
+        let walked = Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+            .env_remove("DAMSEL_ACTOR")
+            .args(["query", "--format", "json", "--callees-of", "f0"])
+            .arg(format!("--depth={depth}"))
+            .arg(format!("--max-nodes={bound}"))
+            .arg(&path)
+            .output()
+            .expect("run the CLI");
+        assert!(walked.status.success(), "{walked:?}");
+        let walked: Value = serde_json::from_slice(&walked.stdout).expect("CLI JSON");
+        let omitted = document["omitted_rows"]["/tree"].as_u64().expect("omitted");
+        assert_eq!(
+            nodes as u64 + omitted,
+            tree_nodes(&walked["tree"]) as u64,
+            "depth {depth}, max_bytes {max_bytes}: {text}"
         );
         let deepest = text.matches("\"depth\":").count();
         assert!(deepest > 1, "{text}");
