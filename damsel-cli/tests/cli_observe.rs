@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "support/store_gone.rs"]
+mod store_gone;
+
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One test at a time. Each test writes a program or a script and runs
@@ -869,6 +872,66 @@ mod snapshot {
             .assert()
             .code(1)
             .stderr(predicates::str::contains("error [process_not_found]"));
+    }
+
+    /// The project beside a module is taken away while `observe` waits for
+    /// its navigation index to be built: deleted, or deleted and left as an
+    /// empty `project.db` by a failed analysis. The project is reported as
+    /// one that could not be read, and no index is left in a directory
+    /// that holds no project. The order is fixed by the index's write lock.
+    #[test]
+    fn a_project_that_goes_away_while_its_index_is_built_leaves_no_index() {
+        let _alone = alone();
+        if !positions_are_readable() {
+            return;
+        }
+        for empty_store in [false, true] {
+            let state = format!("store left empty: {empty_store}");
+            let dir = work_dir("project-gone");
+            let path = dir.join("parker");
+            // A mangled name: the build asks the name display for it.
+            write_program(&path, "_Z9park_herev");
+            let parked = Parked::start(&path);
+            snapshot_when_parked(parked.pid(), &[]);
+            analyze(&path);
+            let project = dir.join("parker.damsel");
+            store_gone::make_index_stale(&project);
+
+            let lock = store_gone::hold_index_lock(&project, &dir.join("holder.damsel"));
+            let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"))
+                .args(["observe", "snapshot"])
+                .arg(parked.pid().to_string())
+                .args(["--format", "json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("run damsel-cli");
+            store_gone::wait_until_store_is_open(&project, &mut child, &state);
+            // It has the store open and waits for the index.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{state}: the command did not wait for the index"
+            );
+            store_gone::take_store_away(&project, empty_store);
+            lock.release();
+
+            let out = child.wait_with_output().expect("the snapshot");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut left: Vec<String> = std::fs::read_dir(&project)
+                .expect("project directory")
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            left.sort();
+            assert!(out.status.success(), "{state}: {text}");
+            assert!(
+                text.contains("the project could not be read"),
+                "{state}: {text}"
+            );
+            assert!(text.contains("no project database found"), "{state}: {text}");
+            let expected: &[&str] = if empty_store { &["project.db"] } else { &[] };
+            assert_eq!(left, expected, "{state}");
+        }
     }
 
     /// A path that is not UTF-8 is carried as text and opened from that

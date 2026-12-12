@@ -862,6 +862,60 @@ mod tests {
         }
     }
 
+    /// The look at a file reads a bounded amount of it: a key that is far
+    /// longer than any key of a build is not one, and the look says so
+    /// without reading it.
+    #[test]
+    fn file_kind_does_not_read_a_huge_key() {
+        use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p.damsel");
+        std::fs::create_dir(&dir).unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        let store = open_store(&dir.join("project.db"), Create::New, &meta).unwrap();
+        drop(rebuild(&store).unwrap());
+        drop(store);
+        let index = dir.join(NAV_FILE);
+        assert_eq!(file_kind(&index), NavFileKind::Index);
+
+        let huge = root.path().join("huge-key.db");
+        std::fs::copy(&index, &huge).unwrap();
+        let conn = Connection::open(&huge).unwrap();
+        conn.execute_batch(
+            "UPDATE nav_meta
+             SET value = 'nav=' || replace(hex(zeroblob(2000000)), '0', 'a')
+             WHERE key = 'key';
+             PRAGMA journal_mode = DELETE;",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(std::fs::metadata(&huge).unwrap().len() > 3_000_000);
+        assert_eq!(file_kind(&huge), NavFileKind::Other);
+    }
+
+    /// A database of another program with a `nav_meta` table and a key
+    /// that starts with `nav=` is not an index: an index has the tables
+    /// of a build too.
+    #[test]
+    fn file_kind_asks_for_the_tables_of_an_index() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lookalike.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE nav_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO nav_meta VALUES ('key', 'nav=mine');
+             CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(file_kind(&path), NavFileKind::Other);
+    }
+
     /// `swift_names` gives the rows the scan for `$s` gave, kept to those
     /// that start with `$s` or `_$s`, in its order, and reads them by the
     /// index of Swift names, not by a scan of the name table.

@@ -1577,6 +1577,68 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
+    /// `Create::Existing` takes a plain path to a regular file: a `file:`
+    /// URI, or a spelling with a trailing slash, is refused and nothing is
+    /// opened or created.
+    #[test]
+    fn opening_an_existing_store_refuses_spellings_that_are_not_plain_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let db = new_dir(root.path(), "p.damsel").join("project.db");
+        drop(open_store(&db, Create::New, &meta()).unwrap());
+        let dir = db.parent().unwrap().to_path_buf();
+        let before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let spellings = [
+            std::path::PathBuf::from(format!("file:{}", db.display())),
+            std::path::PathBuf::from(format!("file:{}?mode=ro", db.display())),
+            std::path::PathBuf::from(format!("{}/", db.display())),
+            dir.clone(),
+        ];
+        for spelling in spellings {
+            let result = open_store(&spelling, Create::Existing, &meta());
+            assert!(
+                matches!(result, Err(crate::StoreError::ProjectNotFound(_))),
+                "{}: {:?}",
+                spelling.display(),
+                result.map(|_| ())
+            );
+        }
+        let after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            {
+                let mut names = before;
+                names.sort();
+                names
+            },
+            {
+                let mut names = after;
+                names.sort();
+                names
+            }
+        );
+        // The plain path still opens.
+        drop(open_store(&db, Create::Existing, &meta()).unwrap());
+    }
+
+    /// The error for a missing store says what is missing, with the path.
+    #[test]
+    fn a_missing_store_is_reported_as_no_project_database() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let Err(crate::StoreError::ProjectNotFound(message)) =
+            open_store(&db, Create::Existing, &meta())
+        else {
+            panic!("expected ProjectNotFound");
+        };
+        assert!(message.contains("no project database found"), "{message}");
+        assert!(message.contains(&db.display().to_string()), "{message}");
+    }
+
     /// A store that is deleted while another thread opens it is never
     /// created again: an open that finds the file gone must not leave an
     /// empty `project.db` behind. Each round puts a store in place, starts
