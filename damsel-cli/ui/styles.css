@@ -2418,6 +2418,8 @@ body[data-density="compact"] #instruction-rows .label-row td {
   background: none;
   color: var(--interactive);
   font: inherit;
+  letter-spacing: normal;
+  text-transform: none;
   text-decoration: underline;
   cursor: pointer;
 }
