@@ -892,6 +892,21 @@ mod tests {
     }
 
     #[test]
+    fn reverse_that_finished_every_path_within_the_budget_is_not_cut() {
+        // 0 -> 1 -> 2: finding 0 takes 2 visits, the way down 2 more.
+        let index = graph(3, &[(0, 1), (1, 2)], &[]);
+        let whole = index.search(Ask::Reaching { target: 2 }, 5, EDGE_BUDGET);
+        assert_eq!(whole.paths.len(), 1);
+        assert_eq!(whole.visited, 4);
+        let exact = index.search(Ask::Reaching { target: 2 }, 5, whole.visited);
+        assert_eq!(exact.paths.len(), 1);
+        assert!(!exact.cut, "every path completed");
+        // One visit short, the way down is not finished.
+        let short = index.search(Ask::Reaching { target: 2 }, 5, whole.visited - 1);
+        assert!(short.cut);
+    }
+
+    #[test]
     fn reverse_with_no_caller_has_no_paths() {
         let index = graph(2, &[(0, 1)], &[]);
         let found = index.search(Ask::Reaching { target: 0 }, 5, EDGE_BUDGET);

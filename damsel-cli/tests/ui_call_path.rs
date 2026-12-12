@@ -126,13 +126,26 @@ impl UiServer {
             .expect("call-path request")
     }
 
-    /// The answer of a request that must succeed.
-    fn call_path_ok(&self, image: &str, query: &str) -> Value {
+    /// The answer of one request that must succeed, whether or not the
+    /// index of the image is built yet.
+    fn call_path_once(&self, image: &str, query: &str) -> Value {
         let response = self.call_path(image, query);
         let status = response.status();
         let text = response.text().expect("body");
         assert_eq!(status, StatusCode::OK, "call-path{query}: {text}");
         serde_json::from_str(&text).expect("json body")
+    }
+
+    /// The answer of a request that must succeed: asked again while the
+    /// index of the image is being built.
+    fn call_path_ok(&self, image: &str, query: &str) -> Value {
+        for _ in 0..5000 {
+            let answer = self.call_path_once(image, query);
+            if answer["stopped"] != "index_building" {
+                return answer;
+            }
+        }
+        panic!("the index of the image was never built: call-path{query}");
     }
 }
 
@@ -201,23 +214,49 @@ fn an_arm64_macho_has_a_path_between_two_functions_with_call_sites() {
 }
 
 #[test]
-fn any_entry_point_includes_the_exported_functions_and_names_the_origin() {
+fn any_entry_point_is_the_entry_of_an_executable_and_not_its_exports() {
     let server = UiServer::spawn();
     let image = server.open("arm64-symbolized");
-    // _exported_sum is exported: it is the nearest entry to _helper.
+    // _exported_sum is in the symbol table's exports but this is an
+    // executable: the origin is its entry point, _main.
     let answer = server.call_path_ok(&image, "?from=entry&to=0x1000004a0");
     assert_eq!(answer["from"], "entry");
     assert_eq!(paths(&answer).len(), 1);
     let path = &paths(&answer)[0];
-    assert_eq!(path["length"], 1);
-    assert_eq!(path["origin"], "export");
+    assert_eq!(path["length"], 2);
+    assert_eq!(path["origin"], "entry");
     assert_eq!(
         steps(path),
         [
+            hop("_main", Some("0x1000004dc")),
             hop("_exported_sum", Some("0x100000488")),
             hop("_helper", None)
         ]
     );
+}
+
+#[test]
+fn the_entry_as_target_is_a_path_of_no_calls_and_says_it_is_the_entry() {
+    let server = UiServer::spawn();
+    let image = server.open("arm64-symbolized");
+    let answer = server.call_path_ok(&image, "?from=entry&to=0x1000004b8");
+    assert_eq!(paths(&answer).len(), 1);
+    assert_eq!(paths(&answer)[0]["length"], 0);
+    assert_eq!(paths(&answer)[0]["origin"], "entry");
+    assert_eq!(answer["target_is"], "entry");
+    // Any other function is no entry.
+    let other = server.call_path_ok(&image, "?from=entry&to=0x1000004a0");
+    assert_eq!(other["target_is"], Value::Null);
+}
+
+#[test]
+fn reverse_to_the_entry_says_the_target_is_the_entry() {
+    let server = UiServer::spawn();
+    let image = server.open("arm64-symbolized");
+    let answer = server.call_path_ok(&image, "?to=0x1000004b8&reverse=1");
+    assert_eq!(answer["found"], false);
+    assert_eq!(answer["complete"], true);
+    assert_eq!(answer["target_is"], "entry");
 }
 
 #[test]
@@ -280,9 +319,12 @@ fn an_x86_64_elf_has_a_path_from_the_entry_to_a_leaf() {
         ]
     );
     assert_eq!(paths(&answer)[0]["origin"], "from");
-    // add_bias is a global symbol: an entry itself, so no call is needed.
+    // add_bias is a global symbol of the symbol table, not an entry: from
+    // the entry it takes the calls.
     let entry = server.call_path_ok(&image, "?from=entry&to=0x2012c0");
-    assert_eq!(paths(&entry)[0]["length"], 0);
+    assert_eq!(paths(&entry)[0]["length"], 3);
+    assert_eq!(paths(&entry)[0]["origin"], "entry");
+    assert_eq!(steps(&paths(&entry)[0])[0].0, "_start");
 }
 
 #[test]
@@ -659,9 +701,11 @@ fn max_paths_caps_the_paths_listed() {
 }
 
 #[test]
-fn entry_means_the_image_entry_and_the_exports_and_reverse_stops_at_what_nothing_calls() {
-    // 0 is the entry and calls 1; 2 calls 1 and nothing calls 2; 3 is
-    // exported, calls 1 and 4, and 4 calls 5.
+fn entry_means_the_image_entry_and_not_every_global_symbol_and_reverse_stops_at_what_nothing_calls()
+{
+    // 0 is the entry and calls 1; 2 calls 1 and nothing calls 2; 3 is a
+    // global symbol of the symbol table (no dynamic export), calls 1 and 4,
+    // and 4 calls 5.
     let calls = [vec![1], vec![], vec![1], vec![1, 4], vec![5], vec![]];
     let (bytes, at) = call_graph_elf(&calls, 0, &[3]);
     let server = UiServer::spawn();
@@ -677,8 +721,9 @@ fn entry_means_the_image_entry_and_the_exports_and_reverse_stops_at_what_nothing
             )
         })
         .collect();
-    // f2 is called by nobody and is neither the entry nor exported.
-    assert_eq!(origins, [("f0", "entry"), ("f3", "export")]);
+    // f2 and f3 are called by nobody and are not the entry; a global symbol
+    // of `.symtab` is no entry point.
+    assert_eq!(origins, [("f0", "entry")]);
     let reverse = server.call_path_ok(&image, &format!("?to={target}&reverse=1"));
     assert_eq!(reverse["from"], Value::Null);
     let origins: Vec<(&str, &str)> = paths(&reverse)
@@ -690,7 +735,7 @@ fn entry_means_the_image_entry_and_the_exports_and_reverse_stops_at_what_nothing
             )
         })
         .collect();
-    assert_eq!(origins, [("f0", "entry"), ("f2", "root"), ("f3", "export")]);
+    assert_eq!(origins, [("f0", "entry"), ("f2", "root"), ("f3", "root")]);
     // Reverse reads max_paths too.
     let one = server.call_path_ok(&image, &format!("?to={target}&reverse=1&max_paths=1"));
     assert_eq!(paths(&one).len(), 1);
@@ -786,4 +831,184 @@ fn a_dense_graph_is_cut_by_the_edge_budget_and_says_so_and_stays_fast() {
     assert_eq!(near["found"], true);
     assert_eq!(paths(&near)[0]["length"], 1);
     assert_eq!(near["complete"], true);
+}
+
+// --- Where `from=entry` starts.
+
+#[test]
+fn main_is_tried_with_the_entry_before_any_export() {
+    let server = UiServer::spawn();
+    // `main` and `exported_root` are in `.symtab` only; the entry `_start`
+    // calls nothing direct. sqrt@plt is reached by main -> exported_root.
+    let image = server.open("elf-x86_64-dynamic");
+    let answer = server.call_path_ok(&image, "?from=entry&to=0x1070");
+    assert_eq!(paths(&answer).len(), 1);
+    let path = &paths(&answer)[0];
+    assert_eq!(path["origin"], "main");
+    assert_eq!(path["length"], 2);
+    assert_eq!(
+        steps(path).into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        ["main", "exported_root", "sqrt@plt"]
+    );
+}
+
+#[test]
+fn the_dynamic_exports_are_tried_only_when_the_entry_and_main_reach_nothing() {
+    let server = UiServer::spawn();
+    // A shared object: no entry; `main` is in `.dynsym` too, and calls
+    // only the stubs of exported_root and printf. sqrt is reached from
+    // exported_root, an export.
+    let image = server.open("elf-x86_64-shared");
+    let answer = server.call_path_ok(&image, "?from=entry&to=0x1090");
+    assert_eq!(paths(&answer).len(), 1);
+    let path = &paths(&answer)[0];
+    assert_eq!(path["origin"], "export");
+    assert_eq!(path["length"], 1);
+    assert_eq!(
+        steps(path).into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        ["exported_root", "sqrt@plt"]
+    );
+}
+
+#[test]
+fn a_target_that_is_itself_exported_has_no_path_of_no_calls_and_says_so() {
+    let server = UiServer::spawn();
+    let image = server.open("elf-x86_64-shared");
+    let forward = server.call_path_ok(&image, "?from=entry&to=0x1159");
+    assert_eq!(forward["found"], false);
+    assert!(paths(&forward).is_empty());
+    assert_eq!(forward["complete"], true);
+    assert_eq!(forward["target_is"], "export");
+    let reverse = server.call_path_ok(&image, "?to=0x1159&reverse=1");
+    assert_eq!(reverse["found"], false);
+    assert_eq!(reverse["target_is"], "export");
+}
+
+#[test]
+fn a_stub_is_named_by_its_import() {
+    let server = UiServer::spawn();
+    let image = server.open("arm64-symbolized");
+    let answer = server.call_path_ok(&image, "?from=0x1000004b8&to=0x1000004f4");
+    assert_eq!(paths(&answer)[0]["steps"][1]["name"], "_puts");
+    let plt = server.open("elf-plt-x86_64");
+    let answer = server.call_path_ok(&plt, "?from=0x1460&to=0x1490");
+    let name = paths(&answer)[0]["steps"][2]["name"]
+        .as_str()
+        .expect("a name")
+        .to_string();
+    assert!(name.ends_with("@plt"), "{name}");
+}
+
+// --- More shortest paths than are listed.
+
+#[test]
+fn more_says_that_there_are_more_shortest_paths_than_listed() {
+    let (bytes, at) = call_graph_elf(&diamond(), 0, &[]);
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "diamond-more", &bytes);
+    let to = address(at[4]);
+    let from = address(at[0]);
+    let one = server.call_path_ok(&image, &format!("?from={from}&to={to}&max_paths=1"));
+    assert_eq!(paths(&one).len(), 1);
+    assert_eq!(one["more"], true);
+    let all = server.call_path_ok(&image, &format!("?from={from}&to={to}&max_paths=2"));
+    assert_eq!(paths(&all).len(), 2);
+    assert_eq!(all["more"], false);
+    // Three functions nothing calls reach f3.
+    let (bytes, at) = call_graph_elf(&[vec![3], vec![3], vec![3], vec![]], 0, &[]);
+    let (image, _file) = open_crafted(&server, "roots-more", &bytes);
+    let to = address(at[3]);
+    let some = server.call_path_ok(&image, &format!("?to={to}&reverse=1&max_paths=2"));
+    assert_eq!(paths(&some).len(), 2);
+    assert_eq!(some["more"], true);
+    let every = server.call_path_ok(&image, &format!("?to={to}&reverse=1&max_paths=3"));
+    assert_eq!(paths(&every).len(), 3);
+    assert_eq!(every["more"], false);
+    assert_eq!(every["complete"], true);
+}
+
+// --- The index is built in steps.
+
+/// `f0` calls `f1` `count` times; `f1` calls `f2`; `f2` calls nothing: a
+/// crafted image of `5 * count` bytes of code.
+fn long_call_image(count: usize) -> (Vec<u8>, Vec<u64>) {
+    call_graph_elf(&[vec![1; count], vec![2], vec![]], 0, &[])
+}
+
+#[test]
+fn a_large_image_is_indexed_over_several_requests_and_then_searched() {
+    let (bytes, at) = long_call_image(1_000_000);
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "steps", &bytes);
+    let query = format!("?from={}&to={}", address(at[0]), address(at[2]));
+    let mut steps_taken = 0;
+    let mut last_decoded = 0;
+    let answer = loop {
+        let began = Instant::now();
+        let answer = server.call_path_once(&image, &query);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "one request took {:?}",
+            began.elapsed()
+        );
+        if answer["index"]["complete"] == true {
+            break answer;
+        }
+        assert_eq!(answer["stopped"], "index_building", "{answer}");
+        assert_eq!(answer["found"], false);
+        assert_eq!(answer["complete"], false);
+        assert!(paths(&answer).is_empty());
+        let decoded = answer["index"]["decoded"].as_u64().expect("decoded");
+        assert!(decoded > last_decoded, "no progress: {answer}");
+        last_decoded = decoded;
+        let total = answer["index"]["total"].as_u64().expect("total");
+        let done = answer["index"]["done"].as_u64().expect("done");
+        assert!(total >= 5_000_000 && done <= total, "{answer}");
+        steps_taken += 1;
+        assert!(steps_taken < 2000, "the index never completed");
+    };
+    assert!(steps_taken >= 2, "built in {steps_taken} steps");
+    // The search is the one a whole build would make.
+    assert_eq!(answer["found"], true);
+    assert_eq!(answer["complete"], true);
+    assert_eq!(answer["index"]["functions"], 3);
+    assert_eq!(answer["index"]["edges"], 2);
+    assert!(answer["index"]["decoded"].as_u64().expect("decoded") >= 1_000_002);
+    let path = &paths(&answer)[0];
+    assert_eq!(
+        steps(path),
+        [
+            hop("f0", Some(&address(at[0]))),
+            hop("f1", Some(&address(at[1]))),
+            hop("f2", None)
+        ]
+    );
+}
+
+#[test]
+fn other_routes_answer_while_the_index_is_being_built() {
+    let (bytes, at) = long_call_image(1_000_000);
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "frozen", &bytes);
+    let query = format!("?from={}&to={}", address(at[0]), address(at[2]));
+    let client = server.client();
+    let url = server.url(&format!("/api/images/{image}/call-path{query}"));
+    let asking = thread::spawn(move || client.get(url).send().expect("first request").status());
+    // The first request is on its way; the server is not held by it.
+    thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    let response = server
+        .client()
+        .get(server.url(&format!("/api/images/{image}/sections")))
+        .send()
+        .expect("sections request");
+    let waited = began.elapsed();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        waited < Duration::from_millis(600),
+        "the sections route waited {waited:?} for the index"
+    );
+    assert_eq!(asking.join().expect("first request"), StatusCode::OK);
+    let answer = server.call_path_ok(&image, &query);
+    assert_eq!(answer["found"], true);
 }

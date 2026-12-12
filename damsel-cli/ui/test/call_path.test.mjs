@@ -65,8 +65,9 @@ test("call_path_answer_is_checked_and_addresses_are_normal", async () => {
   for (const bad of [null, "x", 3, {}, { paths: {} }, answer([good], { found: "yes" })]) {
     assert.equal(callPathAnswer(bad), null, JSON.stringify(bad));
   }
-  // A bad path is dropped; the others are kept. A hop needs an address, a
-  // name that is text or null, and a site on every step but the last.
+  // A bad path makes the whole answer a malformed one (it is no "No path"):
+  // a hop needs an address, a name that is text or null, and a site on
+  // every step but the last.
   for (const badPath of [
     null,
     { length: 0, origin: "from", steps: [] },
@@ -75,8 +76,7 @@ test("call_path_answer_is_checked_and_addresses_are_normal", async () => {
     path([step("0x1", 7, "0x1"), step("0x2", "b", null)]),
     path([step("0x1", "a", "0x1"), step("0x2", "b", "0x3")]),
   ]) {
-    const some = callPathAnswer(answer([good, badPath]));
-    assert.equal(some.paths.length, 1, JSON.stringify(badPath));
+    assert.equal(callPathAnswer(answer([good, badPath])), null, JSON.stringify(badPath));
   }
   // A cut search is kept as cut.
   const cut = callPathAnswer(answer([], { complete: false, stopped: "budget" }));
@@ -144,4 +144,148 @@ test("the_call_path_command_is_on_p_and_needs_an_image", async () => {
     SHORTCUTS.filter((entry) => entry.match.length === 1 && entry.match[0].key === "p").length,
     1,
   );
+});
+
+const building = (extra = {}, indexExtra = {}) =>
+  answer([], {
+    found: false,
+    complete: false,
+    stopped: "index_building",
+    index: { functions: 0, edges: 10, decoded: 400000, complete: false, done: 2000000, total: 8000000, ...indexExtra },
+    ...extra,
+  });
+
+test("call_path_answer_keeps_the_building_progress_the_more_flag_and_what_the_target_is", async () => {
+  const { callPathAnswer } = await loadApp();
+  const kept = callPathAnswer(building());
+  assert.equal(kept.stopped, "index_building");
+  assert.equal(kept.complete, false);
+  assert.equal(kept.index.complete, false);
+  assert.equal(kept.index.done, 2000000);
+  assert.equal(kept.index.total, 8000000);
+  assert.equal(kept.index.decoded, 400000);
+  const one = path([step("0x1", "a", "0x5"), step("0x2", "b", null)]);
+  const more = callPathAnswer(answer([one], { more: true, target_is: "export" }));
+  assert.equal(more.more, true);
+  assert.equal(more.targetIs, "export");
+  const plain = callPathAnswer(answer([one]));
+  assert.equal(plain.more, false);
+  assert.equal(plain.targetIs, null);
+  assert.equal(callPathAnswer(answer([one], { target_is: "weird" })).targetIs, null);
+  // Origins the route names: main and init are known ones.
+  const origins = ["entry", "main", "init", "export", "root"].map(
+    (origin) => callPathAnswer(answer([path([step("0x1", "a", "0x5"), step("0x2", "b", null)], origin)])).paths[0].origin,
+  );
+  assert.deepEqual(origins, ["entry", "main", "init", "export", "root"]);
+});
+
+test("call_path_answer_shows_no_more_paths_than_were_asked_for", async () => {
+  const { callPathAnswer } = await loadApp();
+  const many = Array.from({ length: 7 }, (_, at) =>
+    path([step("0x1", "a", "0x5"), step(`0x${(at + 2).toString(16)}`, "b", null)]),
+  );
+  assert.equal(callPathAnswer(answer(many), 5).paths.length, 5);
+  assert.equal(callPathAnswer(answer(many.slice(0, 3)), 5).paths.length, 3);
+  // The path count of an answer cut that way is more than was shown.
+  assert.equal(callPathAnswer(answer(many), 5).more, true);
+});
+
+test("call_path_goes_on_by_itself_while_the_index_is_built_and_its_request_is_current", async () => {
+  const { callPathContinues, callPathAnswer } = await loadApp();
+  assert.equal(typeof callPathContinues, "function", "the page decides to ask again");
+  const now = { ticket: 4, current: 4, image: "7", shown: "7", stalls: 0 };
+  assert.equal(callPathContinues(callPathAnswer(building()), now), true);
+  // A search made from a complete index does not ask again, cut or not.
+  assert.equal(callPathContinues(callPathAnswer(answer([])), now), false);
+  assert.equal(
+    callPathContinues(callPathAnswer(answer([], { complete: false, stopped: "budget" })), now),
+    false,
+  );
+  assert.equal(
+    callPathContinues(callPathAnswer(answer([], { complete: false, stopped: "index_budget" })), now),
+    false,
+  );
+  // Another request, Esc, a close or another file made the ticket old.
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, current: 5 }), false);
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, shown: "8" }), false);
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, shown: null }), false);
+  // No answer, nothing to go on from.
+  assert.equal(callPathContinues(null, now), false);
+  // A server that does not move gives up after a few answers without progress.
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, stalls: 2 }), true);
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, stalls: 3 }), false);
+});
+
+test("call_path_progress_is_text_apart_from_the_live_status", async () => {
+  const { callPathAnswer, callPathProgressText, callPathSearching } = await loadApp();
+  assert.equal(typeof callPathProgressText, "function");
+  assert.equal(typeof callPathSearching, "function");
+  assert.equal(callPathProgressText(callPathAnswer(building())), "Indexing the code: 25% (1.9 MiB of 7.6 MiB).");
+  assert.equal(
+    callPathProgressText(callPathAnswer(building({}, { done: 4000000 }))),
+    "Indexing the code: 50% (3.8 MiB of 7.6 MiB).",
+  );
+  assert.equal(callPathProgressText(callPathAnswer(building({}, { total: null, done: null }))), "Indexing the code\u2026");
+  assert.equal(callPathProgressText(null), "");
+  // The live line is the same at every request.
+  assert.equal(callPathSearching(), callPathSearching(callPathAnswer(building())));
+  assert.match(callPathSearching(), /Looking for/);
+});
+
+test("call_path_status_words_the_index_budget_more_and_what_the_target_is", async () => {
+  const { callPathAnswer, callPathStatusText } = await loadApp();
+  const one = path([step("0x1", "a", "0x5"), step("0x2", "b", null)]);
+  const other = path([step("0x1", "a", "0x7"), step("0x3", "c", null)]);
+  assert.match(
+    callPathStatusText(callPathAnswer(answer([one, other], { more: true }), 2)),
+    /2 of 2\+ shortest paths/,
+  );
+  assert.match(
+    callPathStatusText(callPathAnswer(answer([one, other], { more: true, reverse: true }), 2)),
+    /2 of 2\+ origins/,
+  );
+  assert.doesNotMatch(callPathStatusText(callPathAnswer(answer([one, other]))), /of 2\+/);
+  // The code beyond the budget was not decoded.
+  assert.match(
+    callPathStatusText(callPathAnswer(answer([], { complete: false, stopped: "index_budget" }))),
+    /only in part/,
+  );
+  // A target that is itself an entry is not "nothing reaches".
+  const itself = callPathAnswer(answer([], { found: false, target_is: "export", reverse: true }));
+  assert.match(callPathStatusText(itself), /itself (an )?(entry|exported)/i);
+  assert.doesNotMatch(callPathStatusText(itself), /Nothing reaches/);
+  const forward = callPathAnswer(answer([], { found: false, target_is: "entry" }));
+  assert.match(callPathStatusText(forward), /itself (an )?(entry|exported)/i);
+  assert.doesNotMatch(callPathStatusText(forward), /No path of direct calls/);
+});
+
+test("clearing_the_to_field_restores_the_function_under_the_cursor", async () => {
+  const { callPathTargetTyped } = await loadApp();
+  assert.equal(typeof callPathTargetTyped, "function");
+  const offered = { address: "0x1000", label: "_main" };
+  // Typed text that is not the offer is the reader's target.
+  assert.equal(callPathTargetTyped("_helper", offered), true);
+  assert.equal(callPathTargetTyped("0x1004", null), true);
+  // An empty field gives the default target back, and so does the offer.
+  assert.equal(callPathTargetTyped("", offered), false);
+  assert.equal(callPathTargetTyped("   ", offered), false);
+  assert.equal(callPathTargetTyped("_main", offered), false);
+});
+
+test("the_origin_of_a_path_is_named_for_every_kind", async () => {
+  const { callPathOriginText } = await loadApp();
+  assert.equal(typeof callPathOriginText, "function");
+  assert.match(callPathOriginText("entry"), /entry point/);
+  assert.match(callPathOriginText("main"), /main/);
+  assert.match(callPathOriginText("init"), /constructor|initializer/i);
+  assert.match(callPathOriginText("export"), /export/);
+  assert.match(callPathOriginText("root"), /nothing calls/);
+  assert.equal(callPathOriginText("from"), "");
+});
+
+test("the_hint_says_a_linear_sweep_may_read_data_in_code_as_calls", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const page = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  const hint = page.match(/id="call-path-hint">([^]*?)<\/p>/)?.[1] ?? "";
+  assert.match(hint, /data in code|data inside code|data in the code/i);
 });
