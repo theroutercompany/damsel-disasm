@@ -22,6 +22,7 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 
 #[cfg(test)]
 mod annotation_index_tests;
+mod annotations_list;
 mod coverage;
 mod exports;
 mod find_bytes;
@@ -820,6 +821,10 @@ async fn run_async(
         .route(
             "/api/projects/{project_id}/cfg/{function}",
             get(project_cfg),
+        )
+        .route(
+            "/api/images/{image_id}/annotations",
+            get(annotations_list::image_annotations),
         )
         .route("/api/images/{image_id}/hex", get(image_hex))
         .route(

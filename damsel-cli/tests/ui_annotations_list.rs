@@ -344,7 +344,10 @@ fn filters_by_text_function_name_symbol_name_and_kind() {
     let found = |query: &str| rows(&list(&server, &image, query));
 
     // The text of a note, in any case.
-    assert_eq!(found("?q=TIDY"), [row("0x1000004a0", "rename", "tidy")]);
+    assert_eq!(
+        found("?q=HELPER%20C"),
+        [row("0x1000004a0", "comment", "helper c")]
+    );
     assert_eq!(
         found("?q=%7C%20first"),
         [row("0x1000004b8", "comment", "parses args | first")]
@@ -359,7 +362,9 @@ fn filters_by_text_function_name_symbol_name_and_kind() {
     assert_eq!(found("?q=entry"), of_main);
     // The name the symbol table gave it.
     assert_eq!(found("?q=_main"), of_main);
+    // `_helper` was renamed "tidy": its notes match either name.
     assert_eq!(found("?q=_HELPER").len(), 2);
+    assert_eq!(found("?q=TIDY"), found("?q=_helper"));
     // The address.
     assert_eq!(
         found("?q=0x1000004c0"),
