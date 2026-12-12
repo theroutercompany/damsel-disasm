@@ -790,46 +790,45 @@ def finish_shmat(pending, result, inferior, thread):
     return hit
 
 
+MAX_SNAPSHOT = 4096
+
+
 def attachment_parts(lines, address):
-    """The mappings that a `shmdt` of `address` ends: the one that starts
-    there and, when it is a SysV segment, the ones that continue it (an
-    attachment that `mprotect` split is several mappings)."""
+    """What a `shmdt` of `address` may end, as (start, end, inode) tuples:
+    the mapping that starts there and, when it is a SysV segment, every
+    mapping of the same segment (an attachment that `mprotect` split is
+    several mappings, and the kernel decides which of them go). At most
+    MAX_SNAPSHOT."""
     first = None
-    for at, line in enumerate(lines):
+    for line in lines:
         if line[0] == address:
-            first = at
+            first = line
             break
     if first is None:
         return []
-    line = lines[first]
-    parts = [line]
-    if line[4] and line[5].startswith("/SYSV"):
-        for nxt in lines[first + 1 :]:
-            last = parts[-1]
-            if (
-                nxt[0] != last[1]
-                or nxt[4] != line[4]
-                or nxt[5] != line[5]
-                or nxt[3] != nxt[0] - address + line[3]
-            ):
+    parts = [(first[0], first[1], first[4])]
+    if first[4] and first[5].startswith("/SYSV"):
+        for line in lines:
+            if len(parts) >= MAX_SNAPSHOT:
                 break
-            parts.append(nxt)
-    return [(part[0], part[1], part[4]) for part in parts]
+            if line[4] == first[4] and line[5] == first[5] and line[0] != address:
+                parts.append((line[0], line[1], line[4]))
+    return parts
 
 
 def finish_shmdt(pending, inferior):
     """A `shmdt` returned: what was known of the memory it ended as
     writable is gone (the segment itself keeps its bytes, and stays in the
     set of written segments). The call succeeds for any mapping that
-    starts at its address, so each mapping that it was to end is looked
-    at again: one that is still there, as it was, was not detached."""
+    starts at its address, so each mapping that it may have ended is
+    looked at again: one that is still there, as it was, was not detached."""
     lines = shm_maps(inferior.pid)
     if lines is None:
         return
-    for start, end, inode in pending["parts"]:
-        now = mapping_at(lines, start)
-        if now is None or (now[0], now[1], now[4]) != (start, end, inode):
-            forget_writable(inferior.pid, start, end - start)
+    now = {(line[0], line[1], line[4]) for line in lines}
+    for part in pending["parts"]:
+        if part not in now:
+            forget_writable(inferior.pid, part[0], part[1] - part[0])
 
 
 def check_shared_executable(syscall, low, high, inferior, thread):
