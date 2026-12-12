@@ -31,8 +31,8 @@ pub use diff::{
 };
 pub use emulate::{EmulationOutcome, Emulator, Memory};
 pub use ir::{
-    IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
-    IrValue, MemAccess, lift_arm64, lift_x86_64,
+    CallOrigin, IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement,
+    IrTerminator, IrValue, MemAccess, lift_arm64, lift_x86_64,
 };
 pub use prototypes::is_noreturn_function;
 pub use pseudodiff::{PseudocodeDiff, PseudocodeDiffLine, diff_lines, diff_pseudocode};

@@ -10,6 +10,22 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Decompiler: a direct call prints its arguments. The integer argument
+  registers (arm64 `x0`-`x7`, System V x86_64 `rdi`, `rsi`, `rdx`, `rcx`,
+  `r8`, `r9`) written in the same block since the previous call give the
+  arguments, in order up to the first register not written, marked
+  `/* inferred: N args */`; a constant shows as the constant and any other
+  value as the register. An import with a prototype in the new table of
+  about 60 libc, libSystem and Objective-C runtime functions (`printf`,
+  `puts`, `malloc`, `memcpy`, `strlen`, `fopen`, `objc_retain`,
+  `pthread_create`, ...; matched by exact C name, imports only) shows
+  exactly its fixed arity. A variadic call shows its fixed arguments and the
+  extra registers it sets (`/* + N variadic inferred */`); on Apple arm64
+  variadic arguments are on the stack, so the call shows the fixed ones and
+  `/* + variadic on stack */`. Registers written in another block, or above
+  a point where the code can be entered, are not used. Floating-point and
+  stack arguments are not shown. `IrCallTarget::Named` gains `origin`
+  (symbol, Mach-O import, ELF import; stored IR without it reads as symbol).
 - ELF: the PLT entries of a linked x86_64 or aarch64 image are named from
   their imports. Each entry (`.plt`, `.plt.sec`, `.plt.got`) is matched to
   the dynamic relocation (`JUMP_SLOT`, `GLOB_DAT`) of the GOT slot its code
