@@ -123,6 +123,18 @@ public struct ContentView: View {
                 selectInstruction: selectInstruction
             )
         }
+        .sheet(
+            isPresented: Binding(
+                get: { store.listingExport != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        store.closeListingExport()
+                    }
+                }
+            )
+        ) {
+            ListingExportSheet(store: store)
+        }
         .onAppear {
             Task { await store.bootstrap() }
         }
@@ -278,6 +290,11 @@ public struct ContentView: View {
             Task { await store.selectFunction(.next) }
         case .previousFunction:
             Task { await store.selectFunction(.previous) }
+        case .exportFunctionListing:
+            // The palette sheet closes first, then the export sheet opens.
+            DispatchQueue.main.async {
+                Task { await store.exportFunctionListing() }
+            }
         case .nextUnexploredRange:
             Task { await store.stepUnexploredRange(forward: true) }
         case .previousUnexploredRange:
