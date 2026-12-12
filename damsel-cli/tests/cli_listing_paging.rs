@@ -1490,6 +1490,30 @@ fn listings_do_not_wait_behind_a_locked_index() {
     }
 }
 
+/// A listing that starts while another process builds the index waits
+/// for that build and answers from the index, the same as from the facts:
+/// a build beside a reader is ordinary, not an error.
+#[test]
+fn a_listing_waits_for_another_build_and_answers() {
+    let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
+    for (listing, want) in four_listings().iter().zip(&expected) {
+        remove_index(&project_dir);
+        // Another process starts a build: it holds a new index file.
+        let builder = rusqlite::Connection::open(project_dir.join("nav.db")).unwrap();
+        builder
+            .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE building (a);")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            drop(builder);
+        });
+        let out = run_limited(&target, None, listing, LOCK_LIMIT).unwrap_or_else(|m| panic!("{m}"));
+        release.join().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{listing:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), text(&want.stdout), "{listing:?}");
+    }
+}
+
 /// In `require` the same held index is an error, reported at once as
 /// `store_error`, with nothing on stdout.
 #[test]
