@@ -63,6 +63,13 @@ Fixture inventory (checked in under `fixtures/bin`):
   three. The names fold to one name but are three imports of one library.
   Classic binds (with `-undefined dynamic_lookup` for `dyld_stub_binder`) and
   chained fixups.
+- `same-lib-fold-flat-classic`, `same-lib-fold-flat-chained`: the same
+  executable object linked `-flat_namespace -undefined suppress`, with no
+  library, so the three names are flat-lookup imports. Classic binds and
+  chained fixups.
+- `dynamic-lookup-fold-classic`, `dynamic-lookup-fold-chained`: arm64
+  executables that call `_F9` and `__f9`, both looked up dynamically
+  (`-undefined dynamic_lookup`). Classic binds and chained fixups.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -100,7 +107,11 @@ Sources:
   `src/many-libs-fold.c` builds `classic-many-libs-fold` the same way.
   `src/same-lib-fold-lib.c` builds `libslf.dylib` (`-dylib -install_name
   @rpath/libslf.dylib`) and `src/same-lib-fold.c` the two `same-lib-fold-*`
-  executables against it (`-no_fixup_chains` / `-fixup_chains`).
+  executables against it (`-no_fixup_chains` / `-fixup_chains`). The two
+  `same-lib-fold-flat-*` executables link `same-lib-fold.c` alone with
+  `-flat_namespace -undefined suppress`, and `src/dynamic-lookup-fold.c`
+  builds the two `dynamic-lookup-fold-*` executables with
+  `-undefined dynamic_lookup` (`-no_fixup_chains` / `-fixup_chains`).
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
