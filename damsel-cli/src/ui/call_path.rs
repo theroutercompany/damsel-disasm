@@ -155,6 +155,8 @@ pub(super) struct CallIndex {
     done: u64,
     total: u64,
     complete: bool,
+    /// What was made of the unwind table of the image.
+    unwind: Unwind,
 }
 
 /// A direct call as the decoder shows it: its target.
@@ -261,25 +263,114 @@ fn constructors(image: &ServedImage) -> Vec<u64> {
         .collect()
 }
 
+/// What was made of the unwind table of an image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Unwind {
+    /// The image has none (or is not an ELF).
+    #[default]
+    None,
+    /// Every FDE was read.
+    Read,
+    /// Only the first [`UNWIND_MAX_FDES`] FDEs were read.
+    Partial,
+    /// The table was not read: a CIE is far longer than a real one, or the
+    /// work the parser would do on it is beyond [`UNWIND_BUDGET`].
+    Skipped,
+}
+
+impl Unwind {
+    fn name(self) -> &'static str {
+        match self {
+            Unwind::None => "none",
+            Unwind::Read => "read",
+            Unwind::Partial => "partial",
+            Unwind::Skipped => "skipped",
+        }
+    }
+}
+
+/// The longest CIE read: real ones are tens of bytes. The parser reads the
+/// CIE of each FDE again, so a long one makes the work its size times the
+/// number of FDEs.
+const UNWIND_MAX_CIE: usize = 1024;
+/// The most FDEs read.
+const UNWIND_MAX_FDES: usize = 1 << 21;
+/// The most work the parser may be given, as FDEs times the longest CIE.
+const UNWIND_BUDGET: u64 = 1 << 26;
+
+/// How much of `.eh_frame` is safe to give the parser, from a walk over its
+/// record headers (the walk reads no CIE body): the length to give, or
+/// `None` when a CIE is too long or the work too large. The second is
+/// whether the table was cut at [`UNWIND_MAX_FDES`] FDEs.
+fn safe_unwind_prefix(data: &[u8]) -> Option<(usize, bool)> {
+    let mut offset = 0usize;
+    let mut longest = 0usize;
+    let mut fdes = 0usize;
+    while offset + 8 <= data.len() {
+        let word = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes"));
+        let (header, length) = match word {
+            0 => break,
+            0xffff_ffff => {
+                let Some(extended) = data.get(offset + 4..offset + 12) else {
+                    break;
+                };
+                let length = u64::from_le_bytes(extended.try_into().expect("8 bytes"));
+                (12, usize::try_from(length).ok()?)
+            }
+            word => (4, word as usize),
+        };
+        let end = offset.checked_add(header)?.checked_add(length)?;
+        if end > data.len() || length < 4 {
+            break;
+        }
+        let id = u32::from_le_bytes(
+            data.get(offset + header..offset + header + 4)?
+                .try_into()
+                .expect("4 bytes"),
+        );
+        if id == 0 {
+            longest = longest.max(length);
+            if longest > UNWIND_MAX_CIE {
+                return None;
+            }
+        } else {
+            if fdes == UNWIND_MAX_FDES {
+                return Some((offset, true));
+            }
+            fdes += 1;
+        }
+        offset = end;
+    }
+    let work = fdes as u64 * longest.max(1) as u64;
+    (work <= UNWIND_BUDGET).then_some((offset.min(data.len()), false))
+}
+
 /// The function starts that an ELF's `.eh_frame` lists (one FDE for each
 /// function that unwinds): the starts of the functions a stripped image has
 /// no symbol for, which would else be read as part of the function below.
-fn unwind_starts(image: &ServedImage) -> Vec<u64> {
+/// A table that would take the parser long (a CIE far longer than real ones,
+/// read again for each FDE) is not read, and the answer says so.
+fn unwind_starts(image: &ServedImage) -> (Vec<u64>, Unwind) {
     let ServedImage::Elf(elf) = image else {
-        return Vec::new();
+        return (Vec::new(), Unwind::None);
     };
     let Some(section) = elf
         .sections
         .iter()
         .find(|section| section.allocated && section.name == ".eh_frame")
     else {
-        return Vec::new();
+        return (Vec::new(), Unwind::None);
     };
     let size = usize::try_from(section.size).unwrap_or(0).min(1 << 28);
-    damsel_elf::parse_eh_frame(image.bytes_at(section.address, size), section.address)
+    let data = image.bytes_at(section.address, size);
+    let Some((length, cut)) = safe_unwind_prefix(data) else {
+        return (Vec::new(), Unwind::Skipped);
+    };
+    let starts = damsel_elf::parse_eh_frame(&data[..length], section.address)
         .into_iter()
         .map(|fde| fde.start)
-        .collect()
+        .collect();
+    (starts, if cut { Unwind::Partial } else { Unwind::Read })
 }
 
 /// The address of `main`, where the image has a function of that name.
@@ -476,7 +567,8 @@ impl IndexBuilder {
         let main = main_of(image);
         let initializers = constructors(image);
         let exports = dynamic_exports(image);
-        let unwinds = unwind_starts(image);
+        let (unwinds, unwind) = unwind_starts(image);
+        index.unwind = unwind;
         let mut nodes: Vec<u64> = image
             .function_starts()
             .into_iter()
@@ -1123,6 +1215,7 @@ fn answer(
             "complete": index.complete,
             "done": index.done,
             "total": index.total,
+            "unwind": index.unwind.name(),
         },
         "indirect_calls": "not_followed",
     })
@@ -1649,6 +1742,36 @@ mod tests {
         assert!(index.nodes.contains(&0x40_0100), "{:x?}", index.nodes);
         assert!(index.nodes.contains(&0x40_010a), "{:x?}", index.nodes);
         assert_eq!(index.edges(), 1);
+        assert_eq!(index.unwind, Unwind::Skipped);
+    }
+
+    #[test]
+    fn a_real_unwind_table_is_read_and_a_cut_one_says_so() {
+        let image = fixture("elf-x86_64-dynamic-stripped");
+        let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
+        assert_eq!(index.unwind, Unwind::Read);
+        assert_eq!(index.unwind.name(), "read");
+        // Short CIEs and a few FDEs are read whole.
+        let image = crafted_unwind_image(24, 24 + 16 * 8);
+        let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
+        assert_eq!(index.unwind, Unwind::Read);
+        assert!(index.nodes.contains(&0x40_0100));
+    }
+
+    #[test]
+    fn the_unwind_walk_bounds_cies_and_fdes() {
+        let cie = |size: usize| {
+            let mut bytes = vec![0u8; size];
+            bytes[0..4].copy_from_slice(&((size - 4) as u32).to_le_bytes());
+            bytes
+        };
+        assert_eq!(safe_unwind_prefix(&cie(24)), Some((24, false)));
+        assert_eq!(safe_unwind_prefix(&cie(UNWIND_MAX_CIE + 8)), None);
+        // An extended length is walked too.
+        let mut long = vec![0u8; 24];
+        long[0..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        long[4..12].copy_from_slice(&((1u64 << 40) + 8).to_le_bytes());
+        assert_eq!(safe_unwind_prefix(&long), Some((0, false)));
     }
 
     #[test]
