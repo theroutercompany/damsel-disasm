@@ -307,3 +307,84 @@ fn aarch64_pac_plt_entry_carries_the_import_name() {
     let image = load_bytes(Some("pac".to_string()), bytes).unwrap();
     assert_eq!(image.target_names().name_at(0x104d0), Some("printf"));
 }
+
+/// `elf-plt-x86_64` with its first three relocations turned into
+/// `IRELATIVE` records (an ifunc called inside its own image has a PLT
+/// entry bound by one, and no symbol name), and the `.text` header
+/// renamed `.plt` over 128 bytes so that it is scanned first: the
+/// entries of ifuncs and other code that comes first in the section
+/// order use up budget. `exit` keeps its name.
+fn ifunc_heavy_plt() -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-x86_64")).unwrap();
+    for record in 0..3 {
+        let at = 0x348 + record * 24;
+        bytes[at + 8..at + 16].copy_from_slice(&37u64.to_le_bytes()); // R_X86_64_IRELATIVE, no symbol
+    }
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    let plt = shoff + 10 * 64;
+    let text = shoff + 9 * 64;
+    let name = bytes[plt..plt + 4].to_vec();
+    bytes[text..text + 4].copy_from_slice(&name);
+    bytes[text + 32..text + 40].copy_from_slice(&0x80u64.to_le_bytes());
+    bytes
+}
+
+/// The scan budget counts every relocation that can have a PLT entry,
+/// `IRELATIVE` ones too: their entries come first in a GNU ld `.plt` and
+/// must not cut the named entries that follow.
+#[test]
+fn ifunc_entries_do_not_use_up_the_budget_of_named_ones() {
+    let image = load_bytes(Some("ifunc".to_string()), ifunc_heavy_plt()).unwrap();
+    assert_eq!(image.relocations.iter().filter(|r| r.kind == "irelative").count(), 3);
+    let names = image.target_names();
+    assert_eq!(names.name_at(0x1490), None);
+    assert_eq!(names.name_at(0x14c0), Some("exit"));
+}
+
+/// An aarch64 PLT entry (`adrp x16; ldr x17; add x16; br x17`) whose
+/// `adrp` and `ldr` fall on either side of a 4 KiB boundary (as 24-byte
+/// BTI/PAC entries do at every few hundredth entry) is named.
+#[test]
+fn an_aarch64_entry_across_a_step_boundary_carries_the_name() {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-aarch64")).unwrap();
+    // Map file offset 0x1000 at vaddr 0x11000: extend the text segment
+    // (vaddr 0x10434, offset 0x434) over zeros up to 0x1100.
+    let phoff = u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[0x38..0x3a].try_into().unwrap()) as usize;
+    let text = (0..phnum)
+        .map(|i| phoff + i * 56)
+        .find(|p| {
+            bytes[*p..*p + 4] == 1u32.to_le_bytes()
+                && u64::from_le_bytes(bytes[p + 16..p + 24].try_into().unwrap()) == 0x10434
+        })
+        .expect("text segment");
+    let span = (0x1100u64 - 0x434).to_le_bytes();
+    bytes[text + 32..text + 40].copy_from_slice(&span);
+    bytes[text + 40..text + 48].copy_from_slice(&span);
+    bytes.resize(0x1100, 0);
+    // The entry of printf (GOT slot 0x305f8) at 0x10ffc.
+    let (page, offset) = (0x30000u64, 0x5f8u64);
+    let entry = 0x10ffcu64;
+    let pages = ((page - (entry & !0xfff)) >> 12) as u32;
+    let adrp = 0x9000_0010 | ((pages & 3) << 29) | ((pages >> 2) << 5);
+    let ldr = 0xf940_0211 | (((offset / 8) as u32) << 10);
+    let add = 0x9100_0210 | ((offset as u32) << 10);
+    let br = 0xd61f_0220u32;
+    for (i, word) in [adrp, ldr, add, br].into_iter().enumerate() {
+        let at = 0xffc + i * 4;
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    // A second `.plt` header over those 16 bytes: `.text` renamed.
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    let plt = shoff + 10 * 64;
+    let text_header = shoff + 9 * 64;
+    let name = bytes[plt..plt + 4].to_vec();
+    bytes[text_header..text_header + 4].copy_from_slice(&name);
+    bytes[text_header + 16..text_header + 24].copy_from_slice(&entry.to_le_bytes());
+    bytes[text_header + 24..text_header + 32].copy_from_slice(&0xffcu64.to_le_bytes());
+    bytes[text_header + 32..text_header + 40].copy_from_slice(&16u64.to_le_bytes());
+    let image = load_bytes(Some("boundary".to_string()), bytes).unwrap();
+    assert_eq!(image.target_names().name_at(0x10ffc), Some("printf"));
+    // The linked entry still has its name.
+    assert_eq!(image.target_names().name_at(0x104d0), Some("printf"));
+}
