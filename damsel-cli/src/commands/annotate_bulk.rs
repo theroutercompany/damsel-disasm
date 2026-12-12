@@ -265,7 +265,7 @@ pub(crate) fn check_change_count(count: usize, max: usize) -> Result<(), CliRunE
 
 /// Stores `items` in one transaction of the project crate, each under its
 /// own actor: all of them or none. Returns how many were stored.
-pub(crate) fn write_batches(
+pub(crate) fn write_annotations(
     store: &mut StoreHandle,
     items: &[(String, NewAnnotation)],
 ) -> Result<usize, CliRunError> {
@@ -493,7 +493,7 @@ pub(crate) fn handle_rename_regex(
                 (actor.clone(), item)
             })
             .collect();
-        write_batches(store, &items)?
+        write_annotations(store, &items)?
     } else {
         0
     };

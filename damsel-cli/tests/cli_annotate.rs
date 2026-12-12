@@ -1913,9 +1913,9 @@ fn import_with_a_failing_second_actor_stores_nothing() {
         ],
     );
     assert_eq!(failed.code, Some(1), "{}", failed.err);
+    assert_eq!(listed(&project), before, "the failed import stored rows");
     assert!(failed.err.contains("write_failed"), "{}", failed.err);
     assert!(failed.err.contains("nothing was written"), "{}", failed.err);
-    assert_eq!(listed(&project), before, "the failed import stored rows");
     let index = run(&["index", project.to_str().unwrap(), "--format", "json"]);
     assert!(index.ok(), "{}", index.err);
     assert_eq!(index.json()["status"], "fresh", "{}", index.out);

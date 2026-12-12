@@ -44,8 +44,9 @@ GitHub prerelease conventions:
   Measured on a project of 13,146 functions (x86_64 Linux container,
   debug build): 1,000 renames applied in about 9 s and 10,000 in about
   280 s, because each annotation was a transaction of its own. The bulk
-  commands now store each actor's annotations in one transaction through
-  `put_annotations`. On a project of 128,686 functions (debug build), 1,000
+  commands now store all their annotations, of every actor, in one
+  transaction through `put_annotations_of_actors`; a write that fails
+  stores nothing and says so (`write_failed`: "nothing was written"). On a project of 128,686 functions (debug build), 1,000
   renames took 9.9 s with one write at a time and 3.4 s with the batch;
   10,000 took 6.7 s with the batch.
   A bulk change never gives a name that another function holds, counting
