@@ -21,6 +21,7 @@ if (inPage) {
       forgetFunctions();
       forgetCalls();
       forgetFindBytes();
+      forgetFindInstructions();
       forgetImage();
       restorePlace().catch(() => forgetImage());
     }
@@ -242,6 +243,19 @@ const elements = !inPage ? {} : {
   findBytesMessage: document.getElementById("find-bytes-message"),
   findBytesList: document.getElementById("find-bytes-list"),
   findBytesMore: document.getElementById("find-bytes-more"),
+  findInsnsButton: document.getElementById("find-insns-button"),
+  findInsnsPane: document.getElementById("find-insns-pane"),
+  findInsnsClose: document.getElementById("find-insns-close"),
+  findInsnsForm: document.getElementById("find-insns-form"),
+  findInsnsQuery: document.getElementById("find-insns-query"),
+  findInsnsSection: document.getElementById("find-insns-section"),
+  findInsnsHint: document.getElementById("find-insns-hint"),
+  findInsnsStatus: document.getElementById("find-insns-status"),
+  findInsnsMessage: document.getElementById("find-insns-message"),
+  findInsnsList: document.getElementById("find-insns-list"),
+  findInsnsMore: document.getElementById("find-insns-more"),
+  findInsnsStop: document.getElementById("find-insns-stop"),
+  findInsnsProgress: document.getElementById("find-insns-progress"),
   functionsButton: document.getElementById("functions-button"),
   functionsPane: document.getElementById("functions-pane"),
   functionsClose: document.getElementById("functions-close"),
@@ -271,6 +285,13 @@ const elements = !inPage ? {} : {
   sectionsRetry: document.getElementById("sections-retry"),
   sectionsList: document.getElementById("sections-list"),
   sectionsRows: document.getElementById("sections-rows"),
+  overviewButton: document.getElementById("overview-button"),
+  overviewPane: document.getElementById("overview-pane"),
+  overviewClose: document.getElementById("overview-close"),
+  overviewStatus: document.getElementById("overview-status"),
+  overviewMessage: document.getElementById("overview-message"),
+  overviewRetry: document.getElementById("overview-retry"),
+  overviewList: document.getElementById("overview-list"),
   callsButton: document.getElementById("calls-button"),
   callsSection: document.getElementById("calls-section"),
   callsClose: document.getElementById("calls-close"),
@@ -499,6 +520,7 @@ function updateFileSummary() {
   elements.callsButton.hidden = state.project === null;
   elements.importsButton.hidden = !state.imageId;
   elements.sectionsButton.hidden = !state.imageId;
+  elements.overviewButton.hidden = !state.imageId;
   syncMinimap();
   const label = elements.fileSummary.querySelector(".summary-label");
   const value = elements.fileSummary.querySelector(".summary-value");
@@ -870,8 +892,10 @@ function forgetImage() {
   forgetFunctions();
   forgetImports();
   forgetSections();
+  forgetOverview();
   forgetCalls();
   forgetFindBytes();
+  forgetFindInstructions();
   forgetGraph();
   forgetData();
   previews.clear();
@@ -914,8 +938,10 @@ function adoptImage(image) {
   forgetFunctions();
   forgetImports();
   forgetSections();
+  forgetOverview();
   forgetCalls();
   forgetFindBytes();
+  forgetFindInstructions();
   forgetGraph();
   forgetData();
   previews.clear();
@@ -5010,6 +5036,15 @@ const SHORTCUTS = [
     run: () => toggleFindBytes(),
   },
   {
+    action: "find-instructions",
+    match: [{ key: "a" }],
+    title: "Find instructions in the image",
+    description:
+      "Show or hide the instruction search: a mnemonic and operands as the listing shows them, with * for any text (ret, bl 0x1000004*, mrs * tpidr_el0); in the list, Enter goes to a match and n and p step through them",
+    available: needsImage,
+    run: () => toggleFindInstructions(),
+  },
+  {
     action: "strings",
     match: [{ key: "s" }],
     title: "Show or hide the strings",
@@ -5177,6 +5212,15 @@ const SHORTCUTS = [
       "Show or hide the sections of the image with their flags, sizes and entropy (above 7.2 bits per byte: likely compressed or encrypted); Enter or a click on a row goes to the start of the section, and the arrows move between rows",
     available: needsImage,
     run: () => toggleSections(),
+  },
+  {
+    action: "overview",
+    match: [{ key: "o" }],
+    title: "Show or hide the image overview",
+    description:
+      "Show or hide the facts about the image: format, architecture, file type, entry point, build id, libraries, run paths, interpreter, whether it is stripped, counts, signature and minimum OS; Enter or a click on the entry point goes there",
+    available: needsImage,
+    run: () => toggleOverview(),
   },
 ];
 
@@ -5796,9 +5840,11 @@ function installEventHandlers() {
   installXrefHandlers();
   installStringsHandlers();
   installFindBytesHandlers();
+  installFindInstructionsHandlers();
   installFunctionsHandlers();
   installImportsHandlers();
   installSectionsHandlers();
+  installOverviewHandlers();
   installCallsHandlers();
   installPaletteHandlers();
   elements.hexButton.addEventListener("click", toggleHex);
@@ -7197,8 +7243,10 @@ function toggleStrings() {
   // One panel at a time over the inspector column.
   closeFunctions();
   closeFindBytes();
+  closeFindInstructions();
   closeImports();
   closeSections();
+  closeOverview();
   stringsBox.opener = document.activeElement;
   elements.stringsPane.hidden = false;
   elements.stringsButton.setAttribute("aria-pressed", "true");
@@ -7737,6 +7785,8 @@ function toggleFindBytes() {
   closeFunctions();
   closeImports();
   closeSections();
+  closeFindInstructions();
+  closeOverview();
   findBytesBox.opener = document.activeElement;
   elements.findBytesPane.hidden = false;
   elements.findBytesButton.setAttribute("aria-pressed", "true");
@@ -7870,6 +7920,681 @@ function installFindBytesHandlers() {
   });
   window.addEventListener("resize", placeFindBytes);
   document.addEventListener("scroll", placeFindBytes, { capture: true, passive: true });
+}
+
+// --- Find instructions: the instructions of the image's code by their text
+// (WEB-F38). Laid out like Find bytes; the server decodes a bounded amount
+// for each request, so a search goes on from the cursor it gives.
+
+// The matches asked of the server at a time; the route cuts a page at 1000.
+const FIND_INSTRUCTIONS_PAGE = 100;
+// The route's limits on a query.
+const FIND_INSTRUCTIONS_MAX_QUERY = 128;
+const FIND_INSTRUCTIONS_MAX_WILDCARDS = 8;
+// The most requests a search makes by itself after the first one: the
+// server decodes a bounded amount for each, and a page that holds fewer
+// matches than it wants because of that is asked for again. Past the cap
+// More goes on.
+const FIND_INSTRUCTIONS_MAX_CONTINUATIONS = 40;
+// What the line under the query box says.
+const FIND_INSTRUCTIONS_HINT =
+  "A mnemonic and operands as the listing shows them; * matches any text. Immediates show as #0x… (mov x0, #0x1), and a space before [ or # is optional (nop[rax]).";
+
+// Checks a query the way the route does, so that a typo is told before a
+// request. `{ query, error }`: the query trimmed, and what is wrong with it
+// or null. An empty query has no error: there is nothing to ask yet.
+function checkInstructionQuery(text) {
+  const query = typeof text === "string" ? text.trim() : "";
+  if (query === "") {
+    return { query, error: null };
+  }
+  const chars = [...query];
+  if (chars.length > FIND_INSTRUCTIONS_MAX_QUERY) {
+    return {
+      query,
+      error: `The query has more than ${FIND_INSTRUCTIONS_MAX_QUERY} characters.`,
+    };
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(query)) {
+    return { query, error: "The query holds a control character." };
+  }
+  const wildcards = chars.filter((char) => char === "*").length;
+  if (wildcards > FIND_INSTRUCTIONS_MAX_WILDCARDS) {
+    return {
+      query,
+      error: `The query has ${wildcards} wildcards (*); at most ${FIND_INSTRUCTIONS_MAX_WILDCARDS} are allowed.`,
+    };
+  }
+  return { query, error: null };
+}
+
+// The URL of one page of matches of `q` in the image: after the address
+// `after` (the `next` of the page before, or null for the first page), in
+// the section `section` (all code when ""). What is no address is not sent.
+function findInstructionsRequest(imageId, { q, section = "", after = null, limit = FIND_INSTRUCTIONS_PAGE }) {
+  const query = new URLSearchParams({ q: String(q), limit: String(limit) });
+  if (typeof section === "string" && section !== "") {
+    query.set("section", section);
+  }
+  const from = after === null ? null : normalAddress(after);
+  if (from !== null) {
+    query.set("after", from);
+  }
+  return `/api/images/${encodeURIComponent(imageId)}/find-instructions?${query}`;
+}
+
+// A page of the find-instructions route as the panel keeps it: `{ matches,
+// complete, next, scanned, stopped }`, each match `{ address, section,
+// function, text }` with the address as "0x..." in lower case and `function`
+// null or `{ name, address }`. A page that says it goes on but names no
+// place to continue from is taken as the last one. Entries the page cannot
+// use are left out; an answer of another form is null.
+function findInstructionsPage(answer) {
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.matches)) {
+    return null;
+  }
+  const matches = [];
+  const seen = new Set();
+  for (const entry of answer.matches) {
+    const address = normalAddress(entry?.address);
+    // A row has the id of its address: one row for each address.
+    if (address === null || seen.has(address)) {
+      continue;
+    }
+    seen.add(address);
+    const start = normalAddress(entry.function?.address);
+    const name = entry.function?.name;
+    matches.push({
+      address,
+      section: typeof entry.section === "string" ? entry.section : "",
+      function:
+        start !== null && typeof name === "string" && name !== "" ? { name, address: start } : null,
+      text: typeof entry.text === "string" ? entry.text : "",
+    });
+  }
+  const next = answer.complete === false ? normalAddress(answer.next) : null;
+  return {
+    matches,
+    complete: next === null,
+    next,
+    scanned: Number.isSafeInteger(answer.scanned) ? answer.scanned : null,
+    stopped: typeof answer.stopped === "string" ? answer.stopped : null,
+  };
+}
+
+// Where a match is: the function it is in and the offset in it
+// (`_main+0x14`), or "" where the image knows no function there.
+function findInstructionsWhere(match) {
+  return findBytesWhere(match);
+}
+
+// The line over the list. A search the server cut short because it had
+// decoded as much as one request may is not an answer that there is no
+// more, and the line says so.
+function findInstructionsStatus({ shown, complete, stopped, failed = false, progress = null }) {
+  // A search that failed says so in the message: the line has no answer.
+  if (failed) {
+    return "";
+  }
+  const matches = `${shown} ${shown === 1 ? "instruction" : "instructions"}`;
+  if (complete) {
+    return shown === 0 ? "No instruction found." : `${matches}.`;
+  }
+  // Where the search rests: how much of the code it has been through.
+  const figure =
+    progress === null || progress === undefined
+      ? ""
+      : ` (${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} searched)`;
+  if (stopped === "budget") {
+    return shown === 0
+      ? `No instruction found in the part searched${figure}. The server stops a search after a set amount of work; More goes on.`
+      : `${matches} in the part searched${figure}. More may follow.`;
+  }
+  return `${matches} so far${figure}. More may follow.`;
+}
+
+// The row a key moves to from row `at` of `count`: n and p step round like
+// the references (`xrefStep`), the other keys as in the other lists. Null
+// for a key that does not move or an empty list.
+function findInstructionsStep(count, at, key) {
+  // Shift or Caps Lock does not change which letter key was pressed.
+  const folded = key === "N" || key === "P" ? key.toLowerCase() : key;
+  if (folded === "n" || folded === "p") {
+    return xrefStep(count, at, folded === "n" ? 1 : -1);
+  }
+  return stringsStep(count, at, folded, 10);
+}
+
+// The key the list acts on for a key press, or null when it is not the
+// list's: while the first key of a two-key shortcut is pending (`c`), the
+// next key goes to the shortcut, whatever the list would do with it.
+function findInstructionsListKey(key, { prefix = null } = {}) {
+  if (prefix !== null) {
+    return null;
+  }
+  return key === "N" || key === "P" ? key.toLowerCase() : key;
+}
+
+// Whether a search goes on by itself: the server stopped it on its budget,
+// the rows held are fewer than the page wants, and the cap on requests made
+// by itself is not reached.
+function findInstructionsContinues({ complete, stopped, held, wanted, continuations }) {
+  return (
+    complete === false &&
+    stopped === "budget" &&
+    held < wanted &&
+    continuations < FIND_INSTRUCTIONS_MAX_CONTINUATIONS
+  );
+}
+
+// How much of the code a search that stopped after the address `next` has
+// searched: `{ searched, total }` in bytes of the executable sections (the
+// section named `only`, or all when it is ""), or null when it cannot be
+// told. Overlaps of sections are not told apart here, so the figure is a
+// guide.
+function findInstructionsProgress(next, sections, only = "") {
+  const at = addressBigInt(next);
+  if (at === null || !Array.isArray(sections)) {
+    return null;
+  }
+  let searched = 0n;
+  let total = 0n;
+  for (const section of sections) {
+    if (section?.executable !== true || (only !== "" && section.name !== only)) {
+      continue;
+    }
+    const start = addressBigInt(section.address);
+    const size = addressBigInt(section.size);
+    if (start === null || size === null) {
+      continue;
+    }
+    total += size;
+    if (at > start) {
+      searched += at - start < size ? at - start : size;
+    }
+  }
+  return total === 0n ? null : { searched: Number(searched), total: Number(total) };
+}
+
+function findInstructionsSize(bytes) {
+  if (bytes >= 1048576) {
+    return `${Math.round((bytes / 1048576) * 10) / 10} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round((bytes / 1024) * 10) / 10} KiB`;
+  }
+  return `${bytes} bytes`;
+}
+
+// The status line of a search on its way. It is a live region and says the
+// same at every request, so that it is announced when the search starts and
+// not again with each request that goes on by itself; the progress is in
+// `findInstructionsProgressText`, in an element that is not live.
+function findInstructionsSearching() {
+  return "Searching\u2026 Stop ends the search.";
+}
+
+// The status line of the panel as `box` has it: the search's line while it
+// is on its way (the same at every request), else the result.
+function findInstructionsLine(box, sections) {
+  if (box.loading) {
+    return findInstructionsSearching();
+  }
+  if (box.query === null) {
+    return "";
+  }
+  return findInstructionsStatus({
+    shown: box.rows.length,
+    complete: box.complete,
+    stopped: box.stopped,
+    failed: box.message !== "",
+    progress: box.next === null ? null : findInstructionsProgress(box.next, sections, box.query.section),
+  });
+}
+
+// What a page that arrived does to the panel, decided before it is drawn:
+// `{ box, continues }`, the fields to set and whether the search goes on by
+// itself. While it goes on `loading` stays true, so that the live status
+// line is not written for the page and again for the request after it.
+function findInstructionsAfterPage(box, page, open) {
+  const held = new Set(box.rows.map((row) => row.address));
+  const rows = [...box.rows, ...page.matches.filter((row) => !held.has(row.address))];
+  const continues =
+    open &&
+    findInstructionsContinues({
+      complete: page.complete,
+      stopped: page.stopped,
+      held: rows.length,
+      wanted: box.wanted,
+      continuations: box.continuations,
+    });
+  return {
+    box: { rows, next: page.next, complete: page.complete, stopped: page.stopped, loading: continues },
+    continues,
+  };
+}
+
+// The progress of a search on its way, or "" where it is not known.
+function findInstructionsProgressText(progress) {
+  return progress === null || progress === undefined
+    ? ""
+    : `${findInstructionsSize(progress.searched)} of ${findInstructionsSize(progress.total)} of code searched.`;
+}
+
+// Reads the answer of the route: `{ page, failure }`, the page or the
+// reason there is none. An answer that is no JSON, or of another form, is
+// not a server that could not be reached.
+async function readFindInstructionsResponse(response) {
+  if (!response.ok) {
+    return { page: null, failure: await refusal(response) };
+  }
+  let page = null;
+  try {
+    page = findInstructionsPage(await response.json());
+  } catch (error) {
+    page = null;
+  }
+  return page === null
+    ? { page: null, failure: "The server did not answer with matches." }
+    : { page, failure: null };
+}
+
+// The panel as the page has it, like `findBytesBox`: `rows` are the
+// matches held, `query` the search they answer, `next` the address the next
+// page starts after, `complete` true on the last page.
+const findInsnsBox = {
+  controller: null,
+  loading: false,
+  image: null,
+  query: null,
+  rows: [],
+  next: null,
+  complete: true,
+  stopped: null,
+  selected: null,
+  message: "",
+  opener: null,
+  // The rows the search wants before it rests, and the requests it has
+  // made by itself since the reader's last one.
+  wanted: FIND_INSTRUCTIONS_PAGE,
+  continuations: 0,
+};
+
+function findInsnsOpen() {
+  return !elements.findInsnsPane.hidden;
+}
+
+function selectedInsnIndex() {
+  return findInsnsBox.rows.findIndex((row) => row.address === findInsnsBox.selected);
+}
+
+// The code sections of the loaded image in the picker, the choice kept when
+// the section is still there.
+function populateFindInsnsSections() {
+  const chosen = elements.findInsnsSection.value;
+  const code = state.sections.filter((section) => section.executable === true);
+  const options = [new Option("All code", "")];
+  for (const section of code) {
+    options.push(new Option(section.name, section.name));
+  }
+  elements.findInsnsSection.replaceChildren(...options);
+  elements.findInsnsSection.value = code.some((section) => section.name === chosen) ? chosen : "";
+}
+
+// The status line, the message, the button and the list again. The rows
+// are the binary's: written as text, never as markup.
+function renderFindInstructions() {
+  const progress =
+    findInsnsBox.query === null || findInsnsBox.next === null
+      ? null
+      : findInstructionsProgress(findInsnsBox.next, state.sections, findInsnsBox.query.section);
+  const status = findInstructionsLine(findInsnsBox, state.sections);
+  // A live region is told only of a change.
+  if (elements.findInsnsStatus.textContent !== status) {
+    elements.findInsnsStatus.textContent = status;
+  }
+  elements.findInsnsProgress.textContent = findInsnsBox.loading ? findInstructionsProgressText(progress) : "";
+  elements.findInsnsMessage.textContent = findInsnsBox.message;
+  elements.findInsnsMessage.hidden = findInsnsBox.message === "";
+  elements.findInsnsMore.hidden = findInsnsBox.complete;
+  elements.findInsnsMore.disabled = findInsnsBox.loading;
+  elements.findInsnsStop.hidden = !findInsnsBox.loading;
+  elements.findInsnsList.replaceChildren(
+    ...findInsnsBox.rows.map((match) => {
+      const row = document.createElement("li");
+      row.className = "find-row";
+      row.id = `find-insn-${match.address}`;
+      row.dataset.address = match.address;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(match.address === findInsnsBox.selected));
+      const address = document.createElement("span");
+      address.className = "mono find-address";
+      address.textContent = shownAddress(match.address);
+      const text = document.createElement("span");
+      text.className = "mono find-text";
+      text.textContent = match.text;
+      const where = document.createElement("span");
+      where.className = "mono find-where";
+      where.textContent = findInstructionsWhere(match);
+      const section = document.createElement("span");
+      section.className = "find-section";
+      section.textContent = match.section;
+      row.append(address, text, where, section);
+      return row;
+    }),
+  );
+  if (selectedInsnIndex() >= 0) {
+    elements.findInsnsList.setAttribute("aria-activedescendant", `find-insn-${findInsnsBox.selected}`);
+  } else {
+    elements.findInsnsList.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Stops the request in flight, if any. The browser drops it; the server may
+// finish it, but a stale search holds nothing else up.
+function abortFindInstructions() {
+  findInsnsBox.controller?.abort();
+  findInsnsBox.controller = null;
+  findInsnsBox.loading = false;
+}
+
+// A search: `fresh` starts one from the text box and the section picker,
+// `auto` goes on by itself after a page that the server's budget cut short,
+// else it is the next page of the one held (More). A search that starts
+// aborts the one before; an answer that is not of the newest search is
+// dropped, and so is one that comes after the panel was closed or the image
+// changed (the controller is gone then).
+async function runFindInstructions({ fresh = false, auto = false } = {}) {
+  if (!state.imageId) {
+    return;
+  }
+  if (!fresh && ((findInsnsBox.loading && !auto) || findInsnsBox.complete || findInsnsBox.query === null)) {
+    return;
+  }
+  let query = findInsnsBox.query;
+  if (fresh) {
+    const checked = checkInstructionQuery(elements.findInsnsQuery.value);
+    abortFindInstructions();
+    if (checked.error !== null || checked.query === "") {
+      Object.assign(findInsnsBox, {
+        query: null,
+        rows: [],
+        next: null,
+        complete: true,
+        stopped: null,
+        selected: null,
+        message:
+          checked.error ?? "Type a mnemonic and operands as the listing shows them, with * for any text.",
+      });
+      renderFindInstructions();
+      return;
+    }
+    query = { q: checked.query, section: elements.findInsnsSection.value };
+    // Not complete until a page says so: a search that is stopped, or fails,
+    // before its first page has not found that there is nothing.
+    Object.assign(findInsnsBox, {
+      image: state.imageId,
+      query,
+      rows: [],
+      next: null,
+      complete: false,
+      stopped: "budget",
+      selected: null,
+      wanted: FIND_INSTRUCTIONS_PAGE,
+      continuations: 0,
+    });
+    elements.findInsnsList.scrollTop = 0;
+  } else if (auto) {
+    findInsnsBox.continuations += 1;
+  } else {
+    findInsnsBox.wanted = findInsnsBox.rows.length + FIND_INSTRUCTIONS_PAGE;
+    findInsnsBox.continuations = 0;
+  }
+  const image = state.imageId;
+  const controller = new AbortController();
+  findInsnsBox.controller?.abort();
+  findInsnsBox.controller = controller;
+  findInsnsBox.loading = true;
+  findInsnsBox.message = "";
+  renderFindInstructions();
+  let read = { page: null, failure: "The server could not be reached." };
+  try {
+    // A request asks for the rows the page still wants, so that it ends on
+    // the limit when it can.
+    const limit = Math.max(
+      1,
+      Math.min(FIND_INSTRUCTIONS_PAGE, findInsnsBox.wanted - findInsnsBox.rows.length),
+    );
+    const response = await apiFetch(
+      findInstructionsRequest(image, { ...query, after: fresh ? null : findInsnsBox.next, limit }),
+      { signal: controller.signal },
+    );
+    read = await readFindInstructionsResponse(response);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return;
+    }
+  }
+  if (findInsnsBox.controller !== controller || findInsnsBox.image !== image) {
+    return;
+  }
+  findInsnsBox.controller = null;
+  const page = read.page;
+  if (page === null) {
+    findInsnsBox.loading = false;
+    findInsnsBox.message = `The search failed. ${read.failure}`;
+    renderFindInstructions();
+    return;
+  }
+  // Decided before the draw: a search that goes on keeps its status line.
+  const step = findInstructionsAfterPage(findInsnsBox, page, findInsnsOpen());
+  Object.assign(findInsnsBox, step.box);
+  renderFindInstructions();
+  if (fresh && findInsnsBox.rows.length > 0) {
+    selectInsn(0, { scroll: false });
+  }
+  if (step.continues) {
+    runFindInstructions({ auto: true });
+  }
+}
+
+// Chooses held row `index`: marks it and brings it into view.
+function selectInsn(index, { scroll = true } = {}) {
+  const match = findInsnsBox.rows[index];
+  if (!match) {
+    return;
+  }
+  findInsnsBox.selected = match.address;
+  for (const row of elements.findInsnsList.querySelectorAll(".find-row")) {
+    row.setAttribute("aria-selected", String(row.dataset.address === match.address));
+  }
+  elements.findInsnsList.setAttribute("aria-activedescendant", `find-insn-${match.address}`);
+  const row = document.getElementById(`find-insn-${match.address}`);
+  if (row && scroll) {
+    revealInList(elements.findInsnsList, row);
+  }
+}
+
+// Enter, a click, n or p: the listing goes to the match. The focus stays in
+// the list, so that n and p go on.
+function openInsn(index) {
+  const match = findInsnsBox.rows[index];
+  if (!match || !state.imageId) {
+    return;
+  }
+  selectInsn(index);
+  showAddress(match.address);
+  elements.findInsnsList.focus({ preventScroll: true });
+}
+
+function placeFindInstructions() {
+  placeOverInspector(elements.findInsnsPane);
+}
+
+// `a` or the Find instructions button: shows the panel, or hides it.
+function toggleFindInstructions() {
+  if (findInsnsOpen()) {
+    closeFindInstructions();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary to search its instructions.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeImports();
+  closeSections();
+  closeFindBytes();
+  closeOverview();
+  findInsnsBox.opener = document.activeElement;
+  elements.findInsnsPane.hidden = false;
+  elements.findInsnsButton.setAttribute("aria-pressed", "true");
+  elements.body.dataset.findInstructions = "on";
+  populateFindInsnsSections();
+  placeFindInstructions();
+  renderFindInstructions();
+  elements.findInsnsQuery.focus({ preventScroll: true });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    // On a narrow window the panel is in the page flow, below the listing.
+    elements.findInsnsPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeFindInstructions() {
+  // A search still on its way is for a panel that is gone.
+  abortFindInstructions();
+  if (!findInsnsOpen()) {
+    return;
+  }
+  const inside = elements.findInsnsPane.contains(document.activeElement);
+  elements.findInsnsPane.hidden = true;
+  elements.findInsnsButton.setAttribute("aria-pressed", "false");
+  delete elements.body.dataset.findInstructions;
+  const opener = findInsnsBox.opener;
+  findInsnsBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. Returns false
+// when the focus is elsewhere.
+function escapeInFindInstructions() {
+  if (!findInsnsOpen() || !elements.findInsnsPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeFindInstructions();
+  return true;
+}
+
+// The image the page shows changed: what the panel holds is of another.
+function forgetFindInstructions() {
+  closeFindInstructions();
+  Object.assign(findInsnsBox, {
+    image: null,
+    query: null,
+    rows: [],
+    next: null,
+    complete: true,
+    stopped: null,
+    selected: null,
+    message: "",
+  });
+  elements.findInsnsQuery.value = "";
+  populateFindInsnsSections();
+  renderFindInstructions();
+}
+
+function installFindInstructionsHandlers() {
+  elements.findInsnsButton.addEventListener("click", toggleFindInstructions);
+  elements.findInsnsClose.addEventListener("click", closeFindInstructions);
+  elements.findInsnsForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runFindInstructions({ fresh: true });
+  });
+  elements.findInsnsQuery.addEventListener("input", () => {
+    // A typo is told while typing; a query that is fine says nothing.
+    elements.findInsnsHint.textContent =
+      checkInstructionQuery(elements.findInsnsQuery.value).error ?? FIND_INSTRUCTIONS_HINT;
+  });
+  elements.findInsnsQuery.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" && findInsnsBox.rows.length > 0) {
+      event.preventDefault();
+      if (selectedInsnIndex() < 0) {
+        selectInsn(0);
+      }
+      elements.findInsnsList.focus();
+    }
+  });
+  elements.findInsnsMore.addEventListener("click", () => runFindInstructions());
+  elements.findInsnsStop.addEventListener("click", () => {
+    // The rows held stay; More goes on from where the search was.
+    abortFindInstructions();
+    renderFindInstructions();
+    elements.findInsnsList.focus({ preventScroll: true });
+  });
+  elements.findInsnsList.addEventListener("click", (event) => {
+    const row = event.target.closest(".find-row");
+    const index = row
+      ? findInsnsBox.rows.findIndex((match) => match.address === row.dataset.address)
+      : -1;
+    if (index >= 0) {
+      openInsn(index);
+    }
+  });
+  elements.findInsnsList.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    // The first key of a shortcut of two keys is pending: this key is its
+    // second, and the page takes it.
+    const key = findInstructionsListKey(event.key, { prefix: state.keyPrefix });
+    if (key === null) {
+      return;
+    }
+    const at = selectedInsnIndex();
+    if (key === "Enter") {
+      event.preventDefault();
+      if (at >= 0) {
+        openInsn(at);
+      }
+      return;
+    }
+    if (key === " ") {
+      // Space is the list's: it never toggles the listing's bookmark.
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (key === "/") {
+      event.preventDefault();
+      event.stopPropagation();
+      elements.findInsnsQuery.focus();
+      elements.findInsnsQuery.select();
+      return;
+    }
+    const step = findInstructionsStep(findInsnsBox.rows.length, at, key);
+    if (step === null) {
+      return;
+    }
+    // In the list n and p are this list's, not the rename key.
+    event.preventDefault();
+    event.stopPropagation();
+    if (key === "n" || key === "p") {
+      openInsn(step);
+    } else {
+      selectInsn(step);
+    }
+  });
+  window.addEventListener("resize", placeFindInstructions);
+  document.addEventListener("scroll", placeFindInstructions, { capture: true, passive: true });
 }
 
 // --- The functions of the bound project (WEB-F06).
@@ -8784,8 +9509,10 @@ function toggleFunctions() {
   // One panel at a time over the inspector column.
   closeStrings();
   closeFindBytes();
+  closeFindInstructions();
   closeImports();
   closeSections();
+  closeOverview();
   functionsBox.opener = document.activeElement;
   elements.functionsPane.hidden = false;
   elements.functionsButton.setAttribute("aria-pressed", "true");
@@ -9457,7 +10184,9 @@ function toggleImports() {
   closeStrings();
   closeFunctions();
   closeFindBytes();
+  closeFindInstructions();
   closeSections();
+  closeOverview();
   importsBox.opener = document.activeElement;
   elements.importsPane.hidden = false;
   elements.importsButton.setAttribute("aria-pressed", "true");
@@ -9981,7 +10710,9 @@ function toggleSections() {
   closeStrings();
   closeFunctions();
   closeFindBytes();
+  closeFindInstructions();
   closeImports();
+  closeOverview();
   sectionsBox.opener = document.activeElement;
   elements.sectionsPane.hidden = false;
   elements.sectionsButton.setAttribute("aria-pressed", "true");
@@ -10091,6 +10822,463 @@ function installSectionsHandlers() {
     (event) => {
       if (event.target !== elements.sectionsList) {
         placeSections();
+      }
+    },
+    { capture: true, passive: true },
+  );
+}
+
+// --- The image overview (WEB-F37).
+
+// The URL of the overview route of image `imageId`.
+function overviewRequest(imageId) {
+  return `/api/images/${encodeURIComponent(imageId)}/overview`;
+}
+
+function overviewText(value) {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+function overviewCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function overviewAddress(value) {
+  return typeof value === "string" && /^0x[0-9a-f]{1,16}$/i.test(value) ? normalAddress(value) : null;
+}
+
+// The answer of the route as the panel holds it, or null when it is not one.
+// A field of the wrong kind is unknown (null): nothing is made up for it.
+function overviewAnswer(answer) {
+  if (answer === null || typeof answer !== "object" || Array.isArray(answer)) {
+    return null;
+  }
+  const format = overviewText(answer.format);
+  if (format === null) {
+    return null;
+  }
+  const list = (value, keep) => (Array.isArray(value) ? value.map(keep).filter((entry) => entry !== null) : []);
+  const counts = answer.counts !== null && typeof answer.counts === "object" ? answer.counts : {};
+  const build = answer.buildId;
+  const minimum = answer.minimumOs;
+  return {
+    format,
+    architecture: overviewText(answer.architecture),
+    fileType: overviewText(answer.fileType),
+    entryPoint: overviewAddress(answer.entryPoint),
+    imageBase: overviewAddress(answer.imageBase),
+    buildId:
+      build && typeof build === "object" && overviewText(build.value) !== null
+        ? { kind: overviewText(build.kind) ?? "", value: build.value }
+        : null,
+    installName: overviewText(answer.installName),
+    libraries: list(answer.libraries, (entry) =>
+      overviewText(entry?.name) === null
+        ? null
+        : { name: entry.name, kind: overviewText(entry.kind) ?? "load", weak: entry.weak === true },
+    ),
+    librariesTruncated: answer.librariesTruncated === true,
+    rpaths: list(answer.rpaths, (entry) =>
+      overviewText(entry?.path) === null
+        ? null
+        : { path: entry.path, kind: overviewText(entry.kind) ?? "rpath" },
+    ),
+    rpathsTruncated: answer.rpathsTruncated === true,
+    // "" is a PT_INTERP whose text the file does not hold.
+    interpreter: typeof answer.interpreter === "string" ? answer.interpreter : null,
+    stripped: typeof answer.stripped === "boolean" ? answer.stripped : null,
+    symbols: overviewCount(answer.symbols),
+    counts: Object.fromEntries(
+      ["sections", "segments", "functions", "imports", "exports"].map((name) => [
+        name,
+        overviewCount(counts[name]),
+      ]),
+    ),
+    codeSignature: typeof answer.codeSignature === "boolean" ? answer.codeSignature : null,
+    minimumOs:
+      minimum && typeof minimum === "object" && overviewText(minimum.version) !== null
+        ? { platform: overviewText(minimum.platform) ?? "", version: minimum.version }
+        : null,
+    sdk: overviewText(answer.sdk),
+  };
+}
+
+// A library kind is the server's text: it is looked up as an own key only
+// (`constructor` and `__proto__` are no kinds).
+const OVERVIEW_LIBRARY_MARKS = new Map([
+  ["weak", " (weak)"],
+  ["reexport", " (re-exported)"],
+  ["upward", " (upward)"],
+]);
+// A name or path shown in the panel is cut at this many characters, and a
+// list shows this many items and counts the rest: a crafted file can hold a
+// thousand names of kilobytes each.
+const OVERVIEW_ITEM_CHARACTERS = 256;
+const OVERVIEW_ITEMS_SHOWN = 200;
+
+// `text` as the panel shows it: cut first (so that the hidden characters of
+// a long name are not all written out), then escaped by `stringDisplay`.
+function overviewShown(text) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  if (text.length <= OVERVIEW_ITEM_CHARACTERS) {
+    return stringDisplay(text);
+  }
+  let end = OVERVIEW_ITEM_CHARACTERS;
+  // Not between the two halves of a surrogate pair.
+  if (/[\ud800-\udbff]/.test(text[end - 1])) {
+    end -= 1;
+  }
+  return stringDisplay(text.slice(0, end), true);
+}
+
+// The facts of an answer, in the order the panel lists them: `{ id, label,
+// text, unknown, address, items }`. `text` is "unknown" where the image did
+// not say; `address` is where the row goes to (the entry point); `items` is
+// the list of a list row. The rows that belong to the other format (the
+// interpreter of an ELF, the signature of a Mach-O) are left out. Every text
+// that came from the binary goes through `stringDisplay`.
+function overviewFacts(answer) {
+  const elf = answer.format === "ELF";
+  const macho = answer.format === "Mach-O";
+  const shown = (text) => (text === null ? null : overviewShown(text));
+  const row = (id, label, text, extra = {}) => ({
+    id,
+    label,
+    text: text ?? "unknown",
+    unknown: text === null,
+    address: null,
+    items: null,
+    more: 0,
+    ...extra,
+  });
+  const count = (value) => (value === null ? null : String(value));
+  const yesNo = (value, yes, no) => (value === null ? null : value ? yes : no);
+  // `items` are the names as the answer holds them; the row shows the first
+  // OVERVIEW_ITEMS_SHOWN of them (each cut) and counts the rest in `more`.
+  const listRow = (id, label, names, cut) =>
+    row(id, label, names.length === 0 ? "none" : `${names.length}${cut ? "+ (list cut)" : ""}`, {
+      items: names.slice(0, OVERVIEW_ITEMS_SHOWN).map((name) => name()),
+      more: Math.max(0, names.length - OVERVIEW_ITEMS_SHOWN),
+    });
+  const facts = [
+    row("format", "Format", shown(answer.format)),
+    row("architecture", "Architecture", shown(answer.architecture)),
+    row("fileType", "File type", shown(answer.fileType)),
+    row("entryPoint", "Entry point", answer.entryPoint, { address: answer.entryPoint }),
+    row("imageBase", "Image base", answer.imageBase),
+    row(
+      "buildId",
+      macho || answer.buildId?.kind === "LC_UUID" ? "UUID" : "Build ID",
+      answer.buildId === null ? null : shown(answer.buildId.value),
+    ),
+  ];
+  if (answer.installName !== null) {
+    facts.push(row("installName", elf ? "SONAME" : "Install name", shown(answer.installName)));
+  }
+  if (elf) {
+    // No PT_INTERP is "none"; one whose text could not be read is unknown.
+    facts.push(
+      row(
+        "interpreter",
+        "Interpreter",
+        answer.interpreter === null ? "none" : answer.interpreter === "" ? null : shown(answer.interpreter),
+      ),
+    );
+  }
+  facts.push(
+    listRow(
+      "libraries",
+      "Libraries",
+      answer.libraries.map(
+        (library) => () =>
+          `${overviewShown(library.name)}${library.weak ? OVERVIEW_LIBRARY_MARKS.get("weak") : (OVERVIEW_LIBRARY_MARKS.get(library.kind) ?? "")}`,
+      ),
+      answer.librariesTruncated,
+    ),
+    listRow(
+      "rpaths",
+      "Run paths",
+      answer.rpaths.map(
+        (entry) => () => `${overviewShown(entry.path)}${entry.kind === "runpath" ? " (runpath)" : ""}`,
+      ),
+      answer.rpathsTruncated,
+    ),
+    row("stripped", "Stripped", yesNo(answer.stripped, "yes", "no")),
+    row("symbols", "Symbols kept", count(answer.symbols)),
+    row("sections", "Sections", count(answer.counts.sections)),
+    row("segments", "Segments", count(answer.counts.segments)),
+    row("functions", "Functions known", count(answer.counts.functions)),
+    row("imports", "Imports", count(answer.counts.imports)),
+    row("exports", "Exports", count(answer.counts.exports)),
+  );
+  if (macho) {
+    facts.push(
+      row("codeSignature", "Code signature", yesNo(answer.codeSignature, "present", "absent")),
+      row(
+        "minimumOs",
+        "Minimum OS",
+        answer.minimumOs === null
+          ? null
+          : shown(`${answer.minimumOs.platform} ${answer.minimumOs.version}`.trim()),
+      ),
+      row("sdk", "SDK", shown(answer.sdk)),
+    );
+  }
+  return facts;
+}
+
+// The panel as the page has it: the answer of the image `image`.
+const overviewBox = {
+  image: null,
+  answer: null,
+  failure: "",
+  loading: false,
+  controller: null,
+  opener: null,
+  // What the list was last built from: `{ answer, failure, loading }`.
+  built: null,
+};
+
+// Whether the list has to be built again: not when it was built from the
+// very answer (and the same state) the box holds now.
+function overviewNeedsRender(built, box) {
+  return (
+    built === null ||
+    built.answer !== box.answer ||
+    built.failure !== box.failure ||
+    built.loading !== box.loading
+  );
+}
+
+function overviewOpen() {
+  return !elements.overviewPane.hidden;
+}
+
+function placeOverview() {
+  placeOverInspector(elements.overviewPane);
+}
+
+// One fact as a row: the label, then the text (a button for the entry point,
+// which goes there), then the list of a list row. All of it is set as text:
+// names and paths are the file's own.
+function overviewRow(fact) {
+  const row = document.createElement("div");
+  row.className = "overview-row";
+  row.dataset.fact = fact.id;
+  const label = document.createElement("dt");
+  label.className = "overview-label";
+  label.textContent = fact.label;
+  const value = document.createElement("dd");
+  value.className = "overview-value";
+  if (fact.unknown) {
+    value.classList.add("is-unknown");
+  }
+  if (fact.address !== null) {
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "overview-go";
+    go.dataset.address = fact.address;
+    go.title = "Go to the entry point";
+    go.textContent = fact.text;
+    value.append(go);
+  } else {
+    value.textContent = fact.text;
+  }
+  if (fact.items !== null && fact.items.length > 0) {
+    const list = document.createElement("ul");
+    list.className = "overview-items";
+    for (const item of fact.items) {
+      const entry = document.createElement("li");
+      entry.textContent = item;
+      list.append(entry);
+    }
+    if (fact.more > 0) {
+      const rest = document.createElement("li");
+      rest.className = "overview-more";
+      rest.textContent = `${fact.more} more not shown`;
+      list.append(rest);
+    }
+    value.append(list);
+  }
+  row.append(label, value);
+  return row;
+}
+
+function overviewStatusText(answer) {
+  if (answer === null) {
+    return "";
+  }
+  return [answer.format, answer.architecture]
+    .filter((part) => part !== null)
+    .map((part) => overviewShown(part))
+    .join(" · ");
+}
+
+function renderOverview() {
+  const box = overviewBox;
+  if (!overviewNeedsRender(box.built, box)) {
+    return;
+  }
+  box.built = { answer: box.answer, failure: box.failure, loading: box.loading };
+  const hasFailure = box.failure !== "";
+  elements.overviewMessage.hidden = !hasFailure;
+  elements.overviewMessage.textContent = box.failure;
+  elements.overviewRetry.hidden = !hasFailure;
+  elements.overviewStatus.textContent = box.loading
+    ? "Reading the image overview…"
+    : overviewStatusText(box.answer);
+  const list = document.createElement("dl");
+  list.className = "overview-facts";
+  if (box.answer) {
+    list.append(...overviewFacts(box.answer).map((fact) => overviewRow(fact)));
+  }
+  elements.overviewList.replaceChildren(list);
+  elements.overviewList.hidden = box.answer === null;
+}
+
+function abortOverviewRequest() {
+  overviewBox.controller?.abort();
+  overviewBox.controller = null;
+}
+
+// Asks the route for the image on the page; an answer for another image,
+// or for a request given up, is dropped.
+async function readOverview() {
+  abortOverviewRequest();
+  const image = state.imageId;
+  if (!image) {
+    return;
+  }
+  const controller = new AbortController();
+  overviewBox.controller = controller;
+  Object.assign(overviewBox, { image, answer: null, failure: "", loading: true });
+  renderOverview();
+  let answer = null;
+  let failure = "The server could not be reached.";
+  try {
+    const response = await apiFetch(overviewRequest(image), { signal: controller.signal });
+    if (response.ok) {
+      failure = "The server did not answer with an overview.";
+      answer = overviewAnswer(await response.json());
+    } else {
+      failure = await refusal(response);
+    }
+  } catch (error) {
+    // The message says so.
+  }
+  if (overviewBox.controller !== controller || overviewBox.image !== image) {
+    return;
+  }
+  overviewBox.controller = null;
+  Object.assign(overviewBox, { answer, loading: false, failure: answer ? "" : failure });
+  if (overviewOpen()) {
+    renderOverview();
+  }
+}
+
+// `o` or the Overview button: shows the panel, or hides it.
+function toggleOverview() {
+  if (overviewOpen()) {
+    closeOverview();
+    return;
+  }
+  if (!state.imageId) {
+    setBanner("Load a binary first.", "info");
+    return;
+  }
+  // One panel at a time over the inspector column.
+  closeStrings();
+  closeFunctions();
+  closeFindBytes();
+  closeImports();
+  closeSections();
+  closeFindInstructions();
+  overviewBox.opener = document.activeElement;
+  elements.overviewPane.hidden = false;
+  elements.overviewButton.setAttribute("aria-pressed", "true");
+  placeOverview();
+  if (overviewBox.image !== state.imageId || (overviewBox.answer === null && !overviewBox.loading)) {
+    readOverview();
+  } else {
+    renderOverview();
+  }
+  (elements.overviewList.querySelector(".overview-go") ?? elements.overviewClose).focus({
+    preventScroll: true,
+  });
+  if (window.matchMedia("(max-width: 80rem)").matches) {
+    elements.overviewPane.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function closeOverview() {
+  if (!overviewOpen()) {
+    return;
+  }
+  const inside = elements.overviewPane.contains(document.activeElement);
+  elements.overviewPane.hidden = true;
+  elements.overviewButton.setAttribute("aria-pressed", "false");
+  const opener = overviewBox.opener;
+  overviewBox.opener = null;
+  if (!inside) {
+    return;
+  }
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    opener.focus({ preventScroll: true });
+  } else {
+    document.activeElement.blur();
+  }
+}
+
+// What Escape does with the focus in the panel: closes it. False when the
+// focus is elsewhere.
+function escapeInOverview() {
+  if (!overviewOpen() || !elements.overviewPane.contains(document.activeElement)) {
+    return false;
+  }
+  closeOverview();
+  return true;
+}
+
+// The file of the page changed: what the panel holds is of another. The
+// panel closes, what is on its way is given up and the facts go.
+function forgetOverview() {
+  closeOverview();
+  abortOverviewRequest();
+  Object.assign(overviewBox, { image: null, answer: null, failure: "", loading: false, built: null });
+  elements.overviewList.replaceChildren();
+  elements.overviewList.hidden = true;
+  elements.overviewList.scrollTop = 0;
+  elements.overviewStatus.textContent = "";
+  elements.overviewMessage.textContent = "";
+  elements.overviewMessage.hidden = true;
+  elements.overviewRetry.hidden = true;
+}
+
+// A click on the entry point: the listing at that address.
+function openOverviewAddress(address) {
+  if (address) {
+    showAddress(address);
+  }
+}
+
+function installOverviewHandlers() {
+  elements.overviewButton.addEventListener("click", toggleOverview);
+  elements.overviewClose.addEventListener("click", closeOverview);
+  elements.overviewRetry.addEventListener("click", readOverview);
+  elements.overviewList.addEventListener("click", (event) => {
+    const node = event.target instanceof Element ? event.target.closest(".overview-go") : null;
+    if (node instanceof HTMLElement) {
+      openOverviewAddress(node.dataset.address);
+    }
+  });
+  window.addEventListener("resize", placeOverview);
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      if (event.target !== elements.overviewList) {
+        placeOverview();
       }
     },
     { capture: true, passive: true },
@@ -13651,7 +14839,10 @@ function cancelLayers() {
   const strings = escapeClosesReferences(busy) && escapeInStrings();
   // The same for the calls panel; else the references close first, then
   // the calls.
-  const found = !strings && escapeClosesReferences(busy) && escapeInFindBytes();
+  const found =
+    !strings &&
+    escapeClosesReferences(busy) &&
+    (escapeInFindBytes() || escapeInFindInstructions());
   const functions = !strings && !found && escapeClosesReferences(busy) && escapeInFunctions();
   const imports =
     !strings && !found && !functions && escapeClosesReferences(busy) && escapeInImports();
@@ -13662,12 +14853,21 @@ function cancelLayers() {
     !imports &&
     escapeClosesReferences(busy) &&
     escapeInSections();
+  const overview =
+    !strings &&
+    !found &&
+    !functions &&
+    !imports &&
+    !sections &&
+    escapeClosesReferences(busy) &&
+    escapeInOverview();
   const calls =
     !strings &&
     !found &&
     !functions &&
     !imports &&
     !sections &&
+    !overview &&
     escapeClosesReferences(busy) &&
     escapeInCalls();
   const alone =
@@ -13676,6 +14876,7 @@ function cancelLayers() {
     !functions &&
     !imports &&
     !sections &&
+    !overview &&
     !calls &&
     escapeClosesReferences({ ...busy, typing: isTextEntry(document.activeElement) });
   elements.shortcutOverlay.hidden = true;
@@ -14011,8 +15212,10 @@ async function restorePlace() {
       state.project = project;
       forgetFunctions();
       forgetFindBytes();
+      forgetFindInstructions();
       forgetImports();
       forgetSections();
+      forgetOverview();
       updateFileSummary();
       refreshNotes();
       resetPalette();
@@ -14022,8 +15225,10 @@ async function restorePlace() {
   state.project = project;
   forgetFunctions();
   forgetFindBytes();
+  forgetFindInstructions();
   forgetImports();
   forgetSections();
+  forgetOverview();
   forgetData();
   resetPalette();
   state.notes = new Map();
@@ -15648,6 +16853,25 @@ export {
   findBytesPage,
   findBytesStatus,
   findBytesWhere,
+  FIND_INSTRUCTIONS_PAGE,
+  FIND_INSTRUCTIONS_MAX_QUERY,
+  FIND_INSTRUCTIONS_MAX_WILDCARDS,
+  checkInstructionQuery,
+  findInstructionsRequest,
+  findInstructionsPage,
+  findInstructionsStatus,
+  findInstructionsWhere,
+  findInstructionsStep,
+  findInstructionsListKey,
+  findInstructionsContinues,
+  findInstructionsLine,
+  findInstructionsAfterPage,
+  findInstructionsProgress,
+  findInstructionsSearching,
+  findInstructionsProgressText,
+  readFindInstructionsResponse,
+  FIND_INSTRUCTIONS_MAX_CONTINUATIONS,
+  FIND_INSTRUCTIONS_HINT,
   stringsPage,
   stringsRequest,
   stringsStatus,
@@ -15686,6 +16910,11 @@ export {
   sectionsAnswer,
   sectionsRequest,
   sectionsStatusText,
+  overviewAnswer,
+  overviewFacts,
+  overviewNeedsRender,
+  overviewStatusText,
+  overviewRequest,
   functionsPage,
   functionsRequest,
   functionsScrollFor,

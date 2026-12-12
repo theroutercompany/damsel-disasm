@@ -25,10 +25,12 @@ mod annotation_index_tests;
 mod coverage;
 mod exports;
 mod find_bytes;
+mod find_instructions;
 mod functions;
 mod image;
 mod imports;
 mod open_path;
+mod overview;
 #[cfg(test)]
 mod project_image_tests;
 mod project_images;
@@ -154,6 +156,8 @@ struct StoredImage {
     exports: Arc<OnceLock<exports::ExportRows>>,
     /// The sections route's answer, measured by the first request.
     sections: Arc<OnceLock<serde_json::Value>>,
+    /// The overview route's answer, built by the first request.
+    overview: Arc<OnceLock<serde_json::Value>>,
     /// The file the image was read from, for an image opened by path: its
     /// requests check that it is still that file. `None` for an upload.
     origin: Option<Arc<open_path::Origin>>,
@@ -168,6 +172,7 @@ struct StoredImageHandle {
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
     sections: Arc<OnceLock<serde_json::Value>>,
+    overview: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
 }
 
@@ -178,6 +183,7 @@ impl StoredImage {
             labels: Arc::clone(&self.labels),
             exports: Arc::clone(&self.exports),
             sections: Arc::clone(&self.sections),
+            overview: Arc::clone(&self.overview),
             origin: self.origin.clone(),
         }
     }
@@ -583,6 +589,7 @@ impl ImageStore {
             labels: Arc::new(OnceLock::new()),
             exports: Arc::new(OnceLock::new()),
             sections: Arc::new(OnceLock::new()),
+            overview: Arc::new(OnceLock::new()),
             origin,
             digest,
             len,
@@ -820,6 +827,10 @@ async fn run_async(
             get(find_bytes::image_find_bytes),
         )
         .route(
+            "/api/images/{image_id}/find-instructions",
+            get(find_instructions::image_find_instructions),
+        )
+        .route(
             "/api/images/{image_id}/imports",
             get(imports::image_imports_page),
         )
@@ -830,6 +841,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/sections",
             get(sections::image_sections),
+        )
+        .route(
+            "/api/images/{image_id}/overview",
+            get(overview::image_overview),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);

@@ -1694,12 +1694,13 @@ fn decompile_applies_type_bindings() {
     std::fs::copy(repo_root().join("fixtures/bin/arm64-symbolized"), &target).unwrap();
     damsel().arg("analyze").arg(&target).assert().success();
 
-    // Baseline: raw displacement forms present.
+    // Baseline: raw displacement forms present. (`_main`'s own stores
+    // through sp are the saved fp and lr, which fold into one line.)
     let baseline = damsel()
         .arg("decompile")
         .arg(&target)
         .arg("--function")
-        .arg("_main")
+        .arg("_exported_sum")
         .arg("--format")
         .arg("json")
         .assert()
@@ -1714,7 +1715,7 @@ fn decompile_applies_type_bindings() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("*(uint64_t *)(sp + 0x10)"),
+        text.contains("*(uint32_t *)(sp + 0x8)"),
         "raw form in baseline:\n{text}"
     );
     assert!(
@@ -1729,9 +1730,9 @@ fn decompile_applies_type_bindings() {
         .arg("--struct")
         .arg("Frame")
         .arg("--field")
-        .arg("0x10:u64:saved_fp")
+        .arg("0x8:u32:second")
         .arg("--field")
-        .arg("0x18:u64:saved_lr")
+        .arg("0x4:u32:total")
         .assert()
         .success();
     damsel()
@@ -1747,7 +1748,7 @@ fn decompile_applies_type_bindings() {
         .arg("decompile")
         .arg(&target)
         .arg("--function")
-        .arg("_main")
+        .arg("_exported_sum")
         .arg("--format")
         .arg("json")
         .assert()
@@ -1761,14 +1762,14 @@ fn decompile_applies_type_bindings() {
         .map(|l| l["text"].as_str().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("sp->saved_fp"), "field named:\n{text}");
-    assert!(text.contains("sp->saved_lr"), "field named:\n{text}");
+    assert!(text.contains("sp->second"), "field named:\n{text}");
+    assert!(text.contains("sp->total"), "field named:\n{text}");
     assert!(
-        !text.contains("*(uint64_t *)(sp + 0x10)"),
+        !text.contains("*(uint32_t *)(sp + 0x8)"),
         "raw form replaced:\n{text}"
     );
     assert!(
-        !text.contains("*(uint64_t *)(sp + 0x18)"),
+        !text.contains("*(uint32_t *)(sp + 0x4)"),
         "raw form replaced:\n{text}"
     );
 

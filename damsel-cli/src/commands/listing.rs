@@ -1,6 +1,7 @@
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, IndexGuard, StringValues, analyzer_version,
     map_store_error, parse_address, project_image_source, project_json, resolve_project_dir,
+    string_byte_len,
 };
 use super::demangle::{display_from_index, display_name, display_names, report_listing_renders};
 use super::listing_source::{
@@ -375,7 +376,7 @@ pub(crate) fn handle_strings(
         .into_iter()
         .filter_map(|row| {
             let (address, len) = (row.address, row.len);
-            let value = values.value(address, len);
+            let value = values.text(address, &row.encoding, len);
             if let Some(min) = min_len {
                 let chars = value.as_deref().map(|v| v.chars().count()).unwrap_or(len);
                 if chars < min {
@@ -411,7 +412,10 @@ pub(crate) fn handle_strings(
                 serde_json::json!({
                     "address": format!("{:#x}", row.address),
                     "encoding": row.encoding,
+                    // `bytes` is the recorded length: bytes for utf8, 16-bit
+                    // units for utf16le. `byte_len` is always bytes.
                     "bytes": row.len,
+                    "byte_len": string_byte_len(&row.encoding, row.len as u64),
                     "class": row.class,
                     "value": value,
                 })

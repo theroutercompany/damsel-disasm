@@ -1868,6 +1868,11 @@ body[data-density="compact"] #instruction-rows .label-row td {
   overflow-wrap: anywhere;
 }
 
+.find-text {
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
 .find-section {
   margin-left: auto;
   color: var(--text-dim);
@@ -2375,6 +2380,74 @@ body[data-density="compact"] #instruction-rows .label-row td {
   margin-top: 2px;
   color: var(--warning);
   font-weight: 600;
+}
+
+/* The image overview is the function list's panel with a list of facts in
+   the scroll area. */
+.overview-list[hidden] {
+  display: none;
+}
+
+.overview-facts {
+  margin: 0;
+  font-size: 0.8125rem;
+}
+
+.overview-row {
+  display: grid;
+  grid-template-columns: minmax(7rem, 9rem) minmax(0, 1fr);
+  gap: 2px 10px;
+  padding: 5px 4px;
+  border-bottom: 1px dotted var(--border-weak);
+}
+
+.overview-label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.overview-value {
+  margin: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.overview-value.is-unknown {
+  color: var(--text-muted);
+  font-family: inherit;
+  font-style: italic;
+}
+
+.overview-items {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.overview-items li {
+  padding: 1px 0;
+}
+
+.overview-items .overview-more {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.overview-go {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--interactive);
+  font: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.overview-go:focus-visible {
+  outline: 2px solid var(--interactive);
+  outline-offset: 2px;
 }
 
 @media (max-width: 80rem) {

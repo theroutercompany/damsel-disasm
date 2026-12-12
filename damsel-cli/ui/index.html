@@ -196,6 +196,14 @@
               >Find bytes</button>
               <button
                 class="tool-button"
+                id="find-insns-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="find-insns-pane"
+                title="Find instructions by their text in the image (a)"
+              >Find instructions</button>
+              <button
+                class="tool-button"
                 id="strings-button"
                 type="button"
                 aria-pressed="false"
@@ -230,6 +238,15 @@
                 title="The sections of the image with flags, sizes and entropy (e)"
                 hidden
               >Sections</button>
+              <button
+                class="tool-button"
+                id="overview-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="overview-pane"
+                title="The format, entry point, libraries and more of the image (o)"
+                hidden
+              >Overview</button>
               <button
                 class="tool-button"
                 id="calls-button"
@@ -392,6 +409,45 @@
                 <button class="tool-button" id="find-bytes-more" type="button" hidden>More</button>
               </div>
             </section>
+            <section class="find-pane" id="find-insns-pane" aria-labelledby="find-insns-title" hidden>
+              <div class="section-head find-head">
+                <p class="micro-label">Image</p>
+                <h2 id="find-insns-title">Find instructions</h2>
+                <button class="bookmark-remove find-close" id="find-insns-close" type="button" title="Close the search (Esc)" aria-label="Close the instruction search">×</button>
+              </div>
+              <form class="find-tools" id="find-insns-form" autocomplete="off">
+                <input
+                  id="find-insns-query"
+                  class="mono"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="mrs * tpidr_el0"
+                  title="A mnemonic and operands as the listing shows them, with * for any text. Case and spaces in the operands do not matter."
+                  aria-label="Instruction query: a mnemonic and operands, with * for any text"
+                  aria-describedby="find-insns-hint"
+                >
+                <select id="find-insns-section" aria-label="Section to search">
+                  <option value="">All code</option>
+                </select>
+                <button class="tool-button" id="find-insns-run" type="submit">Find</button>
+              </form>
+              <p class="find-hint" id="find-insns-hint">A mnemonic and operands as the listing shows them; <code>*</code> matches any text. Immediates show as <code>#0x…</code> (<code>mov x0, #0x1</code>), and a space before <code>[</code> or <code>#</code> is optional (<code>nop[rax]</code>).</p>
+              <p class="find-status" id="find-insns-status" role="status" aria-live="polite"></p>
+              <p class="find-status" id="find-insns-progress"></p>
+              <p class="find-message" id="find-insns-message" role="alert" hidden></p>
+              <ol
+                class="find-list"
+                id="find-insns-list"
+                role="listbox"
+                tabindex="0"
+                aria-labelledby="find-insns-title"
+              ></ol>
+              <div class="find-paging">
+                <button class="tool-button" id="find-insns-more" type="button" hidden>More</button>
+                <button class="tool-button" id="find-insns-stop" type="button" hidden>Stop</button>
+              </div>
+            </section>
             <section class="strings-pane" id="strings-pane" aria-labelledby="strings-title" hidden>
               <div class="section-head strings-head">
                 <p class="micro-label">Project</p>
@@ -522,6 +578,19 @@
                   <tbody id="sections-rows"></tbody>
                 </table>
               </div>
+            </section>
+            <section class="functions-pane overview-pane" id="overview-pane" aria-labelledby="overview-title" hidden>
+              <div class="section-head functions-head">
+                <p class="micro-label">Image</p>
+                <h2 id="overview-title">Image overview</h2>
+                <button class="bookmark-remove functions-close" id="overview-close" type="button" title="Close the overview (Esc)" aria-label="Close the overview">×</button>
+              </div>
+              <div class="functions-bar">
+                <p class="functions-status" id="overview-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="overview-retry" type="button" hidden>Try again</button>
+              </div>
+              <p class="functions-message" id="overview-message" role="alert" hidden></p>
+              <div class="functions-list overview-list" id="overview-list" tabindex="0" hidden></div>
             </section>
             <header class="pane-header">
               <div>

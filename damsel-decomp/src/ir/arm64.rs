@@ -643,8 +643,10 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         }
     };
 
+    let mut mnemonics = std::collections::BTreeMap::new();
     for instruction in instructions {
         let lower = instruction.mnemonic.to_ascii_lowercase();
+        mnemonics.insert(instruction.address, lower.clone());
         // Indirect calls (blr family) flow like direct calls: a Call
         // statement in the block, not a terminator — the callee returns.
         let is_boundary = damsel_core::semantics_arm64::is_cfg_boundary(&lower)
@@ -794,6 +796,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         blocks,
         instruction_count: instructions.len(),
         unknown_count,
+        mnemonics,
     }
 }
 

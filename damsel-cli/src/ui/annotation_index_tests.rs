@@ -188,6 +188,7 @@ fn store_of(count: usize) -> (super::StoreInner, usize) {
                 labels: Arc::new(std::sync::OnceLock::new()),
                 exports: Arc::new(std::sync::OnceLock::new()),
                 sections: Arc::new(std::sync::OnceLock::new()),
+                overview: Arc::new(std::sync::OnceLock::new()),
                 origin: None,
                 digest: at as u64,
                 len: length,
