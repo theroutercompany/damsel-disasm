@@ -239,6 +239,14 @@ public final class WorkbenchStore: ObservableObject {
     @Published public private(set) var coverageDetail: ProjectCoverageDetail?
     /// How far the ranges of the opened section are.
     @Published public private(set) var coverageDetailLoad: ProjectCoverageLoad = .idle
+    // MARK: Bytes navigator state (issue 537)
+    /// The pattern the field of the Bytes navigator shows. The server is
+    /// asked when the field is submitted, not when it changes.
+    @Published public var findBytesPattern = ""
+    /// The section the Bytes navigator searches, empty for every section.
+    @Published public var findBytesSection = ""
+    /// The answer of the last search, with the pages that Load More added.
+    @Published public private(set) var findBytes = FindBytesState()
     // MARK: Calls panel state (issue 402)
     /// True while the Calls panel shows in the inspector.
     @Published public private(set) var showsCallsPanel = false
@@ -294,6 +302,10 @@ public final class WorkbenchStore: ObservableObject {
     private var projectCoverageRequestID = 0
     /// The same for the ranges of one section.
     private var coverageDetailRequestID = 0
+    /// Counts the searches and the pages of the Bytes navigator, and the
+    /// images and projects that were shown. An answer for an older count is
+    /// dropped (issue 537).
+    private var findBytesRequestID = 0
     /// Counts the texts of the Search list, and the images and projects
     /// that were shown. An answer for an older count is dropped
     /// (issue 489).
@@ -4590,6 +4602,8 @@ public final class WorkbenchStore: ObservableObject {
         resetProjectCalls()
         // So does the coverage.
         resetProjectCoverage()
+        // So does the byte search.
+        resetFindBytes()
         // So does the summary of the function.
         resetFunctionSummary()
         // So does the search.
@@ -5761,6 +5775,129 @@ extension WorkbenchStore {
         projectCoverageSections = []
         projectCoverageLoad = .idle
         closeCoverageSection()
+    }
+}
+
+// MARK: - Find bytes (issue 537)
+
+@MainActor
+extension WorkbenchStore {
+    /// Searches the pattern of the field from the start of the image, in
+    /// the section the filter names, in place of the rows that were
+    /// listed. A pattern that is no pattern asks nothing and says why. An
+    /// answer that arrives after a newer search, or after another image
+    /// was shown, is dropped. A refusal shows the message of the server.
+    public func searchBytes() async {
+        findBytesRequestID += 1
+        let requestID = findBytesRequestID
+        let text = findBytesPattern
+        let section = findBytesSection
+        var state = FindBytesState()
+        state.pattern = text
+        state.section = section
+        if let message = FindBytesPattern.problem(in: text) {
+            state.load = .failed(message)
+            findBytes = state
+            return
+        }
+        guard let imageId = loadedImage?.imageId else {
+            state.load = .failed(FindBytesPattern.noImageMessage)
+            findBytes = state
+            return
+        }
+        state.load = .loading
+        findBytes = state
+        await requestBytes(
+            imageId: imageId,
+            pattern: text,
+            section: section,
+            after: nil,
+            requestID: requestID,
+            keeping: []
+        )
+    }
+
+    /// Asks for the next page of the last search and adds its matches to
+    /// the rows. Nothing happens while a request runs or when the last
+    /// answer reached the end.
+    public func loadMoreBytes() async {
+        guard findBytes.load != .loading,
+              findBytes.truncated,
+              let next = findBytes.next,
+              let imageId = loadedImage?.imageId
+        else {
+            return
+        }
+        findBytesRequestID += 1
+        let requestID = findBytesRequestID
+        let kept = findBytes.matches
+        findBytes.load = .loading
+        await requestBytes(
+            imageId: imageId,
+            pattern: findBytes.pattern,
+            section: findBytes.section,
+            after: next,
+            requestID: requestID,
+            keeping: kept
+        )
+    }
+
+    private func requestBytes(
+        imageId: String,
+        pattern: String,
+        section: String,
+        after: UInt64?,
+        requestID: Int,
+        keeping kept: [FindBytesMatch]
+    ) async {
+        await bootstrap()
+        guard requestID == findBytesRequestID, loadedImage?.imageId == imageId else {
+            return
+        }
+        guard let client else {
+            findBytes.load = .failed(FindBytesPattern.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.findBytes(
+                imageId: imageId,
+                pattern: pattern,
+                section: section.isEmpty ? nil : section,
+                after: after,
+                limit: FindBytesPattern.pageSize
+            )
+            guard requestID == findBytesRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            findBytes.matches = kept + answer.matches
+            findBytes.truncated = answer.truncated
+            findBytes.next = answer.next
+            findBytes.stopped = answer.stopped
+            findBytes.load = .loaded
+        } catch {
+            guard requestID == findBytesRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            // The rows that were listed stay, and so does Load More.
+            findBytes.load = .failed(error.localizedDescription)
+        }
+    }
+
+    /// A click on a match: goes to its address on the jump path, so Back
+    /// returns. Returns false when the jump did not happen.
+    @discardableResult
+    public func openFindBytesMatch(_ match: FindBytesMatch) async -> Bool {
+        await jumpReportingResult(to: match.address)
+    }
+
+    /// Empties the Bytes navigator for another image or project. An answer
+    /// that is still on its way is dropped. The navigator that was chosen
+    /// stays.
+    fileprivate func resetFindBytes() {
+        findBytesRequestID += 1
+        findBytes = FindBytesState()
+        findBytesPattern = ""
+        findBytesSection = ""
     }
 }
 

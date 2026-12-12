@@ -220,7 +220,7 @@ final class CoverageNavigatorTests: XCTestCase {
     // MARK: - Rules of the list
 
     func testNavigatorHasACoverageChoice() {
-        XCTAssertEqual(ProjectNavigator.allCases.map(\.title), ["Functions", "Strings", "Search", "Coverage"])
+        XCTAssertEqual(ProjectNavigator.allCases.map(\.title), ["Functions", "Strings", "Search", "Coverage", "Bytes"])
         XCTAssertEqual(ProjectNavigator.coverage.rawValue, "coverage")
         XCTAssertEqual(ProjectNavigator.coverage.title, "Coverage")
         XCTAssertEqual(ProjectCoverageList.bucketCount, 64)
