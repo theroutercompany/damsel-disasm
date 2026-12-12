@@ -83,7 +83,7 @@ struct FindBytesPane: View {
                             }
                         )
                     }
-                    if let note = FindBytesPattern.stoppedNote(stopped: state.stopped) {
+                    if state.next != nil, let note = FindBytesPattern.stoppedNote(stopped: state.stopped) {
                         Text(note)
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
