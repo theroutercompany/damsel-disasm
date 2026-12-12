@@ -8,6 +8,27 @@ GitHub prerelease conventions:
 
 ## [Unreleased]
 
+### Changed
+- `query --callers-of/--callees-of` and `callgraph --root` find a function
+  given by name through the navigation index when it answers, as fast as by
+  address (0.3 s to 4 ms on a project with 100,000 functions); the errors
+  (unknown, ambiguous, with their suggestions) are unchanged. `summary` already
+  did this and is not changed. Effects on the index: with `auto` or
+  `require`, a busy, unopenable or damaged index is now reported
+  (`store_error`) before an unknown or ambiguous name (`function_not_found`,
+  `ambiguous_function`), because the index is opened and read first; with
+  `auto`, an unknown name now builds a missing index, as any successful
+  query does.
+  The JSON of `query` trees and `callgraph` is written as it is produced with
+  the same bytes: a 1,000,000-node answer peaks at 80 MB, not 1.8 GB.
+  The MCP tool `damsel_query` takes `callees_of`, `depth` (1 to 32) and
+  `max_nodes` (1 to 1000000). For depth above 1 it stops the walk at the
+  nodes its `max_bytes` can show, so a request for 1,000,000 nodes no longer
+  makes the server hold 1 GB; a depth-1 list is not cut, so its
+  `omitted_rows` stays exact. A tree over `max_bytes` keeps its first nodes
+  level by level (`truncated: true`, `omitted_rows` under `/tree`) instead of
+  only its root.
+
 ## [1.0.0] - 2026-12-12
 
 First stable release. damsel analyzes Mach-O (including dyld shared caches)
@@ -409,25 +430,6 @@ the owner states.
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
-- `query --callers-of/--callees-of` and `callgraph --root` find a function
-  given by name through the navigation index when it answers, as fast as by
-  address (0.3 s to 4 ms on a project with 100,000 functions); the errors
-  (unknown, ambiguous, with their suggestions) are unchanged. `summary` already
-  did this and is not changed. Effects on the index: with `auto` or
-  `require`, a busy, unopenable or damaged index is now reported
-  (`store_error`) before an unknown or ambiguous name (`function_not_found`,
-  `ambiguous_function`), because the index is opened and read first; with
-  `auto`, an unknown name now builds a missing index, as any successful
-  query does.
-  The JSON of `query` trees and `callgraph` is written as it is produced with
-  the same bytes: a 1,000,000-node answer peaks at 80 MB, not 1.8 GB.
-  The MCP tool `damsel_query` takes `callees_of`, `depth` (1 to 32) and
-  `max_nodes` (1 to 1000000). For depth above 1 it stops the walk at the
-  nodes its `max_bytes` can show, so a request for 1,000,000 nodes no longer
-  makes the server hold 1 GB; a depth-1 list is not cut, so its
-  `omitted_rows` stays exact. A tree over `max_bytes` keeps its first nodes
-  level by level (`truncated: true`, `omitted_rows` under `/tree`) instead of
-  only its root.
 - A Mach-O file with a malformed optional dyld table now loads. The bind
   and lazy bind streams, the export trie, the chained fixups, the indirect
   symbol table and the stub helpers are skipped when they cannot be read,
