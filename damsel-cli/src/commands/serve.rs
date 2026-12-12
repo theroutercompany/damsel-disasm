@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 #[group(id = "Ui")]
+#[command(about = "Open the web interface for a binary or an analyzed project")]
 pub(crate) struct UiArgs {
     #[arg(long, default_value_t = 4317)]
     port: u16,
@@ -34,7 +35,7 @@ pub(crate) fn handle_ui(args: UiArgs) -> Result<(), CliRunError> {
 
 #[derive(Debug, Args)]
 #[group(id = "Serve")]
-#[command(about = "Run as an MCP server exposing typed analysis tools (Wave 7)")]
+#[command(about = "Run as an MCP server exposing typed analysis tools")]
 pub(crate) struct ServeArgs {
     #[arg(
         long,

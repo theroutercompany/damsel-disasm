@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 #[group(id = "Recon")]
-#[command(about = "First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)")]
+#[command(about = "First-touch triage: stripped-ness, entropy, packers, anti-analysis ")]
 pub(crate) struct ReconArgs {
     pub(crate) path: PathBuf,
 }
@@ -139,6 +139,7 @@ pub(crate) fn handle_recon(
 
 #[derive(Debug, Args)]
 #[group(id = "Identify")]
+#[command(about = "Name the functions of a project that match a known library corpus")]
 pub(crate) struct IdentifyArgs {
     pub(crate) project: PathBuf,
     #[arg(long, help = "Minimum match score (0.0-1.0)")]
@@ -565,6 +566,7 @@ fn strings_per_function(
 
 #[derive(Debug, Args)]
 #[group(id = "CorpusExport")]
+#[command(about = "Write the functions of a project as a library corpus for `identify`")]
 pub(crate) struct CorpusExportArgs {
     pub(crate) project: PathBuf,
     #[arg(long, help = "Output corpus file (JSON)")]
