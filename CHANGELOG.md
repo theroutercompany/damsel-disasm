@@ -10,6 +10,10 @@ GitHub prerelease conventions:
 
 ### Fixed
 
+- Mach-O load: a fault of the indirect symbol table always degrades to an
+  `indirect_symbols` load diagnostic. It was a load error when the name of an
+  unrelated local symbol could not be read. An unreadable name of a symbol the
+  table names is still a load error (#600).
 - Mach-O disassembly: the `import` annotation and import reference of a call
   to an imported symbol name the import with the exact name of the call target.
   Imports whose names differ only in case or leading underscores (`_exit_like`,

@@ -147,7 +147,9 @@ fn load_from_source(
         &mut dyld.metadata,
         &mut diagnostics,
     ) {
-        if !symbol_names_readable(&object_file) {
+        // A fault of the table itself degrades. Only a symbol the table
+        // names, with a name that cannot be read, is a symbol table fault.
+        if !indirect_symbol_names_readable(&object_file, symbol_strings.as_ref()) {
             return Err(error);
         }
         (dyld.metadata.import_bindings, dyld.metadata.stubs) = before;
@@ -870,6 +872,39 @@ fn map_symbol_kind(kind: object::SymbolKind) -> SymbolKind {
 /// is a load error.
 fn symbol_names_readable<'a>(file: &object::File<'a, &'a [u8]>) -> bool {
     file.symbols().all(|symbol| symbol.name_bytes().is_ok())
+}
+
+/// True when the name of every symbol that the indirect symbol table
+/// points at can be read. A table that cannot be read, or an entry past the
+/// symbol table, names no symbol: that is a fault of the table, and the
+/// names of the symbols it does not use do not matter.
+fn indirect_symbol_names_readable<'a>(file: &object::File<'a, &'a [u8]>, bytes: &[u8]) -> bool {
+    let Ok(macho_file) = MachOFile64::<object::Endianness, &[u8]>::parse(bytes) else {
+        return true;
+    };
+    let Ok(endian) = macho_file.macho_header().endian() else {
+        return true;
+    };
+    let Ok(mut commands) = macho_file.macho_load_commands() else {
+        return true;
+    };
+    let mut table = None;
+    while let Ok(Some(command)) = commands.next() {
+        if let Ok(Some(dysymtab)) = command.dysymtab() {
+            table = dysymtab.indirect_symbols(endian, bytes).ok();
+            break;
+        }
+    }
+    let Some(table) = table else {
+        return true;
+    };
+    table.iter().all(|entry| {
+        let index = entry.get(endian).0;
+        is_special_indirect_symbol(index)
+            || file
+                .symbol_by_index(SymbolIndex(index as usize))
+                .map_or(true, |symbol| symbol.name_bytes().is_ok())
+    })
 }
 
 fn collect_imports<'a>(
