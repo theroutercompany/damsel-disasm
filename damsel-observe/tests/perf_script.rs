@@ -257,7 +257,9 @@ fn modules_are_limited_and_a_frame_past_the_limit_says_so() {
 #[test]
 fn a_line_past_the_limit_is_skipped_whole_and_counted() {
     let long = "x".repeat(10_000);
-    let text = format!("{HEADER}\t   401000 (/{long}+0x1000)\n\t   401010 (/bin/x+0x1010)\n");
+    let text = format!(
+        "{HEADER}\t   401000 (/bin/x+0x1000)\n\t   401005 (/{long}+0x1000)\n\t   401010 (/bin/x+0x1010)\n"
+    );
     let profile = parse(
         &text,
         PerfLimits {
@@ -267,7 +269,9 @@ fn a_line_past_the_limit_is_skipped_whole_and_counted() {
     );
     assert_eq!(profile.long_lines, 1);
     assert_eq!(profile.frames.len(), 1);
-    assert_eq!(profile.frames[0].offset, 0x1010);
+    assert_eq!(profile.frames[0].offset, 0x1000);
+    // What follows is not the rest of the sample before the long line.
+    assert_eq!(profile.unknown_lines, 1);
 }
 
 #[test]

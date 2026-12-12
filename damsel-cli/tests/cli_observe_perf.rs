@@ -828,6 +828,93 @@ mod live {
         assert!(!alive(pid.trim()), "the program is still running");
     }
 
+    fn run_stopped(dir: &Path, seconds: &str, shell: &str) -> Value {
+        json_of(
+            damsel()
+                .args([
+                    "observe",
+                    "perf",
+                    "--format",
+                    "json",
+                    "--max-seconds",
+                    seconds,
+                    "--frequency",
+                    "999",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                ])
+                .arg(shell)
+                .current_dir(dir),
+        )
+    }
+
+    #[test]
+    fn the_program_a_shell_wrapper_started_is_stopped_with_it_when_the_time_is_up() {
+        let _alone = alone();
+        if let Err(reason) = perf_here() {
+            eprintln!("skipped: perf cannot record here: {reason}");
+            return;
+        }
+        let dir = work_dir("wrapper");
+        let pidfile = dir.join("inner.pid");
+        let _guard = KillOnDrop(pidfile.clone());
+        let inner = dir.join("inner.sh");
+        std::fs::write(
+            &inner,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nwhile :; do :; done\n",
+                pidfile.display()
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let report = run_stopped(
+            &dir,
+            "2",
+            &format!("exec >/dev/null 2>&1; {}; echo done", inner.display()),
+        );
+        assert_eq!(report["run"]["stopped_early"], "time", "{report:#}");
+        let pid = std::fs::read_to_string(&pidfile).expect("pid");
+        assert!(
+            !alive(pid.trim()),
+            "the program the wrapper started is still running"
+        );
+    }
+
+    #[test]
+    fn a_background_child_that_ignores_sigterm_is_killed_when_the_run_is_stopped() {
+        let _alone = alone();
+        if let Err(reason) = perf_here() {
+            eprintln!("skipped: perf cannot record here: {reason}");
+            return;
+        }
+        let dir = work_dir("background");
+        let background = dir.join("background.pid");
+        let foreground = dir.join("foreground.pid");
+        let _guard_background = KillOnDrop(background.clone());
+        let _guard_foreground = KillOnDrop(foreground.clone());
+        let ignterm = dir.join("ignterm.sh");
+        std::fs::write(
+            &ignterm,
+            "#!/bin/sh\necho $$ > \"$1\"\ntrap '' TERM\nwhile :; do :; done\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&ignterm, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let shell = format!(
+            "exec >/dev/null 2>&1; {0} {1} & exec {0} {2}",
+            ignterm.display(),
+            background.display(),
+            foreground.display()
+        );
+        let report = run_stopped(&dir, "2", &shell);
+        assert_eq!(report["run"]["stopped_early"], "time", "{report:#}");
+        let pid = std::fs::read_to_string(&background).expect("pid");
+        assert!(!alive(pid.trim()), "the background child is still running");
+        let pid = std::fs::read_to_string(&foreground).expect("pid");
+        assert!(!alive(pid.trim()), "the program is still running");
+    }
+
     #[test]
     fn a_program_that_cannot_be_started_is_said_not_to_have_started() {
         let _alone = alone();
@@ -848,6 +935,29 @@ mod live {
         );
         assert!(error.contains("tool_failed"), "{error}");
         assert!(error.contains("did not start"), "{error}");
+    }
+
+    #[test]
+    fn the_name_of_a_program_that_did_not_start_cannot_drive_the_terminal() {
+        use std::os::unix::ffi::OsStrExt;
+        let _alone = alone();
+        if let Err(reason) = perf_here() {
+            eprintln!("skipped: perf cannot record here: {reason}");
+            return;
+        }
+        let output = damsel()
+            .args(["observe", "perf", "--"])
+            .arg(std::ffi::OsStr::from_bytes(b"/nonexistent/\x1b[2Jprogram"))
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        let text = [output.stdout, output.stderr].concat();
+        assert!(
+            String::from_utf8_lossy(&text).contains("did not start"),
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+        assert!(!text.contains(&0x1b), "an escape reached the terminal");
     }
 
     #[test]

@@ -441,6 +441,36 @@ fn the_input_that_was_not_understood_and_the_limits_that_were_hit_are_in_the_not
 }
 
 #[test]
+fn event_names_cut_are_counted_by_line_and_names_that_share_their_start_are_said_to_be_one() {
+    let same = "e".repeat(128);
+    let mut text = String::new();
+    for (at, suffix) in ["A", "A", "B"].iter().enumerate() {
+        text.push_str(&format!(
+            "prog 1/1 1.00000{at}: 1 {same}{suffix}: \n\t   401000 (/work/t+0x1000)\n\n"
+        ));
+    }
+    let profile = parse_script(text.as_bytes(), PerfLimits::default()).expect("parse");
+    let report = heat(&profile, &mut files(&[("/work/t", t_image())]));
+    assert_eq!(report.samples, 3, "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("on 3 sample lines")),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("share their first 128 bytes")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
 fn an_empty_profile_is_a_report_of_no_samples_and_a_note() {
     let profile = parse_script(&b""[..], PerfLimits::default()).expect("parse");
     let report = heat(&profile, &mut files(&[]));
