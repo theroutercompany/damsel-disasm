@@ -699,7 +699,7 @@ fn a_note_outside_every_function_has_no_holder() {
 fn a_project_over_the_cap_is_listed_truncated() {
     let project = Project::new("cap");
     project.write_cli_notes();
-    let server = project.serve_with(&[("DAMSEL_UI_ANNOTATIONS_CAP", "3")]);
+    let server = project.serve_with(&[("DAMSEL_DEBUG_UI_ANNOTATIONS_CAP", "3")]);
     let (image, _) = server.bound_image();
     let answer = list(&server, &image, "");
     assert_eq!(answer["total"], 3, "{answer}");
@@ -769,4 +769,46 @@ fn limit_all_answers_every_match_once() {
     assert_eq!(rows(&all), all_rows(), "{all}");
     let some = list(&server, &image, "?limit=all&kind=rename");
     assert_eq!(some["annotations"].as_array().unwrap().len(), 3);
+}
+
+// Review 2, note 7: `object` selects one object exactly, not by text.
+#[test]
+fn object_selects_exactly_one_object() {
+    let project = Project::new("object");
+    project.put_notes(
+        "ui",
+        &[
+            ("function:0x1000004b8".to_string(), AnnotationKind::Rename, "exact".into()),
+            ("function:0x1000004b80".to_string(), AnnotationKind::Rename, "longer".into()),
+            ("function:0x1000004b8".to_string(), AnnotationKind::Comment, "a comment".into()),
+        ],
+    );
+    let server = project.serve();
+    let (image, _) = server.bound_image();
+    let answer = list(&server, &image, "?object=function%3A0x1000004b8&kind=rename");
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert_eq!(answer["annotations"][0]["value"], "exact", "{answer}");
+    let both = list(&server, &image, "?object=function%3A0x1000004b8");
+    assert_eq!(both["total"], 2, "{both}");
+    let none = list(&server, &image, "?object=function%3A0x1");
+    assert_eq!(none["total"], 0, "{none}");
+    // An empty `object` selects nothing in particular.
+    assert_eq!(list(&server, &image, "?object=")["total"], 3);
+}
+
+// Review 2, note 3: `limit=all` stops at a byte budget of row text.
+#[test]
+fn limit_all_stops_at_the_byte_budget_and_says_so() {
+    let project = Project::new("budget");
+    project.put_notes("ui", &many_notes(5));
+    // "note N" is 6 bytes: three rows fit in 20 bytes, the fourth does not.
+    let server = project.serve_with(&[("DAMSEL_DEBUG_UI_ANNOTATIONS_BYTES", "20")]);
+    let (image, _) = server.bound_image();
+    let all = list(&server, &image, "?limit=all");
+    assert_eq!(all["annotations"].as_array().unwrap().len(), 3, "{all}");
+    assert_eq!(all["truncated"], true, "{all}");
+    // A page is not cut by the budget.
+    let page = list(&server, &image, "?limit=100");
+    assert_eq!(page["annotations"].as_array().unwrap().len(), 5, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
 }

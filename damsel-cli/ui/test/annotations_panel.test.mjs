@@ -529,3 +529,61 @@ test("annotations_panel_is_wired_into_the_page_like_the_other_panels", () => {
   assert.ok(!/innerHTML|insertAdjacentHTML|outerHTML/.test(block), "no markup is written");
   assert.ok(block.includes("textContent"));
 });
+
+test("annotations_request_can_select_one_object", async () => {
+  const { annotationsRequest } = await loadApp();
+  assert.equal(
+    annotationsRequest("7", { object: "function:0x1000004b8", kind: "rename", limit: 1 }),
+    "/api/images/7/annotations?limit=1&offset=0&kind=rename&object=function%3A0x1000004b8",
+  );
+  assert.equal(annotationsRequest("7", { object: "" }), "/api/images/7/annotations?limit=100&offset=0");
+});
+
+test("a_delete_the_server_does_not_find_rereads_the_list", async () => {
+  const { annotationRefusalFollowUp } = await loadApp();
+  // Another process removed the note: the row on screen is stale.
+  assert.equal(annotationRefusalFollowUp(404, "annotation_not_found"), "reread");
+  assert.equal(annotationRefusalFollowUp(404, "image_not_found"), "none");
+  assert.equal(annotationRefusalFollowUp(500, "annotation_not_found"), "none");
+  assert.equal(annotationRefusalFollowUp(400, "invalid_args"), "none");
+});
+
+test("after_a_restore_the_list_is_read_again_or_focus_returns_to_the_row", async () => {
+  const { annotationsRestoreFollowUp } = await loadApp();
+  const rows = [
+    entry("comment", "a", { address: "0x1000004c0", object: "function:0x1000004c0" }),
+    entry("rename", "entry"),
+    entry("comment", "mine"),
+  ];
+  // A conflict: the other writer's rename shows after a read.
+  assert.deepEqual(annotationsRestoreFollowUp({ outcome: "conflict", row: rows[1] }, rows), {
+    reread: true,
+    focus: null,
+  });
+  // A restore: the list is read by the caller; focus goes to the row.
+  assert.deepEqual(annotationsRestoreFollowUp({ outcome: "restored", row: entry("comment", "mine") }, rows), {
+    reread: false,
+    focus: 2,
+  });
+  // A row that is not on the page leaves the focus alone.
+  assert.deepEqual(annotationsRestoreFollowUp({ outcome: "restored", row: entry("tag", "gone") }, rows), {
+    reread: false,
+    focus: null,
+  });
+  for (const outcome of ["failed", "hold", "server", "stale"]) {
+    assert.deepEqual(annotationsRestoreFollowUp({ outcome, row: rows[0] }, rows), { reread: false, focus: null });
+  }
+});
+
+test("the_shortcut_help_says_a_press_after_a_restore_is_held", async () => {
+  const { SHORTCUTS } = await loadApp();
+  const command = SHORTCUTS.find((entry) => entry.action === "annotations");
+  assert.match(command.description, /held|hold/i);
+  assert.match(command.description, /Ctrl\+Z/);
+});
+
+test("the_markdown_heading_does_not_escape_a_pipe", async () => {
+  const { annotationsMarkdown } = await loadApp();
+  const markdown = annotationsMarkdown([entry("comment", "x")], { project: "a|b" });
+  assert.equal(markdown.split("\n")[0], "# Annotations of `a|b`");
+});
