@@ -14,14 +14,18 @@ use object::{ReadRef, SymbolIndex};
 
 // The special two-level library ordinals of an undefined symbol (the
 // reserved constants of `macho::SymbolLibrary`).
-const SELF_LIBRARY_ORDINAL: u8 = 0x00;
-const DYNAMIC_LOOKUP_ORDINAL: u8 = 0xfe;
-const EXECUTABLE_ORDINAL: u8 = 0xff;
+pub(crate) const SELF_LIBRARY_ORDINAL: u8 = macho::SELF_LIBRARY_ORDINAL.0;
+pub(crate) const DYNAMIC_LOOKUP_ORDINAL: u8 = macho::DYNAMIC_LOOKUP_ORDINAL.0;
+pub(crate) const EXECUTABLE_ORDINAL: u8 = macho::EXECUTABLE_ORDINAL.0;
+/// With this many libraries linked, 0xfe is ambiguous: the 254th library or
+/// dynamic lookup.
+pub(crate) const AMBIGUOUS_LIBRARY_COUNT: usize = 254;
 
 /// An import read from the symbol table.
 pub(crate) struct SymbolImport<'data> {
     library: &'data [u8],
     name: &'data [u8],
+    ambiguous_lookup: bool,
 }
 
 impl<'data> SymbolImport<'data> {
@@ -31,6 +35,13 @@ impl<'data> SymbolImport<'data> {
 
     pub(crate) fn name(&self) -> &'data [u8] {
         self.name
+    }
+
+    /// True when the ordinal is 0xfe and 254 or more libraries are linked:
+    /// `library` is then the 254th library, and the bind rows of the symbol
+    /// may name dynamic lookup instead.
+    pub(crate) fn ambiguous_lookup(&self) -> bool {
+        self.ambiguous_lookup
     }
 }
 
@@ -120,17 +131,22 @@ where
             let name = symbol
                 .name(endian, strings)
                 .map_err(|error| error.to_string())?;
+            let mut ambiguous_lookup = false;
             let library = if twolevel {
                 // The special ordinals name no entry of `libraries`; they
                 // get the names the bind readers give them.
                 match symbol.library_ordinal(endian).0 {
                     SELF_LIBRARY_ORDINAL => SELF_DYLIB.as_bytes(),
-                    // Legacy rule: 0xfe names the 254th library when that
-                    // many are linked (`libraries` has a leading slot).
-                    DYNAMIC_LOOKUP_ORDINAL
-                        if libraries.len() <= usize::from(DYNAMIC_LOOKUP_ORDINAL) =>
-                    {
+                    // 0xfe is dynamic lookup, unless 254 libraries are linked
+                    // (`libraries` has a leading slot): then it is read as
+                    // the 254th library and flagged, and the bind rows may
+                    // overrule it.
+                    DYNAMIC_LOOKUP_ORDINAL if libraries.len() <= AMBIGUOUS_LIBRARY_COUNT => {
                         FLAT_LOOKUP_DYLIB.as_bytes()
+                    }
+                    DYNAMIC_LOOKUP_ORDINAL => {
+                        ambiguous_lookup = true;
+                        libraries[usize::from(DYNAMIC_LOOKUP_ORDINAL)]
                     }
                     EXECUTABLE_ORDINAL => MAIN_EXECUTABLE_DYLIB.as_bytes(),
                     ordinal => libraries
@@ -141,7 +157,11 @@ where
             } else {
                 &[]
             };
-            imports.push(SymbolImport { library, name });
+            imports.push(SymbolImport {
+                library,
+                name,
+                ambiguous_lookup,
+            });
         }
     }
     Ok(imports)

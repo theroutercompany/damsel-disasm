@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 const LIB254: &str = "@rpath/libml254.dylib";
 
 fn load() -> BinaryImage {
-    let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../fixtures/bin/classic-many-libs");
+    let path: PathBuf =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/classic-many-libs");
     load_bytes(None, std::fs::read(path).expect("read fixture"))
         .expect("classic-many-libs must load")
 }
@@ -34,7 +34,10 @@ fn ambiguous_ordinal_is_decided_by_the_bind_rows() {
     let image = load();
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
     assert_eq!(dylibs_of(&image, "_ml_f254"), vec![LIB254.to_string()]);
-    assert_eq!(dylibs_of(&image, "_ml_missing"), vec!["flat-lookup".to_string()]);
+    assert_eq!(
+        dylibs_of(&image, "_ml_missing"),
+        vec!["flat-lookup".to_string()]
+    );
     assert_eq!(
         dylibs_of(&image, "dyld_stub_binder"),
         vec!["flat-lookup".to_string()]
@@ -69,6 +72,9 @@ fn ambiguous_ordinal_names_the_stubs_and_bindings_by_the_bind_rows() {
             .map(|binding| binding.dylib.as_str())
             .collect::<Vec<_>>();
         assert!(!bound.is_empty(), "no bind for {name}");
-        assert!(bound.iter().all(|found| *found == dylib), "{name}: {bound:?}");
+        assert!(
+            bound.iter().all(|found| *found == dylib),
+            "{name}: {bound:?}"
+        );
     }
 }

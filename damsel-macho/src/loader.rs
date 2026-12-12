@@ -867,6 +867,8 @@ fn collect_imports<'a>(
     for import in file_imports {
         let dylib = if import.library().is_empty() {
             Cow::Borrowed(dylib_fallback)
+        } else if import.ambiguous_lookup() && bind_names_flat_lookup(binds, import.name()) {
+            Cow::Borrowed(FLAT_LOOKUP_DYLIB)
         } else {
             String::from_utf8_lossy(import.library())
         };
@@ -896,6 +898,26 @@ fn collect_imports<'a>(
         ))
     });
     Ok(imports)
+}
+
+/// For an ambiguous ordinal 0xfe (254 or more libraries), true when the bind
+/// rows of the symbol name dynamic lookup and not its library. Without a bind
+/// row the legacy reading (the 254th library) stands.
+fn bind_names_flat_lookup(binds: &[BindRecord<'_>], name: &[u8]) -> bool {
+    let name = normalize_import_name(&String::from_utf8_lossy(name));
+    let mut flat = false;
+    let mut library = false;
+    for bind in binds
+        .iter()
+        .filter(|bind| normalize_import_name(bind.name) == name)
+    {
+        if bind.dylib == FLAT_LOOKUP_DYLIB {
+            flat = true;
+        } else {
+            library = true;
+        }
+    }
+    flat && !library
 }
 
 fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
@@ -1014,7 +1036,7 @@ fn augment_dysymtab_bindings_and_stubs(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
+    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho, binds);
 
     let mut pointer_slots_by_symbol_index = BTreeMap::<u32, Vec<PointerSlotMetadata>>::new();
     for section in macho_file.sections() {
@@ -1907,6 +1929,7 @@ mod tests {
 
 fn build_indirect_symbol_metadata(
     macho: &goblin::mach::MachO<'_>,
+    binds: &[BindRecord<'_>],
 ) -> BTreeMap<usize, IndirectSymbolMetadata> {
     let mut result = BTreeMap::new();
     let twolevel = macho.header.flags & object::macho::MH_TWOLEVEL.0 != 0;
@@ -1949,7 +1972,15 @@ fn build_indirect_symbol_metadata(
         // A flat-namespace image carries no library ordinal in n_desc; the
         // symbol table reader (`dysymtab_symbols`) agrees.
         let dylib = if twolevel {
-            resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal)
+            let dylib = resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal);
+            if ordinal == u32::from(crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL)
+                && dylib.as_deref() != Some(FLAT_LOOKUP_DYLIB)
+                && bind_names_flat_lookup(binds, name.as_bytes())
+            {
+                Some(FLAT_LOOKUP_DYLIB.to_string())
+            } else {
+                dylib
+            }
         } else {
             None
         };
@@ -1966,12 +1997,13 @@ fn build_indirect_symbol_metadata(
 }
 
 fn resolve_dylib_name_from_ordinal(libs: &[&str], ordinal: u32) -> Option<String> {
-    const SELF_LIBRARY_ORDINAL: u32 = 0x00;
-    const DYNAMIC_LOOKUP_ORDINAL: u32 = 0xfe;
-    const EXECUTABLE_ORDINAL: u32 = 0xff;
     // The legacy rule shared with `dysymtab_symbols`: 0xfe names the 254th
     // library when that many are linked, and is dynamic lookup otherwise.
-    const LEGACY_LIBRARY_COUNT: usize = 254;
+    // The caller lets the bind rows overrule the 254th library.
+    const SELF_LIBRARY_ORDINAL: u32 = crate::dysymtab_symbols::SELF_LIBRARY_ORDINAL as u32;
+    const DYNAMIC_LOOKUP_ORDINAL: u32 = crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL as u32;
+    const EXECUTABLE_ORDINAL: u32 = crate::dysymtab_symbols::EXECUTABLE_ORDINAL as u32;
+    const LEGACY_LIBRARY_COUNT: usize = crate::dysymtab_symbols::AMBIGUOUS_LIBRARY_COUNT;
 
     let has_self_prefix = libs
         .first()
