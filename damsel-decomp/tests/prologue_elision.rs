@@ -1084,3 +1084,60 @@ fn g2_x86_cmp_through_a_32_bit_name_of_a_copy_of_sp_does_not_read_a_folded_slot(
     ]);
     assert_save_stays(&rendered, 0, 5);
 }
+
+/// push rbx; sub rsp, 32; <copy of sp>; <partial write>;
+/// cmp qword ptr [<copy>+32], 0; add rsp, 32; pop rbx; ret
+fn h1_partial_write(copy: &[u8], partial: &[u8], cmp: &[u8]) {
+    let mut bytes = vec![0x53, 0x48, 0x83, 0xec, 0x20];
+    bytes.extend_from_slice(copy);
+    bytes.extend_from_slice(partial);
+    bytes.extend_from_slice(cmp);
+    bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
+    let rendered = x86(&bytes);
+    assert_save_stays(&rendered, 0, 6);
+}
+
+const H1_MOV_RAX_RSP: &[u8] = &[0x48, 0x89, 0xe0];
+const H1_CMP_RAX: &[u8] = &[0x48, 0x83, 0x78, 0x20, 0x00];
+const H1_MOV_R8_RSP: &[u8] = &[0x49, 0x89, 0xe0];
+const H1_CMP_R8: &[u8] = &[0x49, 0x83, 0x78, 0x20, 0x00];
+
+#[test]
+fn h1_x86_8_bit_write_to_a_copy_of_sp_keeps_the_saved_slot_al() {
+    h1_partial_write(H1_MOV_RAX_RSP, &[0xb0, 0x00], H1_CMP_RAX); // mov al, 0
+}
+
+#[test]
+fn h1_x86_8_bit_write_to_a_copy_of_sp_keeps_the_saved_slot_ah() {
+    h1_partial_write(H1_MOV_RAX_RSP, &[0xb4, 0x00], H1_CMP_RAX); // mov ah, 0
+}
+
+#[test]
+fn h1_x86_16_bit_write_to_a_copy_of_sp_keeps_the_saved_slot_ax() {
+    h1_partial_write(H1_MOV_RAX_RSP, &[0x66, 0x89, 0xf8], H1_CMP_RAX); // mov ax, di
+}
+
+#[test]
+fn h1_x86_8_bit_write_to_a_copy_of_sp_keeps_the_saved_slot_sil() {
+    // mov rsi, rsp; mov sil, 0; cmp qword ptr [rsi+32], 0
+    h1_partial_write(
+        &[0x48, 0x89, 0xe6],
+        &[0x40, 0xb6, 0x00],
+        &[0x48, 0x83, 0x7e, 0x20, 0x00],
+    );
+}
+
+#[test]
+fn h1_x86_8_bit_write_to_a_copy_of_sp_keeps_the_saved_slot_r8b() {
+    h1_partial_write(H1_MOV_R8_RSP, &[0x41, 0xb0, 0x00], H1_CMP_R8); // mov r8b, 0
+}
+
+#[test]
+fn h1_x86_16_bit_write_to_a_copy_of_sp_keeps_the_saved_slot_r8w() {
+    h1_partial_write(H1_MOV_R8_RSP, &[0x66, 0x41, 0x89, 0xf8], H1_CMP_R8); // mov r8w, di
+}
+
+#[test]
+fn h1_x86_8_bit_load_into_a_copy_of_sp_keeps_the_saved_slot() {
+    h1_partial_write(H1_MOV_RAX_RSP, &[0x8a, 0x07], H1_CMP_RAX); // mov al, [rdi]
+}
