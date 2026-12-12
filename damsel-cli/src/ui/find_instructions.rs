@@ -196,7 +196,8 @@ impl InstructionQuery {
             // has after them: the rest of the mnemonic and the operands.
             // With nothing after them the query takes any rest.
             let words: Vec<&str> = instruction.mnemonic.split_whitespace().collect();
-            let shown = without_whitespace(&shown());
+            // The operands are built only when a run of words matched.
+            let mut rest: Option<String> = None;
             for start in 0..words.len() {
                 for run in 1..=self.words.len().min(words.len() - start) {
                     if !self.words[..run]
@@ -209,7 +210,8 @@ impl InstructionQuery {
                     let Some(tail) = &self.tails[run] else {
                         return true;
                     };
-                    let after: String = words[start + run..].concat() + &shown;
+                    let shown = rest.get_or_insert_with(|| without_whitespace(&shown()));
+                    let after: String = words[start + run..].concat() + shown;
                     if tail.is_match(&after) {
                         return true;
                     }
