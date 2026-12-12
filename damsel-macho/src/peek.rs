@@ -15,10 +15,7 @@ use std::path::Path;
 use damsel_core::{BinaryImage, Section, Segment};
 use object::Endianness;
 use object::macho::{
-    DyldInfoCommand, DysymtabCommand, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_DYLD_INFO,
-    LC_DYLD_INFO_ONLY, LC_DYSYMTAB, LC_MAIN, LC_SEGMENT, LC_SYMTAB, LinkeditDataCommand,
-    MachHeader64, S_LAZY_DYLIB_SYMBOL_POINTERS, S_LAZY_SYMBOL_POINTERS, S_NON_LAZY_SYMBOL_POINTERS,
-    S_SYMBOL_STUBS, Section64, SegmentCommand64, SymtabCommand,
+    LC_MAIN, LC_SEGMENT, LC_SYMTAB, MachHeader64, Section64, SegmentCommand64, SymtabCommand,
 };
 use object::read::macho::{
     FatArch, MachHeader, MachOFatFile32, MachOFatFile64, Section as _, Segment as _,
@@ -115,29 +112,21 @@ pub fn looks_like_shared_cache<P: AsRef<Path>>(path: P) -> std::io::Result<bool>
 /// - a segment whose bytes end past the slice;
 /// - a symbol table that ends past it, and a string table that starts
 ///   before the symbols;
-/// - an indirect symbol table that ends past it;
-/// - for each section of symbol pointers (lazy, non-lazy, lazy dylib) or
-///   symbol stubs, when the file has a dynamic symbol table: the indirect
-///   symbols it names (from `reserved1`, as many as `size` holds at 8 bytes
-///   each, or at `reserved2` bytes each for stubs) not all being in the
-///   table, and, for stubs, a `reserved2` that is not a positive multiple
-///   of 4 (a `reserved2` of 0 is not judged);
-/// - chained fixups that are shorter than their header or end past the
-///   slice, an export trie that ends past it, and a bind or lazy bind
-///   stream that starts past it;
 /// - `LC_MAIN` without a segment named `__TEXT`.
 ///
 /// Ranges the loader does not read (code signature, function starts, data
 /// in code, rebase opcodes, section offsets and sizes, which it clamps,
 /// relocations) are not judged.
 ///
+/// The optional dyld tables (bind, lazy bind, export trie, chained fixups,
+/// indirect symbols, stub helpers) are not judged: the loader skips a
+/// malformed one and names it in a load diagnostic, and none of them is
+/// needed to read a string or bytes.
+///
 /// What is not checked, because it needs bytes beyond the headers: the
-/// string table (its size and the names in it), the symbol indexes in the
-/// indirect symbol table (their values, not the range of the table), the
-/// content of the chained fixups (the walk of their chains), of the export
-/// trie and of the bind opcodes, the stubs and the stub helper code, the
-/// names of the libraries and rpaths, and the Objective-C metadata. A file
-/// malformed in one of those ways opens here and fails in [`crate::load`].
+/// string table (its size and the names in it), the names of the libraries
+/// and rpaths, and the Objective-C metadata. A file malformed in one of
+/// those ways opens here and fails in [`crate::load`].
 ///
 /// A string read looks for the terminator in chunks of 1024 bytes, so it
 /// may read up to a chunk past the terminator (and no more than `max_len`
@@ -407,10 +396,6 @@ fn range_past(offset: u64, count: u64, size: u64, len: u64) -> bool {
 struct Refusals {
     refused: bool,
     has_main: bool,
-    /// The last `LC_DYLD_CHAINED_FIXUPS`, which the loader parses.
-    chained_fixups: Option<(u64, u64)>,
-    /// `nindirectsyms` of the first `LC_DYSYMTAB`, the one the loader uses.
-    indirect_symbols: Option<u64>,
 }
 
 impl Refusals {
@@ -437,52 +422,6 @@ impl Refusals {
                 self.refused |= u64::from(symtab.stroff.get(endian)) < symoff
                     || range_past(symoff, nsyms, 16, slice_len);
             }
-            LC_DYSYMTAB => {
-                let dysymtab: &DysymtabCommand<Endianness> = command.data().ok()?;
-                let count = u64::from(dysymtab.nindirectsyms.get(endian));
-                self.indirect_symbols.get_or_insert(count);
-                self.refused |= range_past(
-                    u64::from(dysymtab.indirectsymoff.get(endian)),
-                    u64::from(dysymtab.nindirectsyms.get(endian)),
-                    4,
-                    slice_len,
-                );
-            }
-            LC_DYLD_CHAINED_FIXUPS => {
-                let data: &LinkeditDataCommand<Endianness> = command.data().ok()?;
-                self.chained_fixups = Some((
-                    u64::from(data.dataoff.get(endian)),
-                    u64::from(data.datasize.get(endian)),
-                ));
-            }
-            LC_DYLD_EXPORTS_TRIE => {
-                let data: &LinkeditDataCommand<Endianness> = command.data().ok()?;
-                let (offset, size) = (
-                    u64::from(data.dataoff.get(endian)),
-                    u64::from(data.datasize.get(endian)),
-                );
-                self.refused |= size > 0 && range_past(offset, size, 1, slice_len);
-            }
-            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
-                let info: &DyldInfoCommand<Endianness> = command.data().ok()?;
-                let (export_off, export_size) = (
-                    u64::from(info.export_off.get(endian)),
-                    u64::from(info.export_size.get(endian)),
-                );
-                self.refused |=
-                    export_size > 0 && range_past(export_off, export_size, 1, slice_len);
-                // goblin reads the first opcode of a bind stream that is
-                // not empty, so a stream that starts past the slice fails.
-                for (off, size) in [
-                    (info.bind_off.get(endian), info.bind_size.get(endian)),
-                    (
-                        info.lazy_bind_off.get(endian),
-                        info.lazy_bind_size.get(endian),
-                    ),
-                ] {
-                    self.refused |= size > 0 && u64::from(off) >= slice_len;
-                }
-            }
             _ => {}
         }
         Some(())
@@ -506,53 +445,8 @@ impl Refusals {
             let (offset, size) = segment.file_range(endian);
             size != 0 && range_past(offset, 1, size, slice_len)
         });
-        // The loader parses the chained fixups header, 28 bytes, and reads
-        // the whole range.
-        let fixups_past = self
-            .chained_fixups
-            .is_some_and(|(offset, size)| size < 28 || range_past(offset, size, 1, slice_len));
-        self.refused
-            || (self.has_main && !has_text)
-            || segment_past
-            || fixups_past
-            || self.indirect_symbols.is_some_and(|count| {
-                segments
-                    .iter()
-                    .flat_map(|(_, sections)| sections.iter())
-                    .any(|section| indirect_symbols_refused(section, endian, count))
-            })
+        self.refused || (self.has_main && !has_text) || segment_past
     }
-}
-
-/// True when the loader refuses `section` for the indirect symbols it
-/// names, given the `count` entries of the (first) dysymtab: for a section
-/// of lazy, non-lazy or lazy dylib symbol pointers (entries of 8 bytes) and
-/// of symbol stubs (entries of `reserved2` bytes), which the loader reads
-/// (`augment_dysymtab_bindings_and_stubs`).
-///
-/// - Stubs: a `reserved2` of 0 is skipped; one under 4 or not a multiple
-///   of 4 is "invalid symbol stub size".
-/// - The `object` crate's `Section::indirect_symbols`: the entries are
-///   `reserved1 .. reserved1 + size / entry size`, and they must all lie in
-///   the `count` entries ("Invalid Mach-O indirect symbol index or count").
-fn indirect_symbols_refused(
-    section: &Section64<Endianness>,
-    endian: Endianness,
-    count: u64,
-) -> bool {
-    let entry_size = match section.section_type(endian) {
-        S_NON_LAZY_SYMBOL_POINTERS | S_LAZY_SYMBOL_POINTERS | S_LAZY_DYLIB_SYMBOL_POINTERS => 8,
-        S_SYMBOL_STUBS => match u64::from(section.reserved2(endian)) {
-            0 => return false,
-            size if size < 4 || size % 4 != 0 => return true,
-            size => size,
-        },
-        _ => return false,
-    };
-    let entries = section.size(endian) / entry_size;
-    u64::from(section.reserved1(endian))
-        .checked_add(entries)
-        .is_none_or(|end| end > count)
 }
 
 /// The section that holds `address`, the first in table order as in

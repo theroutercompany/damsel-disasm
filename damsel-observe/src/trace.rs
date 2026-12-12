@@ -8,7 +8,7 @@
 
 use crate::report::{ModuleImage, NameSource, ProjectUse};
 use crate::strace::{
-    Call, CallResult, EventKind, StraceLog, TraceEvent, split_top_level, unescape,
+    Call, CallResult, EventKind, FrameAddresses, StraceLog, TraceEvent, split_top_level, unescape,
 };
 use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
@@ -1159,22 +1159,36 @@ fn pages(start: u64, length: u64, page: u64) -> Option<(u64, u64)> {
 }
 
 /// The descriptor argument of `mmap` as `-yy` printed it:
-/// `3</usr/lib/libc.so.6>`, `3</memfd:stage2>(deleted)`, `-1`.
+/// `3</usr/lib/libc.so.6>`, `3</memfd:stage2>(deleted)` (before strace 5.19
+/// `3</memfd:stage2 (deleted)>`), `-1`.
 fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
     let open = argument.find('<')?;
     let close = argument.rfind('>')?;
     if close <= open {
         return None;
     }
-    let path = unescape(&argument[open + 1..close]);
-    let deleted = argument[close + 1..].trim_start().starts_with("(deleted)");
-    Some(if let Some(name) = path.strip_prefix("/memfd:") {
-        MemoryBacking::Memfd(name.to_string())
-    } else if deleted {
-        MemoryBacking::DeletedFile(path)
-    } else {
-        MemoryBacking::File(path)
-    })
+    let mut path = unescape(&argument[open + 1..close]);
+    let mut deleted = argument[close + 1..].trim_start().starts_with("(deleted)");
+    // strace before 5.19 prints the mark inside the brackets:
+    // `3</memfd:stage2 (deleted)>`.
+    if !deleted
+        && path.starts_with("/memfd:")
+        && let Some(bare) = path.strip_suffix(" (deleted)")
+    {
+        path = bare.to_string();
+        deleted = true;
+    }
+    // A memfd is always shown as deleted; a file that is not is a file, in a
+    // directory that may be named `/memfd:...`.
+    Some(
+        if let (true, Some(name)) = (deleted, path.strip_prefix("/memfd:")) {
+            MemoryBacking::Memfd(name.to_string())
+        } else if deleted {
+            MemoryBacking::DeletedFile(path)
+        } else {
+            MemoryBacking::File(path)
+        },
+    )
 }
 
 /// The size of the pages a `mmap` with `MAP_HUGETLB` maps, when its
@@ -2483,12 +2497,64 @@ pub fn static_address_of_offset(image: &ModuleImage, offset: u64) -> Result<u64,
         .ok_or("outside_segments")
 }
 
+/// An address as the file states it, to itself when a segment of the
+/// file holds it in its bytes. An error when none does, or more than one.
+///
+/// This is how a strace built with libdw prints a frame. Where a file is
+/// loaded at the address of its bytes it is the offset as well.
+pub fn static_address_of_address(image: &ModuleImage, address: u64) -> Result<u64, &'static str> {
+    let segments = &image.layout.segments;
+    if segments.len() > crate::resolve::MAX_SEGMENTS {
+        return Err("too_many_segments");
+    }
+    let mut holders = segments.iter().filter(|segment| {
+        address >= segment.address && address - segment.address < segment.file_size
+    });
+    if holders.next().is_none() {
+        // As for an offset: the address just after the last byte of an
+        // executable segment is where a call made by its last instruction
+        // returns to, and the innermost frame can be there.
+        let mut ends = segments.iter().filter(|segment| {
+            segment.executable
+                && segment.file_size > 0
+                && segment.address.checked_add(segment.file_size) == Some(address)
+        });
+        ends.next().ok_or("outside_segments")?;
+        return if ends.next().is_some() {
+            Err("ambiguous_offset")
+        } else {
+            Ok(address)
+        };
+    }
+    if holders.next().is_some() {
+        return Err("ambiguous_offset");
+    }
+    Ok(address)
+}
+
+/// The most segments searched, with a comma for thousands as the help
+/// writes it.
+fn segment_limit_text() -> String {
+    let digits = crate::resolve::MAX_SEGMENTS.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
 /// A module's file while frames are placed in it.
 struct Loaded {
     file: TraceFile,
     frames: u64,
     /// Frames of calls made before the file last changed.
     changed_frames: u64,
+    /// Frames not placed because the file has more loadable segments
+    /// than are searched.
+    too_many_segments: u64,
     /// Frames whose strace name disagrees with the file.
     disagreements: u64,
     agreements: u64,
@@ -2599,6 +2665,8 @@ fn build_report(
         frames_past_module_limit,
         module_limit,
         page_size,
+        frame_addresses,
+        unwinder_known,
     } = log;
     // A size no supported kernel has is not taken.
     let page_size = page_size
@@ -2634,9 +2702,9 @@ fn build_report(
         .filter(|event| event.time_us.is_none())
         .count();
 
-    // The first timed line of each thread. A thread whose first line is before the call that
-    // made it means the clocks of the logs disagree: the clock went back, the recording ran past
-    // midnight, or a log was changed.
+    // The earliest timed line of each thread. A thread whose earliest line is before the call
+    // that made it means the times of the logs disagree: the clock went back, the recording ran
+    // past midnight, or a log was changed.
     let mut first_time: HashMap<u32, u64> = HashMap::new();
     for event in &events {
         if let Some(time) = event.ordered_us.or(event.time_us) {
@@ -2691,7 +2759,9 @@ fn build_report(
                     place.memory = replay.memory_at(tid, place.value).map(Box::new);
                     place.unresolved = unresolved("no_file");
                 }
-                Some(path) if path.starts_with("/memfd:") => {
+                // A memfd is shown as deleted; a real directory can be named
+                // `/memfd:...`.
+                Some(path) if place.deleted && path.starts_with("/memfd:") => {
                     place.unresolved = unresolved("no_file");
                 }
                 Some(_) if place.deleted => {
@@ -2717,6 +2787,7 @@ fn build_report(
                             file: loader.load(path),
                             frames: 0,
                             changed_frames: 0,
+                            too_many_segments: 0,
                             disagreements: 0,
                             agreements: 0,
                             first_disagreement: None,
@@ -2748,7 +2819,14 @@ fn build_report(
                             module.changed_frames += 1;
                             place.unresolved = unresolved("file_changed");
                         }
-                        Some(image) => match static_address_of_offset(image, place.value) {
+                        Some(image) => match match frame_addresses {
+                            FrameAddresses::FileOffset => {
+                                static_address_of_offset(image, place.value)
+                            }
+                            FrameAddresses::StaticAddress => {
+                                static_address_of_address(image, place.value)
+                            }
+                        } {
                             Err(reason) => {
                                 // Code of a file runs from a segment the
                                 // file loads: this file is not laid out
@@ -2762,6 +2840,9 @@ fn build_report(
                                             place.value
                                         )
                                     });
+                                }
+                                if reason == "too_many_segments" {
+                                    module.too_many_segments += 1;
                                 }
                                 place.unresolved = unresolved(reason);
                             }
@@ -2906,6 +2987,8 @@ fn build_report(
 
     let mut tool_symbols_absent = 0u64;
     let mut first_absent = None;
+    let mut frames_too_many_segments = 0u64;
+    let mut files_too_many_segments = 0u64;
     let mut modules: Vec<TraceModule> = Vec::with_capacity(module_order.len());
     for path in module_order {
         let Some(module) = loaded.remove(&path) else {
@@ -2930,8 +3013,24 @@ fn build_report(
                         module.outside,
                         module.disagreements - module.outside,
                         module.first_disagreement.unwrap_or_default()
-                    )
+                    ) + if frame_addresses == FrameAddresses::FileOffset && !unwinder_known {
+                        "; if the log was written by a strace built with libdw, whose numbers are addresses, read it with `--unwinder libdw`"
+                    } else {
+                        ""
+                    }
                 }),
+            )
+        } else if module.too_many_segments > 0 {
+            frames_too_many_segments += module.too_many_segments;
+            files_too_many_segments += 1;
+            (
+                module.file.state,
+                Some(format!(
+                    "{} of the {} frames in this file are not placed: it has more loadable segments than are searched for a frame ({})",
+                    module.too_many_segments,
+                    module.frames,
+                    segment_limit_text()
+                )),
             )
         } else if module.changed_frames > 0 {
             (
@@ -3067,6 +3166,17 @@ fn build_report(
         notes.push(format!(
             "reading stopped at the limit of {} MiB of log: {unread_logs} logs were not read, or not to their end, about {unread_bytes} bytes by the sizes of the files; the trace is of what was read, lowest thread ids first",
             limit >> 20
+        ));
+    }
+    if frames_too_many_segments > 0 {
+        let files = if files_too_many_segments == 1 {
+            "a file".to_string()
+        } else {
+            format!("{files_too_many_segments} files")
+        };
+        notes.push(format!(
+            "{frames_too_many_segments} stack frames are in {files} with more loadable segments than are searched for a frame ({}): they are not placed and show the number strace printed only",
+            segment_limit_text()
         ));
     }
     if frames_past_module_limit > 0 {

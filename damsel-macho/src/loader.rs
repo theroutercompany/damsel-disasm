@@ -1,12 +1,13 @@
-use crate::bind::{BindRecord, read_binds, validate_dyld_info_ranges};
+use crate::bind::{BindRecord, read_binds};
 use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
 use crate::object_compat;
 use damsel_core::{
     Architecture, BinaryFormat, BinaryImage, BinarySource, DyldMetadata, Endianness, Import,
-    ImportBindingKind, ImportBindingRecord, ImportBindingSource, Platform, Relocation, Section,
-    Segment, SliceDescriptor, SliceInfo, StubEntry, StubHelperEntry, StubKind, Symbol, SymbolKind,
+    ImportBindingKind, ImportBindingRecord, ImportBindingSource, LoadDiagnostic, LoadTable,
+    Platform, Relocation, Section, Segment, SliceDescriptor, SliceInfo, StubEntry, StubHelperEntry,
+    StubKind, Symbol, SymbolKind,
 };
 use goblin::mach::Mach;
 use object::macho::{
@@ -99,28 +100,45 @@ fn load_from_source(
     let segments = collect_segments(&object_file, slice_len);
     let sections = collect_sections(&object_file, slice_len, &segments);
     let symbols = collect_symbols(&object_file);
-    // The dyld info ranges are checked before anything reads them, and the
-    // bind streams are read once, here, with their own bounds.
-    validate_dyld_info_ranges(slice_bytes, &goblin_mach.load_commands)?;
-    let binds = read_binds(
+    // The bind streams are read once, here, with their own bounds. A stream
+    // that is malformed is skipped and named; the optional tables below
+    // degrade the same way, and none of them stops the load.
+    let (binds, mut diagnostics) = read_binds(
         slice_bytes,
         &goblin_mach.load_commands,
         &goblin_mach.libs,
         &goblin_mach.segments,
         if goblin_mach.is_64 { 8 } else { 4 },
-    )?;
-    let mut imports = collect_imports(&object_file, &goblin_mach, &binds)?;
+    );
+    let mut imports = collect_imports(&object_file, &goblin_mach, &binds, &mut diagnostics)?;
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
-    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments)?;
+    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut diagnostics)?;
+    // The indirect symbol table and the stub helpers add to the metadata a
+    // piece at a time, so a failure puts back what the step started with.
+    let before = (
+        dyld.metadata.import_bindings.clone(),
+        dyld.metadata.stubs.clone(),
+    );
     // This reads object's view of the slice, so it takes the same copy as the parse above.
-    augment_dysymtab_bindings_and_stubs(
+    if let Err(error) = augment_dysymtab_bindings_and_stubs(
         symbol_strings.as_ref(),
         &goblin_mach,
         &binds,
         &imports,
         &mut dyld.metadata,
-    )?;
+        &mut diagnostics,
+    ) {
+        if !symbol_names_readable(&object_file) {
+            return Err(error);
+        }
+        (dyld.metadata.import_bindings, dyld.metadata.stubs) = before;
+        dyld.metadata.stub_helpers.clear();
+        diagnostics.push(LoadDiagnostic {
+            table: LoadTable::IndirectSymbols,
+            message: format!("indirect symbol table skipped: {error}"),
+        });
+    }
     merge_import_hints(&mut imports, &dyld);
     let platform = detect_platform(&goblin_mach.load_commands)
         .as_deref()
@@ -144,7 +162,8 @@ fn load_from_source(
         objc,
         dyld.metadata,
         bytes_arc,
-    ))
+    )
+    .with_diagnostics(diagnostics))
 }
 
 /// The entry point, when the file declares one. goblin reports 0 for a
@@ -759,10 +778,18 @@ fn map_symbol_kind(kind: object::SymbolKind) -> SymbolKind {
     }
 }
 
+/// True when every symbol name of the file can be read. The optional
+/// tables that resolve names degrade; a symbol table that cannot be read
+/// is a load error.
+fn symbol_names_readable<'a>(file: &object::File<'a, &'a [u8]>) -> bool {
+    file.symbols().all(|symbol| symbol.name_bytes().is_ok())
+}
+
 fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
     binds: &[BindRecord<'_>],
+    diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<Vec<Import>> {
     // An import without a library ordinal: in a linked flat-namespace
     // image (`MH_DYLDLINK` without `MH_TWOLEVEL`) it names no library, so
@@ -806,9 +833,35 @@ fn collect_imports<'a>(
         );
     }
 
-    for import in crate::dysymtab_symbols::imports_of_file(file).map_err(|error| {
-        MachoError::MalformedDyldPayload(format!("import table parse error: {error}"))
-    })? {
+    // The dependency lists the imports of the symbol table: the dysymtab
+    // undefined range, the symbol names and the library ordinal of each
+    // symbol. It does not read the bind streams, so a fault here is not a
+    // bind fault and is named as its own table, whatever the bind reader
+    // found. The binds read above are then all the image has.
+    //
+    // A bad library ordinal degrades like a bad range and does not fail the
+    // load. The dependency rejects any ordinal past the linked libraries,
+    // and a valid linked image can carry one it does not count (flat or
+    // dynamic lookup, executable ordinals), so a hard error would refuse
+    // images that dyld loads. The symbol names stay a hard error.
+    let file_imports = match crate::dysymtab_symbols::imports_of_file(file) {
+        Ok(file_imports) => file_imports,
+        Err(error) => {
+            // An unreadable symbol table is not an optional table: it is
+            // a load error, as it always was.
+            if !symbol_names_readable(file) {
+                return Err(MachoError::MalformedDyldPayload(format!(
+                    "import table parse error: {error}"
+                )));
+            }
+            diagnostics.push(LoadDiagnostic {
+                table: LoadTable::Imports,
+                message: format!("import table skipped: malformed symbol table imports: {error}"),
+            });
+            Vec::new()
+        }
+    };
+    for import in file_imports {
         let dylib = if import.library().is_empty() {
             Cow::Borrowed(dylib_fallback)
         } else {
@@ -911,6 +964,7 @@ fn augment_dysymtab_bindings_and_stubs(
     binds: &[BindRecord<'_>],
     imports: &[Import],
     dyld: &mut DyldMetadata,
+    diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<()> {
     let macho_file = MachOFile64::<object::Endianness, &[u8]>::parse(bytes)?;
     let endian = macho_file.macho_header().endian()?;
@@ -1117,7 +1171,16 @@ fn augment_dysymtab_bindings_and_stubs(
         }
     }
 
-    populate_stub_helpers(&macho_file, &lazy_bindings_by_sequence, dyld)?;
+    let stubs_before = dyld.stubs.clone();
+    if let Err(error) = populate_stub_helpers(&macho_file, &lazy_bindings_by_sequence, dyld) {
+        // The helpers and the helper address of each stub go together.
+        dyld.stubs = stubs_before;
+        dyld.stub_helpers.clear();
+        diagnostics.push(LoadDiagnostic {
+            table: LoadTable::StubHelpers,
+            message: format!("stub helpers skipped: {error}"),
+        });
+    }
 
     dyld.import_bindings.sort_by_key(|binding| {
         (
@@ -1839,9 +1902,24 @@ fn build_indirect_symbol_metadata(
         return result;
     };
 
+    // The range is two 4-byte header fields. Past the symbol table every
+    // index fails, so the walk stops at the table's end and the work is set
+    // by the file, not by the header.
+    let symbol_count = macho
+        .load_commands
+        .iter()
+        .find_map(|command| match &command.command {
+            goblin::mach::load_command::CommandVariant::Symtab(command) => {
+                Some(command.nsyms as usize)
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
     let start = dysymtab.iundefsym as usize;
-    let count = dysymtab.nundefsym as usize;
-    for symbol_index in start..start.saturating_add(count) {
+    let end = start
+        .saturating_add(dysymtab.nundefsym as usize)
+        .min(symbol_count);
+    for symbol_index in start..end {
         let Ok((name, nlist)) = symbols.get(symbol_index) else {
             continue;
         };

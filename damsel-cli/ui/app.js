@@ -255,6 +255,8 @@ const elements = !inPage ? {} : {
   importsButton: document.getElementById("imports-button"),
   importsPane: document.getElementById("imports-pane"),
   importsClose: document.getElementById("imports-close"),
+  importsTitle: document.getElementById("imports-title"),
+  importsModeButtons: [...document.querySelectorAll("[data-imports-mode]")],
   importsFilter: document.getElementById("imports-filter"),
   importsStatus: document.getElementById("imports-status"),
   importsMessage: document.getElementById("imports-message"),
@@ -9080,10 +9082,96 @@ function importOpenAction({ address = null, project = false, shift = false } = {
   return project && !shift ? "references" : "goto";
 }
 
+// --- The exports of the image (#526), the other half of the imports panel.
+
+// The two lists of the panel; the first is the one `i` opens.
+const IMPORTS_MODES = Object.freeze(["imports", "exports"]);
+
+function importsModeLabel(mode) {
+  return mode === "exports" ? "Exports" : "Imports";
+}
+
+// The URL of one page of the exports route; the paging is the imports
+// route's, and so are the values that are not sent.
+function exportsRequest(imageId, options = {}) {
+  return importsRequest(imageId, options).replace("/imports?", "/exports?");
+}
+
+// A page of the exports route as the list holds it: `{ rows, next, total,
+// sort }`, each row `{ name, address, kind, section, version }` with what the image
+// does not say as null; a kind other than "code" and "data" is none. Null for
+// an answer of another form.
+function exportsPage(answer) {
+  if (
+    answer === null ||
+    typeof answer !== "object" ||
+    !Array.isArray(answer.exports) ||
+    !Number.isSafeInteger(answer.total) ||
+    answer.total < 0
+  ) {
+    return null;
+  }
+  const rows = [];
+  for (const entry of answer.exports) {
+    if (entry === null || typeof entry !== "object" || typeof entry.name !== "string" || entry.name === "") {
+      continue;
+    }
+    rows.push({
+      name: entry.name,
+      address:
+        typeof entry.address === "string" && /^0x[0-9a-f]+$/i.test(entry.address)
+          ? normalAddress(entry.address)
+          : null,
+      kind: entry.kind === "code" || entry.kind === "data" ? entry.kind : null,
+      section: typeof entry.section === "string" && entry.section !== "" ? entry.section : null,
+      version: typeof entry.version === "string" && entry.version !== "" ? entry.version : null,
+    });
+  }
+  return { rows, next: null, total: answer.total, sort: null };
+}
+
+// What an export row shows, as text: the address, the name and the section
+// with what would hide or reorder text escaped (both are the binary's own),
+// and the detail "code · __text" with what the image says. A versioned
+// symbol shows its version after the name, "foo@VERS_1".
+function exportRowParts(row) {
+  const version = typeof row.version === "string" ? (stringDisplay(row.version) ?? "") : "";
+  const name = (stringDisplay(row.name) ?? "") + (version === "" ? "" : `@${version}`);
+  const section = typeof row.section === "string" ? (stringDisplay(row.section) ?? "") : "";
+  const detail = [row.kind ?? "", section].filter(Boolean).join(" · ");
+  return {
+    address: row.address ?? "",
+    name,
+    detail,
+    title: [row.address ?? "", name, detail].filter(Boolean).join(" "),
+  };
+}
+
+function exportsCountText({ total = null, filter = "", loading = false } = {}) {
+  if (!Number.isSafeInteger(total) || total < 0) {
+    return loading ? "Reading the exports…" : "";
+  }
+  const count = String(total).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (filter !== "") {
+    return total === 0 ? "No export matches" : `${count} match`;
+  }
+  if (total === 0) {
+    return "The image has no exports.";
+  }
+  return `${count} ${total === 1 ? "export" : "exports"}`;
+}
+
+// What Enter or a click on an export does: it is a place of the image, not a
+// slot that others use, so it goes there ("none" without an address).
+function exportOpenAction({ address = null } = {}) {
+  return address === null || address === undefined || address === "" ? "none" : "goto";
+}
+
 // The list as the page has it, of the image `image`.
 const importsBox = {
   list: createFunctionList(),
   image: null,
+  mode: "imports",
   active: null,
   timer: null,
   frame: 0,
@@ -9143,6 +9231,12 @@ function importRowNode(index, row, top, rowState = row === null ? "loading" : "l
     node.classList.add("is-pending");
     node.setAttribute("aria-busy", "true");
     name.textContent = "…";
+  } else if (importsBox.mode === "exports") {
+    const parts = exportRowParts(row);
+    address.textContent = parts.address;
+    name.textContent = parts.name;
+    library.textContent = parts.detail;
+    node.title = parts.title;
   } else {
     const parts = importRowParts(row);
     address.textContent = parts.address;
@@ -9181,13 +9275,15 @@ function renderImports({ immediate = false } = {}) {
   }
   setTextIfChanged(
     elements.importsStatus,
-    importsCountText({
+    (importsBox.mode === "exports" ? exportsCountText : importsCountText)({
       total: list.total,
       filter: list.filter,
       loading: importsBox.image !== null && !list.failed,
     }),
   );
-  const message = list.failed ? `The imports could not be read. ${list.failure}`.trim() : "";
+  const message = list.failed
+    ? `The ${importsBox.mode} could not be read. ${list.failure}`.trim()
+    : "";
   setTextIfChanged(elements.importsMessage, message);
   if (elements.importsMessage.hidden !== (message === "")) {
     elements.importsMessage.hidden = message === "";
@@ -9228,7 +9324,7 @@ function loadImports(first, last, immediate = false) {
     importsBox.requests.delete(ticket);
   }
   for (const ticket of seen.send) {
-    readImportPage(ticket, image, filter);
+    readImportPage(ticket, image, filter, importsBox.mode);
   }
   if (seen.wait !== null) {
     importsBox.settleTimer = window.setTimeout(() => {
@@ -9240,7 +9336,7 @@ function loadImports(first, last, immediate = false) {
   }
 }
 
-async function readImportPage(ticket, image, filter) {
+async function readImportPage(ticket, image, filter, mode = "imports") {
   const list = importsBox.list;
   const controller = typeof AbortController === "undefined" ? null : new AbortController();
   importsBox.requests.set(ticket, controller);
@@ -9248,12 +9344,16 @@ async function readImportPage(ticket, image, filter) {
   let failure = "The server could not be reached.";
   try {
     const response = await apiFetch(
-      importsRequest(image, { filter, offset: ticket.page * list.size, limit: list.size }),
+      (mode === "exports" ? exportsRequest : importsRequest)(image, {
+        filter,
+        offset: ticket.page * list.size,
+        limit: list.size,
+      }),
       controller ? { signal: controller.signal } : {},
     );
     if (response.ok) {
-      failure = "The server did not answer with imports.";
-      page = importsPage(await response.json());
+      failure = `The server did not answer with ${mode}.`;
+      page = (mode === "exports" ? exportsPage : importsPage)(await response.json());
     } else {
       failure = await refusal(response);
     }
@@ -9305,7 +9405,10 @@ function openImport(index, { shift = false } = {}) {
     return;
   }
   selectImport(index);
-  const action = importOpenAction({ address: row.address, project: projectShown(), shift });
+  const action =
+    importsBox.mode === "exports"
+      ? exportOpenAction({ address: row.address })
+      : importOpenAction({ address: row.address, project: projectShown(), shift });
   if (action === "none") {
     setBanner(`The image gives ${stringDisplay(row.name)} no address to go to.`, "info");
   } else if (action === "goto") {
@@ -9329,6 +9432,38 @@ function firstImportInView() {
 
 function placeImports() {
   placeOverInspector(elements.importsPane);
+}
+
+// Shows the list `mode` of the panel ("imports" or "exports"): what is on its
+// way for the other is given up and the list starts again with the filter of
+// the box. The filter box, the title and the control say which list it is.
+function setImportsMode(mode, { focus = true } = {}) {
+  if (!IMPORTS_MODES.includes(mode) || mode === importsBox.mode) {
+    return;
+  }
+  importsBox.mode = mode;
+  syncImportsMode();
+  if (importsOpen() && state.imageId) {
+    restartImports();
+    if (focus) {
+      elements.importsList.focus({ preventScroll: true });
+    }
+  }
+}
+
+function syncImportsMode() {
+  const mode = importsBox.mode;
+  const label = importsModeLabel(mode);
+  elements.importsTitle.textContent = label;
+  elements.importsButton.title = "The imports and exports of the image (i)";
+  elements.importsClose.title = `Close the ${mode} (Esc)`;
+  elements.importsClose.setAttribute("aria-label", `Close the ${mode}`);
+  elements.importsFilter.placeholder = "Filter by name";
+  elements.importsFilter.title = `The ${mode} whose name contains this text, in any case. The server filters all the ${mode} of the image.`;
+  elements.importsFilter.setAttribute("aria-label", `Filter the ${mode} by name; the server is asked again`);
+  for (const button of elements.importsModeButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.importsMode === mode));
+  }
 }
 
 // `i` or the Imports button: shows the panel, or hides it.
@@ -9405,7 +9540,8 @@ function forgetImports() {
   clearTimeout(importsBox.timer);
   importsBox.timer = null;
   importsBox.list.reset();
-  Object.assign(importsBox, { image: null, active: null });
+  Object.assign(importsBox, { image: null, active: null, mode: "imports" });
+  syncImportsMode();
   elements.importsFilter.value = "";
   elements.importsSpace.replaceChildren();
   elements.importsSpace.style.height = "0px";
@@ -9420,6 +9556,9 @@ function forgetImports() {
 function installImportsHandlers() {
   elements.importsButton.addEventListener("click", toggleImports);
   elements.importsClose.addEventListener("click", closeImports);
+  for (const button of elements.importsModeButtons) {
+    button.addEventListener("click", () => setImportsMode(button.dataset.importsMode));
+  }
   elements.importsRetry.addEventListener("click", () => {
     importsBox.list.retry();
     renderImports({ immediate: true });
@@ -15959,7 +16098,14 @@ export {
   functionRowParts,
   functionsCountText,
   IMPORTS_PAGE,
+  exportOpenAction,
+  exportRowParts,
+  exportsCountText,
+  exportsPage,
+  exportsRequest,
   importOpenAction,
+  IMPORTS_MODES,
+  importsModeLabel,
   importRowParts,
   importsCountText,
   importsPage,

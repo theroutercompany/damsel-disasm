@@ -25,6 +25,7 @@ struct InspectorPane: View {
                             describe: OperandText.description(of:)
                         )
                         numberFormsSection(instruction)
+                        dataSection()
                         payloadSection("Annotations", values: instruction.annotations)
                         recoveredValueSection(
                             instruction,
@@ -432,6 +433,51 @@ struct InspectorPane: View {
                     NumberFormsRow(subject: subject)
                 }
             }
+        }
+    }
+
+    /// The bytes at the selected address read as typed values (issue 543).
+    /// The section tells the store while it shows, and the store asks for
+    /// the bytes only then.
+    @ViewBuilder
+    private func dataSection() -> some View {
+        let selection = store.selectedInstructionAddress
+        let load = DataInspector.load(of: store.dataInspector, selection: selection)
+        InspectorSection(title: "Data") {
+            Picker("Byte order", selection: $store.dataEndianness) {
+                ForEach(DataEndianness.allCases) { order in
+                    Text(order.title).tag(order)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if load == .loaded {
+                ForEach(DataInspector.rows(of: store.dataInspector.bytes, endianness: store.dataEndianness)) { row in
+                    DataValueRow(row: row)
+                }
+                DataPointerRow(pointer: store.dataPointer) {
+                    Task { await store.jumpToDataPointer() }
+                }
+                if let text = DataInspector.cString(store.dataInspector.bytes) {
+                    DataValueRow(row: DataInspectorRow(label: "string", value: text, hex: nil))
+                }
+            }
+            if let status = DataInspector.statusText(hasSelection: selection != nil, load: load) {
+                EmptyDetail(status)
+            }
+            if case .failed = load {
+                Button("Try Again") {
+                    Task { await store.retryDataInspector() }
+                }
+                .buttonStyle(.link)
+                .font(.system(.caption, design: .monospaced))
+            }
+        }
+        .onAppear {
+            store.setDataInspectorVisible(true)
+        }
+        .onDisappear {
+            store.setDataInspectorVisible(false)
         }
     }
 
@@ -1189,6 +1235,107 @@ private struct NumberFormsRow: View {
         pasteboard.clearContents()
         if !pasteboard.setString(text, forType: .string) {
             NSSound.beep()
+        }
+    }
+}
+
+private func copyDataText(_ text: String) {
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    if !pasteboard.setString(text, forType: .string) {
+        NSSound.beep()
+    }
+}
+
+/// One value of the Data section: its type, the value, and the bits in hex.
+/// Each text can be copied from the context menu.
+private struct DataValueRow: View {
+    let row: DataInspectorRow
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(row.label)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .leading)
+
+            Text(row.value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+
+            if let hex = row.hex {
+                Spacer(minLength: 4)
+                Text(hex)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            Button("Copy \(row.label)") {
+                copyDataText(row.value)
+            }
+            if let hex = row.hex {
+                Button("Copy \(row.label) as Hex") {
+                    copyDataText(hex)
+                }
+            }
+        }
+    }
+}
+
+/// The pointer row of the Data section: a link that jumps when a section
+/// of the image holds the address, plain text when none does.
+private struct DataPointerRow: View {
+    @Environment(\.addressCase) private var addressCase
+    let pointer: DataPointer?
+    let jump: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("pointer")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .leading)
+
+            if let pointer {
+                if let section = pointer.section {
+                    Button(addressCase.address(pointer.value)) {
+                        jump()
+                    }
+                    .font(.system(.caption, design: .monospaced))
+                    .buttonStyle(.borderless)
+                    .help("Jump to \(addressCase.address(pointer.value))")
+                    .targetPreview(pointer.value)
+
+                    Text(section.name)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text(addressCase.address(pointer.value))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            } else {
+                Text(DataInspector.needsText(8))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            if let pointer {
+                Button("Copy pointer") {
+                    copyDataText(addressCase.address(pointer.value))
+                }
+            }
         }
     }
 }

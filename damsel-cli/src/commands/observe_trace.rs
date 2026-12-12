@@ -59,8 +59,12 @@ struct RunInfo {
     unwinder: Option<&'static str>,
     /// Exit status strace returned: the program's.
     exit_status: Option<i32>,
-    /// Where the logs are, when they were kept or imported.
+    /// Where the logs are, when they were kept or imported: the real
+    /// path of the directory, which can differ from the name given.
     logs: Option<String>,
+    /// Whether a signal was passed on to the program during the run.
+    #[serde(skip)]
+    signalled: bool,
 }
 
 /// A directory for the logs of one run, readable by this user only,
@@ -70,11 +74,372 @@ struct LogDir {
     keep: bool,
 }
 
-impl Drop for LogDir {
-    fn drop(&mut self) {
+impl LogDir {
+    fn remove(&self) {
         if !self.keep {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+}
+
+impl Drop for LogDir {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// Signals to this command while a program runs under strace.
+///
+/// strace, when it runs a program, ignores SIGINT, SIGTERM and SIGHUP:
+/// they are for the program, which ends and takes strace with it. A
+/// signal that reaches this command alone (`kill`, not the terminal)
+/// would end it at once with the default action and leave the directory
+/// of the logs behind. So this command takes the signal, passes it to
+/// every process strace traces, waits for strace to end, and removes the
+/// directory.
+///
+/// The handler only counts; it never ends the command. A thread that
+/// looks every 20 ms does what needs more than a handler may do: after
+/// strace has ended, a second signal removes the directory and then
+/// takes the default action. Before that, three signals end strace
+/// itself (with `--seccomp-bpf`, strace sets `PTRACE_O_EXITKILL`, so its
+/// program ends with it).
+#[cfg(unix)]
+mod interrupt {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    /// With this many signals strace is killed.
+    const ESCALATE_AT: i64 = 3;
+    /// At most this many processes of the system are looked at to find
+    /// the ones strace traces.
+    const MAX_PROCESSES: usize = 1 << 16;
+
+    /// Signals seen since `install`.
+    static COUNT: AtomicI64 = AtomicI64::new(0);
+    /// The last one.
+    static LAST: AtomicI32 = AtomicI32::new(0);
+    /// A signal sent by a process, to pass on; 0 for none.
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+    /// How many signals there were when strace ended; -1 while it runs.
+    static ENDED_AT: AtomicI64 = AtomicI64::new(-1);
+    /// Whether strace was killed for the number of signals.
+    static ESCALATED: AtomicBool = AtomicBool::new(false);
+    /// Rounds in a row (20 ms each) that a signal found no traced process.
+    static EMPTY_ROUNDS: AtomicU32 = AtomicU32::new(0);
+    /// After this many rounds strace is ended.
+    const EMPTY_ROUNDS_LIMIT: u32 = 10;
+    /// Whether the scan of `/proc` stopped at its limit.
+    static SCAN_CUT: AtomicBool = AtomicBool::new(false);
+    /// Whether a signal that a process sent was seen (not one from the
+    /// terminal, which the terminal sends to the program as well).
+    static FROM_PROCESS: AtomicBool = AtomicBool::new(false);
+    /// Whether the thread that watches is to stop.
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        COUNT.fetch_add(1, Ordering::SeqCst);
+        LAST.store(signal, Ordering::SeqCst);
+        // SAFETY: the kernel gives a valid `info`.
+        let from_a_process = !info.is_null() && unsafe { (*info).si_code } <= 0;
+        // The terminal sends its signal to the program as well; only one
+        // that a process sent is passed on.
+        if from_a_process {
+            FROM_PROCESS.store(true, Ordering::SeqCst);
+            PENDING.store(signal, Ordering::SeqCst);
+        }
+    }
+
+    /// Take the signals. `SA_RESTART`: a call that is waiting elsewhere
+    /// in the command is not cut short by one.
+    pub(super) fn install() {
+        COUNT.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        ENDED_AT.store(-1, Ordering::SeqCst);
+        ESCALATED.store(false, Ordering::SeqCst);
+        EMPTY_ROUNDS.store(0, Ordering::SeqCst);
+        FROM_PROCESS.store(false, Ordering::SeqCst);
+        SCAN_CUT.store(false, Ordering::SeqCst);
+        STOP.store(false, Ordering::SeqCst);
+        for signal in SIGNALS {
+            // SAFETY: a zeroed `sigaction` with a handler, flags that
+            // need no more, and a handler that uses atomics only.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_signal as *const () as usize;
+                action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Start the thread that ends this command for a second signal after
+    /// strace has ended, removing `remove` first.
+    pub(super) fn watch(remove: Option<PathBuf>) {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if STOP.load(Ordering::SeqCst) {
+                    return;
+                }
+                let ended = ENDED_AT.load(Ordering::SeqCst);
+                if ended >= 0 && COUNT.load(Ordering::SeqCst) - ended >= 2 {
+                    if let Some(path) = &remove {
+                        let _ = std::fs::remove_dir_all(path);
+                    }
+                    let signal = LAST.load(Ordering::SeqCst);
+                    // SAFETY: the default action for the signal, sent to
+                    // this process.
+                    unsafe {
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::kill(libc::getpid(), signal);
+                    }
+                    // The signal ends the process; if it is only
+                    // stopped or ignored, say no more.
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Strace has ended: signals from now on are for this command.
+    pub(super) fn strace_ended() {
+        ENDED_AT.store(COUNT.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Restore the default actions and stop the thread that watches.
+    pub(super) fn finish() {
+        STOP.store(true, Ordering::SeqCst);
+        for signal in SIGNALS {
+            // SAFETY: the default action.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+    }
+
+    /// Whether a signal was seen at all.
+    pub(super) fn any() -> bool {
+        COUNT.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether a signal was seen while strace ran, whatever the program
+    /// did with it.
+    pub(super) fn during_run() -> bool {
+        ENDED_AT.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether strace was killed for the number of signals.
+    pub(super) fn escalated() -> bool {
+        ESCALATED.load(Ordering::SeqCst)
+    }
+
+    /// The last signal that came, for strace's own end by it.
+    pub(super) fn last() -> i32 {
+        LAST.load(Ordering::SeqCst)
+    }
+
+    /// Whether a signal came after strace had ended.
+    pub(super) fn happened() -> bool {
+        let ended = ENDED_AT.load(Ordering::SeqCst);
+        ended >= 0 && COUNT.load(Ordering::SeqCst) > ended
+    }
+
+    /// The tracer named in the status text of a process.
+    fn tracer_in(status: &str) -> Option<u32> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("TracerPid:"))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+    }
+
+    /// The processes `strace` traces: those of the system that name it as
+    /// their tracer. At most `MAX_PROCESSES` entries of `/proc` are
+    /// looked at; if there are more, `scan_cut` says so.
+    fn traced_by(strace: u32) -> Vec<i32> {
+        let Ok(processes) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut processes = processes.flatten();
+        let mut found = Vec::new();
+        for entry in processes.by_ref().take(MAX_PROCESSES) {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+                continue;
+            };
+            if tracer_in(&status) == Some(strace) {
+                found.push(pid);
+            }
+        }
+        if processes.next().is_some() {
+            SCAN_CUT.store(true, Ordering::SeqCst);
+        }
+        found
+    }
+
+    /// Whether a process sent a signal during the run.
+    pub(super) fn from_process() -> bool {
+        FROM_PROCESS.load(Ordering::SeqCst)
+    }
+
+    /// Whether the list of processes was cut at the limit, so that some
+    /// that strace traces may not have got a signal.
+    pub(super) fn scan_cut() -> bool {
+        SCAN_CUT.load(Ordering::SeqCst)
+    }
+
+    /// Send `signal` to `pid` if strace is still its tracer. The process
+    /// is held by a descriptor first, so that its id cannot go to another
+    /// process between the check and the signal.
+    fn signal_traced(pid: i32, strace: u32, signal: i32) {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `pidfd_open` takes an id and flags and gives a
+            // descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            if fd >= 0 {
+                let fd = fd as libc::c_int;
+                let still = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .ok()
+                    .and_then(|status| tracer_in(&status))
+                    == Some(strace);
+                if still {
+                    // SAFETY: a signal to the process the descriptor
+                    // holds; no `siginfo`, no flags.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            fd,
+                            signal,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        );
+                    }
+                }
+                // SAFETY: the descriptor was opened above.
+                unsafe {
+                    libc::close(fd);
+                }
+                return;
+            }
+        }
+        // No descriptor (an old kernel): the id, as the scan read it.
+        // SAFETY: a signal to a process that strace traced a moment ago.
+        unsafe {
+            libc::kill(pid, signal);
+        }
+    }
+
+    /// Pass a signal that a process sent to this command on to every
+    /// process strace traces, and end strace itself at the third signal
+    /// or when none is traced for a few rounds (a program that ends with
+    /// it, as strace sets `PTRACE_O_EXITKILL` with `--seccomp-bpf`;
+    /// without that option the program is left running). Call it only
+    /// while `strace` has not been waited for: its id is then still its
+    /// own.
+    pub(super) fn pass_on(strace: u32) {
+        if COUNT.load(Ordering::SeqCst) >= ESCALATE_AT {
+            kill_strace(strace);
+            return;
+        }
+        let signal = PENDING.swap(0, Ordering::SeqCst);
+        if signal == 0 {
+            return;
+        }
+        let traced = traced_by(strace);
+        if traced.is_empty() {
+            // Strace may not have attached yet, or is not the one that
+            // names its tracees: look again for a few rounds, then end
+            // it. A newer signal is not lost by putting this one back.
+            let _ = PENDING.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+            if EMPTY_ROUNDS.fetch_add(1, Ordering::SeqCst) + 1 >= EMPTY_ROUNDS_LIMIT {
+                kill_strace(strace);
+            }
+            return;
+        }
+        EMPTY_ROUNDS.store(0, Ordering::SeqCst);
+        for pid in traced {
+            signal_traced(pid, strace, signal);
+        }
+    }
+
+    /// End strace: the run is an interrupt, whatever its logs hold.
+    fn kill_strace(strace: u32) {
+        ESCALATED.store(true, Ordering::SeqCst);
+        // SAFETY: a signal to the process this command started.
+        unsafe {
+            libc::kill(strace as i32, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod interrupt {
+    use std::path::PathBuf;
+    pub(super) fn install() {}
+    pub(super) fn watch(_: Option<PathBuf>) {}
+    pub(super) fn strace_ended() {}
+    pub(super) fn finish() {}
+    pub(super) fn pass_on(_: u32) {}
+    pub(super) fn scan_cut() -> bool {
+        false
+    }
+    pub(super) fn from_process() -> bool {
+        false
+    }
+    pub(super) fn any() -> bool {
+        false
+    }
+    pub(super) fn during_run() -> bool {
+        false
+    }
+    pub(super) fn escalated() -> bool {
+        false
+    }
+    pub(super) fn last() -> i32 {
+        0
+    }
+    pub(super) fn happened() -> bool {
+        false
+    }
+}
+
+/// The error of a run that a signal ended; the directory of the logs
+/// goes with the value that holds it.
+fn interrupted(dir: &LogDir) -> CliRunError {
+    CliRunError::command(
+        "interrupted",
+        if dir.keep {
+            format!(
+                "interrupted; the logs written so far are in {}",
+                dir.path.display()
+            )
+        } else {
+            "interrupted; the logs of the run were removed".to_string()
+        },
+    )
+}
+
+/// Whether `name` begins with `|` or `!`, which strace takes for a
+/// command to run (or, with `-ff`, refuses).
+fn names_a_command(name: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        matches!(name.as_os_str().as_bytes().first(), Some(b'|' | b'!'))
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_str()
+            .is_some_and(|name| name.starts_with('|') || name.starts_with('!'))
     }
 }
 
@@ -85,12 +450,65 @@ fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
     #[cfg(unix)]
     builder.mode(0o700);
     if let Some(keep) = keep {
-        builder.recursive(true).create(keep).map_err(|error| {
-            CliRunError::command(
-                "trace_unwritable",
-                format!("cannot create {}: {error}", keep.display()),
-            )
-        })?;
+        let unwritable = |detail: String| CliRunError::command("trace_unwritable", detail);
+        // strace takes an `-o` name that begins with `|` or `!` for a
+        // command (with `-ff` it refuses it instead); the name given to it
+        // here begins with `/` after the lookup, but the name is refused
+        // as it is typed, with a clearer error.
+        if names_a_command(keep) {
+            return Err(unwritable(format!(
+                "{}: a name that begins with `|` or `!` is a command to strace; write ./ before it",
+                keep.display()
+            )));
+        }
+        // Nothing is made in a place that is refused: the nearest
+        // directory that exists is looked at first, by its real path.
+        if let Some(near) = keep
+            .ancestors()
+            .find(|near| near.as_os_str().is_empty() || near.exists())
+        {
+            let near = if near.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                near
+            };
+            let real = near.canonicalize().map_err(|error| {
+                unwritable(format!("cannot look up {}: {error}", near.display()))
+            })?;
+            // The directory made under it is judged after it is made;
+            // one that exists already is the one named, and is judged as
+            // such. Above that, a sticky directory is on the way.
+            let uid = KernelSettings::read().effective_uid;
+            let trusted = if near == keep {
+                super::observe::trusted_dir(&real, uid)
+            } else {
+                super::observe::trusted_dir_on_the_way(&real, uid)
+            };
+            if !trusted {
+                return Err(unwritable(format!(
+                    "{}: others can write in this directory or in one it is in, or it is not yours; name a directory only you can write",
+                    real.display()
+                )));
+            }
+        }
+        builder
+            .recursive(true)
+            .create(keep)
+            .map_err(|error| unwritable(format!("cannot create {}: {error}", keep.display())))?;
+        // The logs are written where this path leads now, by its whole
+        // name: no link or `..` in it is looked at again.
+        let keep = keep
+            .canonicalize()
+            .map_err(|error| unwritable(format!("cannot look up {}: {error}", keep.display())))?;
+        let keep = keep.as_path();
+        // Others who can write in the directory can add logs, which are
+        // read as threads of this run.
+        if !super::observe::trusted_dir(keep, KernelSettings::read().effective_uid) {
+            return Err(unwritable(format!(
+                "{}: others can write in this directory or in one it is in, or it is not yours; name a directory only you can write",
+                keep.display()
+            )));
+        }
         // Logs of an earlier run would be read as threads of this one.
         if thread_logs(&keep.join("trace")).is_ok() {
             return Err(CliRunError::command(
@@ -142,9 +560,15 @@ fn run_strace(
     let set = trace_set(&classes).map_err(map_trace_error)?;
     let version_text = strace_version_text().map_err(map_trace_error)?;
     let stacks = strace_has_stacks(&version_text);
+    // Before the directory is made, so that no signal finds it unwatched.
+    interrupt::install();
     let dir = log_dir(keep)?;
+    interrupt::watch((!dir.keep).then(|| dir.path.clone()));
     let prefix = dir.path.join("trace");
     let arguments = strace_arguments(&prefix, set.as_deref(), stacks, program);
+    if interrupt::any() {
+        return Err(interrupted(&dir));
+    }
 
     let mut command = std::process::Command::new("strace");
     command.args(&arguments);
@@ -159,13 +583,52 @@ fn run_strace(
             }
         }
     }
-    let status = command.status().map_err(|error| {
+    let mut child = command.spawn().map_err(|error| {
         map_trace_error(TraceError::ToolFailed {
             tool: "strace",
             message: error.to_string(),
         })
     })?;
+    let strace_id = child.id();
+    // Passing a signal on is done only while strace has not been waited
+    // for: a process that has ended keeps its id until then.
+    let waited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(error),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        interrupt::pass_on(strace_id);
+    };
+    interrupt::strace_ended();
+    let status = waited.map_err(|error| {
+        map_trace_error(TraceError::ToolFailed {
+            tool: "strace",
+            message: error.to_string(),
+        })
+    })?;
+    // Strace ended by the signal itself, or was killed for the number of
+    // them: the run was ended, whatever the logs hold.
+    let by_signal = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .signal()
+                .is_some_and(|ended| ended == interrupt::last())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    if interrupt::escalated() || by_signal {
+        return Err(interrupted(&dir));
+    }
+    // Logs that cannot be used after a signal are the signal's doing.
     let log = read_logs(&prefix, ParseLimits::default()).map_err(|error| match error {
+        _ if interrupt::any() => interrupted(&dir),
         TraceError::NoLogs { .. } => CliRunError::command(
             "tool_failed",
             format!(
@@ -177,6 +640,9 @@ fn run_strace(
         ),
         other => map_trace_error(other),
     })?;
+    if interrupt::happened() {
+        return Err(interrupted(&dir));
+    }
     let info = RunInfo {
         mode: "run",
         tool: "strace",
@@ -192,7 +658,14 @@ fn run_strace(
             .find(|unwinder| version_text.contains(&format!("stack-trace={unwinder}"))),
         exit_status: status.code(),
         logs: dir.keep.then(|| dir.path.display().to_string()),
+        signalled: interrupt::during_run(),
     };
+    let mut log = log;
+    if info.unwinder == Some("libdw") {
+        log.frame_addresses = damsel_observe::strace::FrameAddresses::StaticAddress;
+    }
+    // The unwinder is the one strace names: no option can change it.
+    log.unwinder_known = true;
     Ok((log, info, dir))
 }
 
@@ -522,6 +995,8 @@ pub(crate) struct TraceRequest<'a> {
     pub(crate) keep: Option<&'a Path>,
     /// The size of a page where imported logs were recorded.
     pub(crate) page_size: Option<u64>,
+    /// What the saved logs were unwound with: `libunwind` or `libdw`.
+    pub(crate) unwinder: Option<&'a str>,
     pub(crate) timeline: usize,
 }
 
@@ -539,6 +1014,14 @@ pub(crate) fn handle_trace(
             // A log does not say how large a page was where it was
             // recorded.
             log.page_size = request.page_size;
+            let unwinder = match request.unwinder {
+                Some("libdw") => Some("libdw"),
+                Some(_) => Some("libunwind"),
+                None => None,
+            };
+            if unwinder == Some("libdw") {
+                log.frame_addresses = damsel_observe::strace::FrameAddresses::StaticAddress;
+            }
             let info = RunInfo {
                 mode: "import",
                 tool: "strace",
@@ -546,9 +1029,10 @@ pub(crate) fn handle_trace(
                 program: Vec::new(),
                 syscalls: None,
                 stacks: log.events.iter().any(|event| !event.frames.is_empty()),
-                unwinder: None,
+                unwinder,
                 exit_status: None,
                 logs: Some(path.display().to_string()),
+                signalled: false,
             };
             (log, info, None)
         }
@@ -566,8 +1050,30 @@ pub(crate) fn handle_trace(
         }
     };
     let mut report = damsel_observe::trace_report(log).map_err(map_trace_error)?;
+    if let Some(dir) = &_dir
+        && interrupt::happened()
+    {
+        return Err(interrupted(dir));
+    }
     let notes = add_trace_project_names(&mut report, request.projects)?;
+    if let Some(dir) = &_dir
+        && interrupt::happened()
+    {
+        return Err(interrupted(dir));
+    }
     report.notes.extend(notes);
+    if info.signalled {
+        report.notes.push(if interrupt::from_process() {
+            "a signal was sent to this command during the run and passed on to the program; the trace is what the program did until it ended".to_string()
+        } else {
+            "a signal came from the terminal during the run; the terminal sent it to the program too, and this command did not pass it on; the trace is what the program did until it ended".to_string()
+        });
+        if interrupt::scan_cut() {
+            report.notes.push(
+                "the list of processes of the system was cut at its limit while the signal was passed on, so a traced process may not have got it".to_string(),
+            );
+        }
+    }
     if info.mode == "run" && !info.stacks {
         report.notes.push(
             "this strace was built without stack support, so calls have no callers".to_string(),
@@ -595,10 +1101,24 @@ pub(crate) fn handle_trace(
     }
     if info.unwinder == Some("libdw") {
         report.notes.push(
-            "this strace unwinds stacks with libdw; the placing of frames was checked against libunwind builds only, so check a frame against the file before relying on its address".to_string(),
+            "this strace unwinds stacks with libdw: the number after a frame is taken as an address in its file, and libdw gives the address of the call, one byte before the place the call returns to, for every frame but the innermost; the placing was checked on strace 6.8".to_string(),
         );
     }
 
+    // The report needs no log from here on. The directory is removed
+    // first, with the handlers still on, so that no signal ends the
+    // command with it half removed; then a signal takes the default
+    // action, with nothing left behind, and one that came meanwhile is
+    // looked at once more.
+    if let Some(dir) = &_dir {
+        // Removed while the handlers still hold: a signal now is looked
+        // at below, and a second one is the watcher's.
+        dir.remove();
+        interrupt::finish();
+        if interrupt::happened() {
+            return Err(interrupted(dir));
+        }
+    }
     let written = if json {
         write_json(&report, &info, std::io::stdout().lock())
     } else {
@@ -1179,6 +1699,7 @@ mod tests {
             unwinder: None,
             exit_status: None,
             logs: Some("/tmp/t".to_string()),
+            signalled: false,
         };
         let mut whole = Narrow::with_room(usize::MAX);
         write_text(&report, &info, 0, &mut whole).expect("text");
