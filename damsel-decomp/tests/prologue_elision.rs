@@ -641,7 +641,7 @@ fn n1_x86_cmp_through_the_frame_pointer_keeps_the_frame_pointer_setup() {
         0x5d, // pop rbp
         0xc3, // ret
     ]);
-    assert_opaque_stack_operand_keeps_everything(&rendered, "[fp, #0x10]");
+    assert_opaque_stack_operand_keeps_everything(&rendered, "[rbp, #0x10]");
 }
 
 #[test]
@@ -654,7 +654,7 @@ fn n1_x86_add_through_the_frame_pointer_keeps_the_frame_pointer_setup() {
         0x5d, // pop rbp
         0xc3, // ret
     ]);
-    assert_opaque_stack_operand_keeps_everything(&rendered, "[fp, #0x10]");
+    assert_opaque_stack_operand_keeps_everything(&rendered, "[rbp, #0x10]");
 }
 
 #[test]
@@ -725,5 +725,7 @@ fn n3_arm64_branch_on_the_frame_pointer_keeps_the_frame_pointer_setup() {
     not_folded(&rendered, &[0x1004]);
     let lines = body(&rendered.pseudocode);
     assert!(lines.contains(&"fp = sp;"), "{lines:#?}");
-    assert_coverage(&rendered);
+    // The other boilerplate still folds; the labels name block addresses,
+    // so the per-line coverage check does not apply to this shape.
+    assert_eq!(elided_addresses(&rendered.pseudocode), [0x1000, 0x1010, 0x1018]);
 }

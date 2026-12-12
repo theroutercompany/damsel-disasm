@@ -49,9 +49,17 @@
 //! a way the pass cannot place, leaves the whole function as it is. A
 //! pointer to a local is taken to stay inside its local: only an address
 //! that lands on a saved slot itself counts as a read of the slot.
+//!
+//! Operand text the lifter keeps opaque (the memory operand of an x86
+//! `cmp`/`add`/`call [mem]`, a shifted register) is scanned for register
+//! names. One that names `sp`, or `fp` while the frame pointer is
+//! tracked, cannot be placed, so the function folds nothing. A copy of
+//! `sp` that goes through memory (`str x9, [sp, #16]` then a load) is not
+//! followed.
 
 use crate::ir::{
-    IrBinOp, IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, elided_marker,
+    IrBinOp, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue,
+    elided_marker,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -415,6 +423,15 @@ fn analyze(function: &IrFunction) -> Option<Vec<FrameElision>> {
                 ctx.setup != Some(*id)
                     && categorize(*id, &registers, frame, frame_pointer).is_none()
                     && statement_names(&function.blocks[id.block].statements[id.index], "fp")
+            }) || function.blocks.iter().any(|block| {
+                // A branch condition is a use too (`cbz x29, L`).
+                matches!(
+                    &block.terminator,
+                    IrTerminator::CondBranch {
+                        condition: IrCondition::CompareBranch { register, .. },
+                        ..
+                    } if canon(register) == "fp"
+                )
             });
             if named {
                 frame_pointer = false;
@@ -669,6 +686,9 @@ fn walk(
                     }
                     touch(ctx, id, &register, is_entry);
                 }
+                if let IrCallTarget::Unknown(text) = target {
+                    scan_text(ctx, id, text, fp, is_entry)?;
+                }
                 touch(ctx, id, "lr", is_entry);
             }
             IrStatement::Unknown { .. } => return None,
@@ -757,6 +777,7 @@ fn scan(
                 touch(ctx, id, &canon(register), is_entry);
             }
         }
+        IrExpr::Value(IrValue::Unknown(text)) => scan_text(ctx, id, text, fp, is_entry)?,
         IrExpr::Value(_) => {}
         IrExpr::BinOp { op, lhs, rhs } => {
             if let (
@@ -811,6 +832,29 @@ fn scan(
     Some(())
 }
 
+/// Opaque operand text (`[sp, #0x10]`, `[rbp, #0x10]`): the lifter keeps
+/// a memory operand of an arithmetic instruction, or the target of an
+/// indirect call, as text. The model cannot place a stack or frame slot
+/// named there, so the function is not placeable (`None`) and nothing
+/// folds. Any other register the text names is recorded as read.
+fn scan_text(ctx: &mut Context, id: Id, text: &str, fp: Option<i64>, is_entry: bool) -> Option<()> {
+    for name in text_registers(text) {
+        if name == "sp" || (name == "fp" && fp.is_some()) {
+            return None;
+        }
+        touch(ctx, id, &name, is_entry);
+    }
+    Some(())
+}
+
+/// The canonical names of the register-like words in operand text.
+fn text_registers(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()))
+        .map(canon)
+        .collect()
+}
+
 /// The registers that are ever assigned the stack or frame pointer, or a
 /// register that holds one, plus or minus a constant.
 fn copy_registers(function: &IrFunction) -> BTreeSet<String> {
@@ -843,6 +887,9 @@ fn copy_registers(function: &IrFunction) -> BTreeSet<String> {
                     ) => Some(register),
                     _ => None,
                 },
+                // x86 `lea rax, [rsp+8]` is an address of the stack
+                // pointer plus a constant, as `add x0, sp, #8` is.
+                IrExpr::AddrOf { base, .. } => Some(base),
                 _ => None,
             };
             if let Some(register) = source {
@@ -868,6 +915,7 @@ fn copy_position(ctx: &Context, expression: &IrExpr, offset: i64, fp: Option<i64
     };
     match expression {
         IrExpr::Value(IrValue::Register(register)) => held(register),
+        IrExpr::AddrOf { base, displacement } => held(base)?.checked_add(*displacement),
         IrExpr::BinOp { op, lhs, rhs } => match (&**lhs, &**rhs, op) {
             (
                 IrExpr::Value(IrValue::Register(register)),

@@ -481,10 +481,19 @@ pub struct IrFunction {
 /// lift it came from.
 impl PartialEq for IrFunction {
     fn eq(&self, other: &Self) -> bool {
-        self.entry_address == other.entry_address
-            && self.blocks == other.blocks
-            && self.instruction_count == other.instruction_count
-            && self.unknown_count == other.unknown_count
+        // Destructured so that a field added later is a compile error
+        // here until it is compared or left out on purpose.
+        let Self {
+            entry_address,
+            blocks,
+            instruction_count,
+            unknown_count,
+            mnemonics: _,
+        } = self;
+        *entry_address == other.entry_address
+            && *blocks == other.blocks
+            && *instruction_count == other.instruction_count
+            && *unknown_count == other.unknown_count
     }
 }
 
