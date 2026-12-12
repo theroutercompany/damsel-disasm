@@ -316,6 +316,14 @@ public final class WorkbenchStore: ObservableObject {
     /// for the server or for the jump it asked for (issue 538). A step
     /// asked for in that time is dropped.
     private var isSteppingUnexploredRange = false
+    /// The sheet of Export Function Listing, nil while none shows
+    /// (issue 544).
+    @Published public private(set) var listingExport: ListingExportState?
+    /// The most instructions an export holds. A test sets a smaller bound.
+    var listingExportLimit = ListingExport.instructionLimit
+    /// Counts the exports asked for. An answer for an older one is
+    /// dropped.
+    private var listingExportRequestID = 0
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
@@ -1149,6 +1157,14 @@ public final class WorkbenchStore: ObservableObject {
             }
             guard functionStepOrigin != nil else {
                 return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
+        case .exportFunctionListing:
+            guard disassembly != nil else {
+                return .disabled(ListingExport.noListingReason)
+            }
+            guard selectedInstruction != nil else {
+                return .disabled("Select an instruction first.")
             }
             return .enabled
         case .followSelection:
@@ -2462,6 +2478,165 @@ public final class WorkbenchStore: ObservableObject {
             return false
         }
         return await jumpReportingResult(to: target.address)
+    }
+
+    // MARK: - Export a function's listing (issue 544)
+
+    /// Opens the sheet of Export Function Listing for the function that
+    /// holds the selected instruction. The rows come from the listing when
+    /// it holds the whole function, else the server is asked for them
+    /// from the start of the function to its end. In a project the next
+    /// function ends it; without one the next name of the listing does.
+    /// Without a function, with no rows, with more rows than the bound and
+    /// when the server fails, the banner says why and no sheet opens.
+    /// Returns true when the sheet opens.
+    @discardableResult
+    public func exportFunctionListing() async -> Bool {
+        listingExportRequestID += 1
+        let requestID = listingExportRequestID
+        guard let image = loadedImage, disassembly != nil, selectedInstruction != nil else {
+            return false
+        }
+        guard let function = selectionFunction else {
+            bannerMessage = ListingExport.noFunctionMessage
+            return false
+        }
+        let imageId = image.imageId
+        let limit = listingExportLimit
+        let name = currentFunctionName
+            ?? FunctionStep.displayName(start: function.start, listedName: nil, symbol: function.symbol)
+        var next: UInt64?
+        if project != nil {
+            guard let context = await annotationContextStartingServer() else {
+                return false
+            }
+            do {
+                let found = try await FunctionStep.find(.next, from: function.start) { query in
+                    try await context.client.projectFunctions(projectId: context.projectId, query: query)
+                }
+                next = found?.address
+            } catch {
+                return annotationRequestFailed(error, in: context)
+            }
+            guard isCurrent(context) else {
+                return false
+            }
+        }
+        guard requestID == listingExportRequestID, loadedImage?.imageId == imageId,
+              let listing = disassembly, selectionFunction == function
+        else {
+            return false
+        }
+        let extent = ListingExport.extent(
+            start: function.start,
+            next: next,
+            inProject: project != nil,
+            listing: listing.instructions,
+            sections: image.sections
+        )
+        let held = ListingExport.trim(listing.instructions, to: extent)
+        var rows = held.rows
+        if !(held.isClosed && rows.first?.address == function.start) {
+            await bootstrap()
+            guard let client else {
+                bannerMessage = ListingExport.fetchFailedMessage
+                return false
+            }
+            do {
+                guard let fetched = try await fetchListingRows(
+                    extent,
+                    client: client,
+                    imageId: imageId,
+                    requestID: requestID,
+                    limit: limit
+                ) else {
+                    return false
+                }
+                rows = fetched.rows
+                if fetched.isOver {
+                    bannerMessage = ListingExport.tooLargeMessage(for: name, limit: limit)
+                    return false
+                }
+            } catch {
+                if requestID == listingExportRequestID, loadedImage?.imageId == imageId {
+                    bannerMessage = ListingExport.fetchFailedMessage
+                }
+                return false
+            }
+        }
+        guard requestID == listingExportRequestID, loadedImage?.imageId == imageId else {
+            return false
+        }
+        guard !rows.isEmpty else {
+            bannerMessage = ListingExport.noRowsMessage(for: name)
+            return false
+        }
+        guard rows.count <= limit else {
+            bannerMessage = ListingExport.tooLargeMessage(for: name, limit: limit)
+            return false
+        }
+        listingExport = ListingExportState(
+            functionName: name,
+            fileName: image.fileName,
+            architecture: image.architecture,
+            rows: rows
+        )
+        return true
+    }
+
+    /// Asks the server for the rows of the function, page after page.
+    /// Returns nil when a newer export or another image took the place of
+    /// this one. `isOver` is true when the rows pass `limit`, or the pages
+    /// of the bound do not reach the end of the function.
+    private func fetchListingRows(
+        _ extent: ListingExtent,
+        client: any WorkbenchAPIClient,
+        imageId: String,
+        requestID: Int,
+        limit: Int
+    ) async throws -> (rows: [InstructionRow], isOver: Bool)? {
+        var from = extent.start
+        var rows: [InstructionRow] = []
+        for _ in 0..<ListingExport.maxPages {
+            let window = extent.end.map { DisasmWindow(to: AddressValue($0).requestString) }
+                ?? DisasmWindow(limit: String(ListingExport.pageSize))
+            let request = DisasmAPIRequest(
+                target: DisasmTarget(kind: .address, value: AddressValue(from).requestString),
+                window: window,
+                options: DisasmOptions(includeAnnotations: true, includeValueFlow: false, includeAnalysis: false)
+            )
+            let payload = try await client.disassemble(imageId: imageId, request: request)
+            guard requestID == listingExportRequestID, loadedImage?.imageId == imageId else {
+                return nil
+            }
+            rows += payload.instructions
+            let trimmed = ListingExport.trim(rows, to: extent)
+            if trimmed.rows.count > limit {
+                return (rows: trimmed.rows, isOver: true)
+            }
+            guard let after = payload.endAddress, after != from, !payload.instructions.isEmpty,
+                  !trimmed.isClosed
+            else {
+                return (rows: trimmed.rows, isOver: false)
+            }
+            if let end = extent.end, after >= end {
+                return (rows: trimmed.rows, isOver: false)
+            }
+            from = after
+        }
+        return (rows: ListingExport.trim(rows, to: extent).rows, isOver: true)
+    }
+
+    /// Shows the export in `format`.
+    public func setListingExportFormat(_ format: ListingExportFormat) {
+        listingExport?.show(format)
+    }
+
+    /// Closes the sheet. An export that still waits for the server is
+    /// dropped.
+    public func closeListingExport() {
+        listingExportRequestID += 1
+        listingExport = nil
     }
 
     /// The name of the function that holds the selected instruction, for
