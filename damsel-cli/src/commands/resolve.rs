@@ -161,7 +161,7 @@ fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, C
                 code: "store_error",
                 message: format!("the navigation index is not ready ({reason:?})"),
                 details: Some(
-                    "`damsel functions <project>` builds it; DAMSEL_NAV_INDEX=auto reads the stored facts instead"
+                    "`damsel index <project>` builds it; DAMSEL_NAV_INDEX=auto builds it as it reads"
                         .to_string(),
                 ),
             }),

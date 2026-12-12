@@ -44,8 +44,11 @@ pub(crate) enum IndexMode {
     Auto,
     /// The facts only: an explicit choice (`DAMSEL_NAV_INDEX=off`).
     Off,
-    /// The index only; a failure is an error. As `auto` fails likewise,
-    /// this differs from it only by name.
+    /// The index only; a failure is an error. For the listings `auto`
+    /// fails likewise, so there it differs only by name. `resolve`, `at`
+    /// and `inspect` differ: `auto` builds a missing or stale index and
+    /// waits for another builder, `require` reads a fresh index as it is
+    /// and never builds one.
     Require,
 }
 

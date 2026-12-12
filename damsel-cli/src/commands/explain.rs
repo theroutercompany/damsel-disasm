@@ -496,15 +496,8 @@ fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, C
         return Resolver::open_on_facts(store).map_err(map_store_error);
     }
     drop(ready);
-    let resolver = Resolver::open(store).map_err(map_store_error)?;
-    if mode == IndexMode::Require && resolver.index().is_none() {
-        return Err(CliRunError {
-            code: "store_error",
-            message: "the navigation index could not be read".to_string(),
-            details: None,
-        });
-    }
-    Ok(resolver)
+    // `Resolver::open` is on the index or an error, never on the facts.
+    Resolver::open(store).map_err(map_store_error)
 }
 
 pub(crate) fn handle_explain(

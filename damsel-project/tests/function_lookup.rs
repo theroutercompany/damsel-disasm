@@ -1358,8 +1358,10 @@ fn a_project_without_tag_annotations_reads_no_annotation_facts() {
 
 /// A fresh index that lost one of its tables is an error for the lookups
 /// that need the table, not a reason to read the facts: no lookup reads the
-/// summaries, and the error is the lookup's.
-fn damaged_index_is_an_error_not_a_scan(table: &str) {
+/// summaries, and the error is the lookup's. `fails` says for each lookup,
+/// in the order of `errors` below, whether it reads the table and so fails;
+/// the others still answer.
+fn damaged_index_is_an_error_not_a_scan(table: &str, fails: [bool; 5]) {
     for make in [project as fn(&Path) -> StoreHandle, window_project] {
         let dir = tempfile::tempdir().unwrap();
         let store = make(dir.path());
@@ -1378,25 +1380,23 @@ fn damaged_index_is_an_error_not_a_scan(table: &str) {
             lookup.next_start_after(0x1000).err(),
             lookup.at_or_before(0x1000).err(),
         ];
-        assert!(
-            errors.iter().any(Option::is_some),
-            "{table}: no lookup reported the damage"
-        );
+        let failed: Vec<bool> = errors.iter().map(Option::is_some).collect();
+        assert_eq!(failed, fails, "{table}: the lookups that report the damage");
         assert!(!lookup.loaded_summaries(), "{table}: the facts were read");
     }
 }
 
 #[test]
 fn an_index_without_its_function_table_is_an_error() {
-    damaged_index_is_an_error_not_a_scan("nav_function");
+    damaged_index_is_an_error_not_a_scan("nav_function", [true, false, true, true, true]);
 }
 
 #[test]
 fn an_index_without_its_annotation_table_is_an_error() {
-    damaged_index_is_an_error_not_a_scan("nav_annotation");
+    damaged_index_is_an_error_not_a_scan("nav_annotation", [false, true, false, false, false]);
 }
 
 #[test]
 fn an_index_without_its_bound_start_table_is_an_error() {
-    damaged_index_is_an_error_not_a_scan("nav_bound_start");
+    damaged_index_is_an_error_not_a_scan("nav_bound_start", [false, false, false, true, false]);
 }

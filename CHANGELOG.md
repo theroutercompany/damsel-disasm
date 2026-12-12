@@ -484,7 +484,10 @@ GitHub prerelease conventions:
   cross-references were listed twice, a string at an address was the
   other source's) and used about 2.5 GB instead of 0.7 GB on a large
   project. `DAMSEL_NAV_INDEX=auto` (the default) no longer falls back to
-  the facts; `DAMSEL_NAV_INDEX=off` is the explicit way to read them.
+  the facts. `DAMSEL_NAV_INDEX=off` reads the facts, and only the listings,
+  the call graph, `resolve`, `at`, `inspect`, `explain` and `summary`
+  honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
+  never read the facts when the index is unusable and do not take `off`.
 - Mach-O: an image whose undefined symbols use the special two-level
   library ordinals (`-undefined dynamic_lookup`, a bundle linked with
   `-bundle_loader`, or ordinal 0) now loads. Its imports name the library
