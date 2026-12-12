@@ -92,6 +92,7 @@ ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-samp
 65bbbdba21454f748cff40637e4bc0180391e5fe9dbe07900f88d15f6a961611 dual-slot-flat
 155b3a9a1e3eccce85fcd38a6405ef41446ed8e6a31cd57102b6c040a2d340c8 classic-many-libs
 c371dfdffe5d714632e7169b6b8271944b5ff020a3d86ea5c5938255473ae8d9 chained-many-libs-254
+ce5b2f81883f62975662d390133ee80ed628f4e1e76d327bd3058f61245a511f classic-many-libs-fold
 EOF
 }
 
@@ -382,7 +383,8 @@ build_elf_fixtures() {
 # called and stored in data, so it has two bind slots; dual-slot-flat is the
 # same source linked `-flat_namespace`), chained-many-libs
 # (200 libraries, chained fixups) and classic-many-libs (254 libraries,
-# classic binds). No SDK is
+# classic binds), and classic-many-libs-fold (254 libraries; `_ml_F7` is looked
+# up dynamically, `_ml_f7` is bound from library 7). No SDK is
 # needed: the sources name no library. Like the ELF fixtures they are
 # installed only when clang and ld64.lld have the pinned versions.
 build_lld_macho_fixtures() {
@@ -417,7 +419,9 @@ build_lld_macho_fixtures() {
       && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs200 -o "$lm_tmp/chained-many-libs" "$lm_tmp/ml.o" \
       && "$lm_clang" --target="$lm_triple" -c many-libs-254.c -o "$lm_tmp/ml254.o" \
       && lm_link -no_fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/classic-many-libs" "$lm_tmp/ml254.o" \
-      && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/chained-many-libs-254" "$lm_tmp/ml254.o"
+      && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/chained-many-libs-254" "$lm_tmp/ml254.o" \
+      && "$lm_clang" --target="$lm_triple" -c many-libs-fold.c -o "$lm_tmp/mlfold.o" \
+      && lm_link -no_fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/classic-many-libs-fold" "$lm_tmp/mlfold.o"
   }
   if ! ( cd "$SRC" \
     && "$lm_clang" --target="$lm_triple" -c dynamic-lookup.c -o "$lm_tmp/dl.o" \
@@ -448,7 +452,7 @@ build_lld_macho_fixtures() {
     return 0
   fi
   lm_status=0
-  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs chained-many-libs-254; do
+  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs chained-many-libs-254 classic-many-libs-fold; do
     mv "$lm_tmp/$lm_name" "$BIN/$lm_name"
     expected_hash="$(print_manifest | awk -v n="$lm_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$lm_name")"

@@ -54,6 +54,9 @@ Fixture inventory (checked in under `fixtures/bin`):
   `-fixup_chains`, so there are no bind opcodes. ld64.lld writes the chained
   ordinal -2 (flat lookup) for both `_ml_missing` and `_ml_f254` (254
   truncated to 8 bits); the symbol table carries 0xfe for both.
+- `classic-many-libs-fold`: arm64 executable with classic bind opcodes linked
+  against the same 254 dylibs: `_ml_F7` is looked up dynamically (0xfe) and
+  `_ml_f7` is bound from library 7. The names differ only in case.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -88,6 +91,7 @@ Sources:
   -undefined dynamic_lookup -e _main` against them. `src/many-libs-254.c`
   builds `classic-many-libs` against all 254 dylibs with
   `-no_fixup_chains`, and `chained-many-libs-254` with `-fixup_chains`.
+  `src/many-libs-fold.c` builds `classic-many-libs-fold` the same way.
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:

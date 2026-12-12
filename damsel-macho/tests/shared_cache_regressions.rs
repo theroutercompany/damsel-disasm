@@ -741,7 +741,12 @@ fn real_cache_projected_text_matches_cache_bytes() {
     // prefix in a cache that is not the main system cache.
     let mut compared = 0;
     for basename in ["libdispatch.dylib", "libsystem_platform.dylib"] {
-        let Some(record) = session.cache().images_by_basename(basename).first().copied() else {
+        let Some(record) = session
+            .cache()
+            .images_by_basename(basename)
+            .first()
+            .copied()
+        else {
             continue;
         };
         let install_name = record.install_name.as_str();
