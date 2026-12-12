@@ -18,10 +18,12 @@ GitHub prerelease conventions:
   `printf(...)` instead of `sub_10d0()`. An entry with no matching
   relocation stays unnamed. The undefined symbols of an object file are
   reported as stub references the same way. The scan decodes at most
-  `(relocations + 4) * 32` bytes of PLT code (at most 8 MiB) once per
-  image, whatever the section headers claim; pointer-authenticated aarch64
+  `(relocations + 4) * 32` bytes of PLT code (at most 8 MiB, plus 32 bytes of
+  overlap per step) once per image, whatever the section headers claim; pointer-authenticated aarch64
   entries are named; the stub kind is non-lazy when the image binds at load (`DT_BIND_NOW`,
-  `DF_BIND_NOW`, `DF_1_NOW`); one slot bound twice to one name keeps it.
+  `DF_BIND_NOW`, `DF_1_NOW`); one slot bound twice to one name keeps it. When
+  the 8 MiB ceiling will cut the scan, the load records a
+  `plt_scan_ceiling` note.
 - Decompiler: a direct call to an imported function that never returns
   (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
   `__chk_fail`, `__fortify_fail`, `__longjmp_chk`, `__assert_rtn`,

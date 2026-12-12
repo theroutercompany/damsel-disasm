@@ -9,12 +9,15 @@
 //! jmp PLT0`) through none, so neither gets a name. An entry whose slot
 //! has no relocation, or two relocations that name different symbols,
 //! gets no name. At most `(relocations + 4) * 32` bytes of PLT code are
-//! decoded (`relocations` counts every `JUMP_SLOT`, `GLOB_DAT` and
-//! `IRELATIVE` record, named or not), and never more than
-//! [`MAX_SCAN_BYTES`], whatever the section headers claim. When the
-//! ceiling cuts the scan, the entries past it have no name; the image's
-//! `problems` list is filled when the file is loaded and cannot take a
-//! note from this lazy scan, so the cut is documented here only.
+//! decoded, plus 32 bytes of overlap per step (`relocations` counts every
+//! `JUMP_SLOT`, `GLOB_DAT` and `IRELATIVE` record, named or not), and the
+//! budget part never exceeds [`MAX_SCAN_BYTES`], whatever the section
+//! headers claim. When the
+//! ceiling cuts the scan, the entries past it have no name. The scan is
+//! lazy and cannot write to the image's `problems` list, but the load
+//! can tell from the relocation count and the section sizes that the
+//! ceiling will cut, and records `plt_scan_ceiling` (see
+//! [`ceiling_problem`]).
 
 use crate::image::ElfImage;
 use damsel_core::{Architecture, DecodedInstruction, Operand};
@@ -59,6 +62,28 @@ pub(crate) fn scan_budget(relocations: u64) -> u64 {
         .saturating_add(PLT_SECTIONS.len() as u64)
         .saturating_mul(MAX_ENTRY_BYTES)
         .min(MAX_SCAN_BYTES)
+}
+
+/// The note for the image's `problems` list when [`MAX_SCAN_BYTES`] will
+/// cut the PLT scan: the budget is at the ceiling and the executable PLT
+/// sections claim more than it.
+pub(crate) fn ceiling_problem(
+    relocations: &[crate::image::ElfRelocation],
+    sections: &[crate::image::ElfSection],
+) -> Option<String> {
+    let count = relocations
+        .iter()
+        .filter(|r| matches!(r.kind.as_str(), "jump_slot" | "glob_dat" | "irelative"))
+        .count() as u64;
+    if scan_budget(count) < MAX_SCAN_BYTES {
+        return None;
+    }
+    let claimed = sections
+        .iter()
+        .filter(|s| s.executable && PLT_SECTIONS.contains(&s.name.as_str()))
+        .fold(0u64, |total, s| total.saturating_add(s.size));
+    (claimed > MAX_SCAN_BYTES)
+        .then(|| format!("plt_scan_ceiling|limit_bytes={MAX_SCAN_BYTES}|claimed_bytes={claimed}"))
 }
 
 /// Add `[start, end)` to disjoint, sorted ranges (start -> end), merging
@@ -165,7 +190,9 @@ impl ElfImage {
                     .saturating_add(MAX_ENTRY_BYTES)
                     .min(end - start)
                     .min(budget);
-                budget -= read;
+                // Only the step's own bytes are charged; the overlap is
+                // read again by the next step, and is not budgeted.
+                budget -= read.min(step_end - start);
                 let step_end = step_end.min(start + read);
                 add_range(&mut scanned, start, step_end);
                 let Some(bytes) = usize::try_from(read)
@@ -313,6 +340,35 @@ mod tests {
         assert_eq!(scan_budget(4), 8 * 32);
         assert_eq!(scan_budget(MAX_SCAN_BYTES / 32), MAX_SCAN_BYTES);
         assert_eq!(scan_budget(u64::MAX), MAX_SCAN_BYTES);
+    }
+
+    fn section(name: &str, size: u64) -> crate::image::ElfSection {
+        crate::image::ElfSection {
+            name: name.to_string(),
+            address: 0x1000,
+            size,
+            kind: "text".to_string(),
+            executable: true,
+            allocated: true,
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_noted_only_when_it_will_cut() {
+        let reloc = |kind: &str| crate::image::ElfRelocation {
+            offset: 0,
+            kind: kind.to_string(),
+            symbol: None,
+            addend: 0,
+        };
+        let many = vec![reloc("jump_slot"); (MAX_SCAN_BYTES / 32) as usize];
+        let big = [section(".plt", MAX_SCAN_BYTES + 1)];
+        let note = ceiling_problem(&many, &big).expect("note");
+        assert!(note.starts_with("plt_scan_ceiling|"), "{note}");
+        // A section that fits, or a budget below the ceiling, has no note.
+        assert_eq!(ceiling_problem(&many, &[section(".plt", MAX_SCAN_BYTES)]), None);
+        assert_eq!(ceiling_problem(&many[..10], &big), None);
+        assert_eq!(ceiling_problem(&many, &[section(".text", MAX_SCAN_BYTES + 1)]), None);
     }
 
     #[test]

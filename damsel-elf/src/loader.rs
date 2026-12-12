@@ -351,6 +351,9 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
         &dynsym_by_index,
         &mut problems,
     );
+    if !relocatable && let Some(note) = crate::plt::ceiling_problem(&relocations, &sections) {
+        problems.push(note);
+    }
 
     // Build-id: section notes first, PT_NOTE fallback (object skips
     // segment notes when sections exist).
