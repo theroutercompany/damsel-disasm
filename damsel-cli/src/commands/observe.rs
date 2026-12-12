@@ -824,6 +824,57 @@ impl<S: FunctionSource> OpenedProject<S> {
     }
 }
 
+/// Name the threads of `modules` from the projects the modules use.
+/// `choose` says which project a module uses and `open` opens one by
+/// its path; they are the seams of the wiring, so that it can be tested
+/// without files.
+///
+/// The observed process chooses how many modules and threads there
+/// are: the threads are sorted by module once, and a project is opened
+/// once however many modules it is used for.
+fn name_modules<S: FunctionSource>(
+    modules: &mut [ModuleReport],
+    threads: &mut [ThreadReport],
+    notes: &mut Vec<String>,
+    mut choose: impl FnMut(&ModuleReport) -> Option<ProjectUse>,
+    mut open: impl FnMut(&str) -> Result<OpenedProject<S>, String>,
+) {
+    let mut placed: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, thread) in threads.iter().enumerate() {
+        if let Some(place) = &thread.place
+            && let (Some(module), Some(_)) = (&place.module, place.static_address)
+        {
+            placed.entry(module.clone()).or_default().push(index);
+        }
+    }
+    let mut opened: HashMap<String, Result<OpenedProject<S>, String>> = HashMap::new();
+    let mut names = NameBudget::after(threads);
+    for module in modules.iter_mut() {
+        let Some(mut project) = choose(module) else {
+            continue;
+        };
+        if project.used {
+            let named = match opened
+                .entry(project.path.clone())
+                .or_insert_with(|| open(&project.path))
+            {
+                Ok(opened) => opened.name_threads(
+                    placed.get(&module.path).map_or(&[], Vec::as_slice),
+                    threads,
+                    &mut names,
+                ),
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = named {
+                project.used = false;
+                project.detail = Some(format!("the project could not be read: {error}"));
+            }
+        }
+        module.project = Some(project);
+    }
+    names.finish(notes, threads);
+}
+
 fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result<(), CliRunError> {
     let mut given = projects
         .iter()
@@ -856,47 +907,19 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
 
     let own_uid = KernelSettings::read().effective_uid;
     let ProcessReport {
-        modules, threads, ..
+        modules,
+        threads,
+        notes,
+        ..
     } = report;
-    // The observed process chooses how many modules and threads there
-    // are: the threads are sorted by module once, and a project is
-    // opened once however many modules it is used for.
-    let mut placed: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, thread) in threads.iter().enumerate() {
-        if let Some(place) = &thread.place
-            && let (Some(module), Some(_)) = (&place.module, place.static_address)
-        {
-            placed.entry(module.clone()).or_default().push(index);
-        }
-    }
-    let mut opened: HashMap<String, Result<OpenedProject<damsel_project::nav::Nav>, String>> =
-        HashMap::new();
-    let mut names = NameBudget::after(threads);
-    for module in modules.iter_mut() {
-        let Some(mut project) = project_of(module, &mut given, own_uid) else {
-            continue;
-        };
-        if project.used {
-            let named = match opened
-                .entry(project.path.clone())
-                .or_insert_with(|| open_project(Path::new(&project.path)))
-            {
-                Ok(opened) => opened.name_threads(
-                    placed.get(&module.path).map_or(&[], Vec::as_slice),
-                    threads,
-                    &mut names,
-                ),
-                Err(error) => Err(error.clone()),
-            };
-            if let Err(error) = named {
-                project.used = false;
-                project.detail = Some(format!("the project could not be read: {error}"));
-            }
-        }
-        module.project = Some(project);
-    }
+    name_modules(
+        modules,
+        threads,
+        notes,
+        |module| project_of(module, &mut given, own_uid),
+        |path| open_project(Path::new(path)),
+    );
 
-    names.finish(&mut report.notes, threads);
     for project in given.iter().filter(|project| !project.used) {
         report.notes.push(match &project.file_name {
             Some(file_name) => format!(
