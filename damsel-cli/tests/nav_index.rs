@@ -772,6 +772,38 @@ fn refresh_refuses_a_shm_file_that_cannot_be_sqlites() {
     }
 }
 
+/// SQLite itself leaves the shared-memory file at 3 bytes (a first
+/// connection truncates it before mapping the first region) or at a
+/// multiple of 4096 (while it is being extended); a process stopped at
+/// that moment leaves such a file. Both are taken, other sizes are not.
+#[test]
+fn refresh_takes_the_transient_shm_sizes_sqlite_leaves() {
+    let sizes: [(usize, bool); 5] = [
+        (3, true),
+        (4096, true),
+        (8192, true),
+        (5, false),
+        (4097, false),
+    ];
+    for (len, taken) in sizes {
+        let shm = vec![0u8; len];
+        for store in [None, Some(&b""[..])] {
+            for nav in [None, Some(&b""[..])] {
+                let mut files: Files = vec![("nav.db-shm", &shm)];
+                files.extend(nav.map(|bytes| ("nav.db", bytes)));
+                files.extend(store.map(|bytes| ("project.db", bytes)));
+                let state = format!("shm of {len} bytes, nav.db: {nav:?}, store: {store:?}");
+                let (_dir, target, project) = hand_built_project("transient-shm", &files);
+                if taken {
+                    assert_refresh_rebuilds(&target, &project, &state);
+                } else {
+                    assert_refresh_refuses(&target, &project, &state);
+                }
+            }
+        }
+    }
+}
+
 /// A read command on a directory that holds no project fails with
 /// `project_not_found` and creates nothing there: not an empty
 /// `project.db`, and no index beside one. Run on an empty directory, on

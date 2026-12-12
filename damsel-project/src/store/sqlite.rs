@@ -1660,6 +1660,21 @@ mod tests {
         assert!(message.contains(&db.display().to_string()), "{message}");
     }
 
+    /// The error reads as a sentence on its own, without a wrapper around
+    /// the message.
+    #[test]
+    fn a_missing_store_displays_as_a_plain_sentence() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let Err(error) = open_store(&db, Create::Existing, &meta()) else {
+            panic!("expected an error");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("no project database found at {}", db.display())
+        );
+    }
+
     /// A store that is deleted while another thread opens it is never
     /// created again: an open that finds the file gone must not leave an
     /// empty `project.db` behind. Each round puts a store in place, starts
