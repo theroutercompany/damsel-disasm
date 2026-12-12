@@ -589,9 +589,10 @@ impl ImageStore {
     }
 
     /// Bring the stored images back inside the bounds after a request on
-    /// `image_id` that may have built the lookup tables of its image: the
-    /// tables count with the image's bytes. The least recently used images
-    /// go first; `image_id` stays, as the newest image of an upload does.
+    /// `image_id` that may have built the lookup tables of its image. The
+    /// bounds count the bytes of the images only; the tables built on a
+    /// request (the exports cache, the labels) are not counted. The least
+    /// recently used images go first; `image_id` stays, as the newest image of an upload does.
     fn settle(&self, image_id: &str) {
         self.inner
             .lock()

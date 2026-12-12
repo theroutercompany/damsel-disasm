@@ -227,6 +227,14 @@ pub(super) fn image_exports(image: &ServedImage) -> ExportRows {
                     .map(|section| (section.address, section.size)),
             );
             let names = shared_names(sections.iter().map(|section| section.name.as_str()));
+            // The loader gives a version to `.dynsym` symbols only: the
+            // `.symtab` copy of a versioned export has none, and goes
+            // wherever it comes in the order.
+            let versioned: HashSet<(&str, u64)> = exported
+                .iter()
+                .filter(|symbol| symbol.version.is_some())
+                .map(|symbol| (symbol.name.as_str(), symbol.address))
+                .collect();
             let mut seen = HashSet::new();
             exported
                 .into_iter()
@@ -234,6 +242,10 @@ pub(super) fn image_exports(image: &ServedImage) -> ExportRows {
                     symbol.name.split_once('@').is_none_or(|(bare_name, _)| {
                         bare_name.is_empty() || !bare.contains(&(bare_name, symbol.address))
                     })
+                })
+                .filter(|symbol| {
+                    symbol.version.is_some()
+                        || !versioned.contains(&(symbol.name.as_str(), symbol.address))
                 })
                 .filter(|symbol| {
                     seen.insert((
@@ -282,6 +294,16 @@ fn name_matches(name: &str, needle: &str) -> bool {
     }
 }
 
+/// Whether `row` shows `needle` (in lower case): in its name, or in
+/// `name@version`, the text the page displays for a versioned export.
+fn row_matches(row: &ExportRow, needle: &str) -> bool {
+    name_matches(&row.name, needle)
+        || row
+            .version
+            .as_deref()
+            .is_some_and(|version| name_matches(&format!("{}@{version}", row.name), needle))
+}
+
 /// The page of the rows whose name contains `needle` (any case; all rows
 /// for an empty one), and the number of those rows. The rows are sorted.
 fn page_of<'a>(
@@ -297,7 +319,7 @@ fn page_of<'a>(
     }
     let mut total = 0;
     let mut page = Vec::new();
-    for row in rows.iter().filter(|row| name_matches(&row.name, &needle)) {
+    for row in rows.iter().filter(|row| row_matches(row, &needle)) {
         if total >= offset && page.len() < limit {
             page.push(row);
         }
@@ -309,7 +331,8 @@ fn page_of<'a>(
 /// GET /api/images/{id}/exports?q=&offset=&limit= — the image's exports.
 ///
 /// Paged and filtered like the imports route (`q` keeps the names that
-/// contain it without regard to case, sorted by name; `offset` 0 and
+/// contain it, or `name@version` as the page shows it, without regard to
+/// case, sorted by name; `offset` 0 and
 /// `limit` 100 by default, at most 1000; a malformed value is a 400
 /// `invalid_args`). The answer:
 ///
