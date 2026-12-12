@@ -570,24 +570,27 @@ fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
                 keep.display()
             )));
         }
-        // A `..` could lead out of the directories judged below, and
-        // what is made before it is walked back is left behind: refused
-        // before anything is made.
-        if keep
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Err(unwritable(format!(
-                "{}: a path with `..` is not taken; name the directory without it",
-                keep.display()
-            )));
-        }
         // Nothing is made in a place that is refused: the nearest
         // directory that exists is looked at first, by its real path.
         if let Some(near) = keep
             .ancestors()
             .find(|near| near.as_os_str().is_empty() || near.exists())
         {
+            // A `..` in the part still to be made could lead out of the
+            // directories judged below, and what is made before it is
+            // walked back is left behind: refused before anything is
+            // made. A `..` in the part that exists makes nothing and is
+            // judged by its real path.
+            let to_make = keep.strip_prefix(near).unwrap_or(keep);
+            if to_make
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(unwritable(format!(
+                    "{}: a `..` after a directory that does not exist yet is not taken; name the directory without it",
+                    keep.display()
+                )));
+            }
             let near = if near.as_os_str().is_empty() {
                 Path::new(".")
             } else {
@@ -856,11 +859,11 @@ fn trace_project_of(
     Some(project_use(&beside, true, "beside the file"))
 }
 
-fn add_trace_project_names(
-    report: &mut TraceReport,
-    projects: &[PathBuf],
-) -> Result<Vec<String>, CliRunError> {
-    let mut given = projects
+/// The projects given with `--project`, found and checked. A run
+/// checks them before the program starts: no program runs for a project
+/// that is refused.
+fn given_projects(projects: &[PathBuf]) -> Result<Vec<GivenProject>, CliRunError> {
+    projects
         .iter()
         .map(|project| {
             let dir = resolve_project_dir(project)?;
@@ -887,7 +890,10 @@ fn add_trace_project_names(
                 used: false,
             })
         })
-        .collect::<Result<Vec<_>, CliRunError>>()?;
+        .collect()
+}
+
+fn add_trace_project_names(report: &mut TraceReport, mut given: Vec<GivenProject>) -> Vec<String> {
     let own_uid = KernelSettings::read().effective_uid;
 
     // The project of each module that has one to use, opened once.
@@ -920,7 +926,7 @@ fn add_trace_project_names(
     if !project_of.is_empty() {
         name_frames(report, &mut opened, project_of, MAX_TRACE_FUNCTIONS);
     }
-    Ok(given
+    given
         .iter()
         .filter(|project| !project.used)
         .map(|project| match &project.file_name {
@@ -933,7 +939,7 @@ fn add_trace_project_names(
                 project.dir.display()
             ),
         })
-        .collect())
+        .collect()
 }
 
 /// Name the frames with the functions of the projects of their
@@ -946,6 +952,10 @@ fn add_trace_project_names(
 /// when no frame has it any more, before any name is read from a
 /// project: the names of one report are limited in all, and a report
 /// that came full has room for the names that take their place.
+///
+/// A frame that holds a name from the symbols of its file stays in that
+/// function when the project knows the function and has no name for it,
+/// as a thread does in `observe snapshot`.
 ///
 /// What is kept of a project's answers is one entry for an address, and
 /// a log chooses how many addresses it names and in how many files with
@@ -994,6 +1004,9 @@ fn name_frames<S: FunctionSource>(
     let mut not_asked = 0u64;
     // Answers about addresses kept by all the projects together.
     let mut kept_in_all = 0usize;
+    // (project, start of a function) -> the project has no name for it,
+    // for the functions a frame with a name from symbols was asked about.
+    let mut no_name: HashMap<(usize, u64), bool> = HashMap::new();
     let gave_up = |project: &mut ProjectUse, named: u64, error: &str| {
         project.used = named > 0;
         project.detail = Some(if named > 0 {
@@ -1035,6 +1048,35 @@ fn name_frames<S: FunctionSource>(
                 continue;
             }
         };
+        // The project knows the function and has no name for it: a frame
+        // that holds a name from the symbols of its file keeps it, with
+        // its source, as a thread does in `observe snapshot`.
+        if frame
+            .function
+            .and_then(|old| functions.get(old as usize))
+            .is_some_and(|old| old.name.is_some())
+        {
+            let unnamed = match no_name.get(&(index, start)) {
+                Some(unnamed) => Ok(*unnamed),
+                None => project.has_no_name(start),
+            };
+            match unnamed {
+                Ok(true) => {
+                    no_name.insert((index, start), true);
+                    continue;
+                }
+                Ok(false) => {
+                    no_name.insert((index, start), false);
+                }
+                Err(error) => {
+                    project_of.remove(path);
+                    if let Some(project) = modules[at].project.as_mut() {
+                        gave_up(project, frames_named.get(&at).copied().unwrap_or(0), &error);
+                    }
+                    continue;
+                }
+            }
+        }
         let function = match placed.get(&(index, start)) {
             Some(function) => *function,
             None => {
@@ -1138,6 +1180,8 @@ pub(crate) fn handle_trace(
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let json = output_settings.format == output::OutputFormat::Json;
+    // Given before a run, so that no program runs for a bad project.
+    let mut given = None;
     let (log, info, _dir) = match request.import {
         Some(path) => {
             if !cfg!(target_os = "linux") {
@@ -1175,6 +1219,7 @@ pub(crate) fn handle_trace(
                     "name a program to run after `--`, or a saved log with `--import`",
                 ));
             }
+            given = Some(given_projects(request.projects)?);
             let (mut log, info, dir) =
                 run_strace(request.program, request.syscalls, request.keep, json)?;
             // The program ran on this kernel.
@@ -1183,12 +1228,16 @@ pub(crate) fn handle_trace(
         }
     };
     let mut report = damsel_observe::trace_report(log).map_err(map_trace_error)?;
+    let given = match given {
+        Some(given) => given,
+        None => given_projects(request.projects)?,
+    };
     if let Some(dir) = &_dir
         && interrupt::happened()
     {
         return Err(interrupted(dir));
     }
-    let notes = add_trace_project_names(&mut report, request.projects)?;
+    let notes = add_trace_project_names(&mut report, given);
     if let Some(dir) = &_dir
         && interrupt::happened()
     {

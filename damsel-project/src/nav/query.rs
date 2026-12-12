@@ -476,10 +476,19 @@ impl Nav {
     }
 
     /// The length in bytes of the name of the function that starts at
-    /// `address` (the one `function_at` gives), without reading the
-    /// name: `None` when no function starts there or it has no name. A
-    /// caller with a budget for names can leave one out before it is
-    /// in memory.
+    /// `address` (the one `function_at` gives), without copying the
+    /// name out of the store: `None` when no function starts there or it
+    /// has no name. A caller with a budget for names can leave one out
+    /// before it is copied.
+    ///
+    /// This is not a promise that the store does not read the name:
+    /// `nav_function` is `WITHOUT ROWID`, so a row is one index record,
+    /// and SQLite reads a record that overflows its page whole into a
+    /// buffer of its own when it seeks the row (measured with the real
+    /// schema: the same with `length(CAST(f.name AS BLOB))`,
+    /// `octet_length(f.name)` and a query for the address alone). The
+    /// buffer is one name at a time and is freed after the query (issue
+    /// #562 is about avoiding it).
     pub fn function_name_len(&self, address: u64) -> Result<Option<u64>, StoreError> {
         let length: Option<Option<i64>> = self
             .conn
