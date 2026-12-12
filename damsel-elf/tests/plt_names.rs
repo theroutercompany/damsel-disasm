@@ -193,8 +193,9 @@ fn stretched_plt(len: usize, headers: usize) -> Vec<u8> {
 }
 
 /// A `.plt` header stretched over megabytes, repeated by several
-/// headers, must not make every name lookup decode all of it: real PLTs
-/// are a few dozen bytes per relocation. The names stay right.
+/// headers, must not make a name lookup decode all of it: the scan
+/// decodes at most `(relocations + 4) * 32` bytes, once. The names stay
+/// right, and a second lookup decodes nothing.
 #[test]
 fn a_stretched_plt_header_costs_a_bounded_scan() {
     let image = load_bytes(
@@ -202,17 +203,18 @@ fn a_stretched_plt_header_costs_a_bounded_scan() {
         stretched_plt(1 << 20, 4),
     )
     .unwrap();
-    let start = std::time::Instant::now();
-    for _ in 0..3 {
+    assert_eq!(image.plt_decoded_bytes(), 0);
+    let names = image.target_names();
+    assert_eq!(names.name_at(0x1490), Some("printf"));
+    assert_eq!(names.name_at(0x14c0), Some("exit"));
+    let decoded = image.plt_decoded_bytes();
+    let budget = (4 + 4) * 32;
+    assert!(decoded > 0 && decoded <= budget, "decoded {decoded} bytes");
+    for _ in 0..2 {
         let names = image.target_names();
-        assert_eq!(names.name_at(0x1490), Some("printf"));
         assert_eq!(names.name_at(0x14c0), Some("exit"));
     }
-    let spent = start.elapsed();
-    assert!(
-        spent < std::time::Duration::from_secs(2),
-        "three lookups took {spent:?}"
-    );
+    assert_eq!(image.plt_decoded_bytes(), decoded, "a later lookup decoded again");
 }
 
 /// The kind of the stub reference of each call of `plt_main`.

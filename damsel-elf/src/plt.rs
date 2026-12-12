@@ -8,12 +8,18 @@
 //! that no relocation binds, and an IBT `.plt` entry (`endbr64; push;
 //! jmp PLT0`) through none, so neither gets a name. An entry whose slot
 //! has no relocation, or two relocations that name different symbols,
-//! gets no name. At most `(bindings + 4) * 32` bytes of PLT code are
-//! decoded, whatever the section headers claim.
+//! gets no name. At most `(relocations + 4) * 32` bytes of PLT code are
+//! decoded (`relocations` counts every `JUMP_SLOT`, `GLOB_DAT` and
+//! `IRELATIVE` record, named or not), and never more than
+//! [`MAX_SCAN_BYTES`], whatever the section headers claim. When the
+//! ceiling cuts the scan, the entries past it have no name; the image's
+//! `problems` list is filled when the file is loaded and cannot take a
+//! note from this lazy scan, so the cut is documented here only.
 
 use crate::image::ElfImage;
 use damsel_core::{Architecture, DecodedInstruction, Operand};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 /// Sections that hold PLT entries.
 const PLT_SECTIONS: [&str; 4] = [".plt", ".plt.sec", ".plt.got", ".plt.bnd"];
@@ -37,9 +43,49 @@ pub(crate) struct PltEntry {
 /// 16 or 32 with pointer authentication), and the size of PLT0.
 const MAX_ENTRY_BYTES: u64 = 32;
 
-/// PLT code is decoded in steps of this many bytes, at multiples of it,
-/// so that no entry (aligned to 8, 16 or 32) is split by a step.
+/// PLT code is decoded in steps of this many bytes, at multiples of it.
+/// Each step also reads [`MAX_ENTRY_BYTES`] past its end, so that an entry
+/// that a boundary splits (24-byte aarch64 BTI/PAC entries) is whole in
+/// one of the steps; an entry seen by two steps is kept once.
 const STEP_BYTES: u64 = 4096;
+
+/// The most PLT code decoded for one image: 8 MiB, over 250,000 entries.
+pub(crate) const MAX_SCAN_BYTES: u64 = 8 << 20;
+
+/// The bytes the scan may decode for an image with `relocations` PLT-type
+/// relocation records.
+pub(crate) fn scan_budget(relocations: u64) -> u64 {
+    relocations
+        .saturating_add(PLT_SECTIONS.len() as u64)
+        .saturating_mul(MAX_ENTRY_BYTES)
+        .min(MAX_SCAN_BYTES)
+}
+
+/// Add `[start, end)` to disjoint, sorted ranges (start -> end), merging
+/// what touches or overlaps it.
+fn add_range(ranges: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) {
+    if let Some((&before, &before_end)) = ranges.range(..=start).next_back()
+        && before_end >= start
+    {
+        start = before;
+        end = end.max(before_end);
+    }
+    while let Some((&next, &next_end)) = ranges.range(start..).next()
+        && next <= end
+    {
+        ranges.remove(&next);
+        end = end.max(next_end);
+    }
+    ranges.insert(start, end);
+}
+
+/// `[start, end)` lies in one range.
+fn covered(ranges: &BTreeMap<u64, u64>, start: u64, end: u64) -> bool {
+    ranges
+        .range(..=start)
+        .next_back()
+        .is_some_and(|(_, &range_end)| end <= range_end)
+}
 
 impl ElfImage {
     /// The named PLT entries of a linked image, sorted by address. Found
@@ -54,12 +100,20 @@ impl ElfImage {
         }
         // slot -> (name, lazy); a slot bound to different names is dropped.
         let mut slots: HashMap<u64, Option<(&str, bool)>> = HashMap::new();
+        // Every relocation that can have a PLT entry, named or not: an
+        // ifunc's entry (`IRELATIVE`) takes room in the PLT too.
+        let mut plt_relocations = 0u64;
         for relocation in &self.relocations {
             let lazy = match relocation.kind.as_str() {
                 "jump_slot" => true,
                 "glob_dat" => false,
+                "irelative" => {
+                    plt_relocations += 1;
+                    continue;
+                }
                 _ => continue,
             };
+            plt_relocations += 1;
             let Some(symbol) = &relocation.symbol else {
                 continue;
             };
@@ -82,13 +136,11 @@ impl ElfImage {
         if slots.is_empty() {
             return Vec::new();
         }
-        // Each slot has at most one entry, plus a header per section: the
-        // sections' sizes are the file's claim and say nothing more.
-        let slot_count = u64::try_from(slots.len()).unwrap_or(u64::MAX);
-        let mut budget = slot_count
-            .saturating_add(PLT_SECTIONS.len() as u64)
-            .saturating_mul(MAX_ENTRY_BYTES);
-        let mut scanned: Vec<(u64, u64)> = Vec::new();
+        // Each relocation has at most one entry, plus a header per
+        // section: the sections' sizes are the file's claim and say
+        // nothing more.
+        let mut budget = scan_budget(plt_relocations);
+        let mut scanned: BTreeMap<u64, u64> = BTreeMap::new();
         let mut entries = Vec::new();
         for section in &self.sections {
             if !section.executable
@@ -103,22 +155,26 @@ impl ElfImage {
                 let step_end = (start - start % STEP_BYTES)
                     .saturating_add(STEP_BYTES)
                     .min(end);
-                let length = step_end - start;
-                if scanned.iter().any(|&(a, b)| a <= start && step_end <= b) {
+                if covered(&scanned, start, step_end) {
                     start = step_end;
                     continue;
                 }
+                // The step, and the bytes of an entry that it may split.
                 // The last step may be cut short by the budget.
-                let length = length.min(budget);
-                let step_end = start + length;
-                budget -= length;
-                scanned.push((start, step_end));
-                let Some(bytes) = usize::try_from(length)
+                let read = (step_end - start)
+                    .saturating_add(MAX_ENTRY_BYTES)
+                    .min(end - start)
+                    .min(budget);
+                budget -= read;
+                let step_end = step_end.min(start + read);
+                add_range(&mut scanned, start, step_end);
+                let Some(bytes) = usize::try_from(read)
                     .ok()
                     .and_then(|len| self.read_at_vaddr(start, len))
                 else {
                     break;
                 };
+                self.plt_decoded.fetch_add(read, Ordering::Relaxed);
                 if let Ok(instructions) = self.decode(bytes, start) {
                     let found = match self.architecture {
                         Architecture::X86_64 => x86_64_entries(&instructions),
@@ -245,4 +301,34 @@ fn aarch64_entries(instructions: &[DecodedInstruction]) -> Vec<(u64, u64)> {
         found.push((start, slot));
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_follows_the_relocations_up_to_the_ceiling() {
+        assert_eq!(scan_budget(0), 4 * 32);
+        assert_eq!(scan_budget(4), 8 * 32);
+        assert_eq!(scan_budget(MAX_SCAN_BYTES / 32), MAX_SCAN_BYTES);
+        assert_eq!(scan_budget(u64::MAX), MAX_SCAN_BYTES);
+    }
+
+    #[test]
+    fn scanned_ranges_merge_and_answer_by_search() {
+        let mut ranges = BTreeMap::new();
+        add_range(&mut ranges, 100, 200);
+        add_range(&mut ranges, 300, 400);
+        add_range(&mut ranges, 200, 250);
+        assert_eq!(ranges.len(), 2);
+        assert!(covered(&ranges, 100, 250));
+        assert!(covered(&ranges, 120, 130));
+        assert!(!covered(&ranges, 100, 251));
+        assert!(!covered(&ranges, 250, 300));
+        add_range(&mut ranges, 240, 310);
+        assert_eq!(ranges.len(), 1);
+        assert!(covered(&ranges, 100, 400));
+        assert!(!covered(&ranges, 99, 120));
+    }
 }

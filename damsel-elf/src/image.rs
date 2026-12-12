@@ -30,6 +30,8 @@ pub struct ElfImage {
     pub(crate) bind_now: bool,
     /// The named PLT entries, found on first use (`crate::plt`).
     pub(crate) plt: std::sync::Arc<std::sync::OnceLock<Vec<crate::plt::PltEntry>>>,
+    /// Bytes of PLT code decoded by the scan so far (`crate::plt`).
+    pub(crate) plt_decoded: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// ELF class/machine identity summary.
     pub architecture: Architecture,
     /// `ET_EXEC` (static-position) or `ET_DYN` (PIE / shared object).
@@ -203,6 +205,14 @@ impl ElfImage {
             .take_while(|(field, _)| *field < end)
             .find(|(_, field_end)| *field_end > start)
             .map(|(field, _)| *field)
+    }
+
+    /// How many bytes of PLT code the name scan has decoded so far: none
+    /// before the first name lookup, and no more after later ones (the
+    /// scan is cached). For tests of the scan's bounds.
+    #[doc(hidden)]
+    pub fn plt_decoded_bytes(&self) -> u64 {
+        self.plt_decoded.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The names of the places that direct calls and branches go to; see
