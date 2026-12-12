@@ -74,6 +74,9 @@ protocol WorkbenchAPIClient: AnyObject {
         offset: Int,
         limit: Int
     ) async throws -> ImportsResponse
+    /// The sections of an image, with the size and the entropy of its file
+    /// (issue 553). The server measures once per image.
+    func imageSections(imageId: String) async throws -> SectionsResponse
 }
 
 extension WorkbenchAPIClient {
@@ -905,5 +908,24 @@ extension DamselAPIClient {
         items.append("offset=\(offset)")
         items.append("limit=\(limit)")
         return items.joined(separator: "&")
+    }
+}
+
+// MARK: - Sections navigator (issue 553)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no sections route refuses, as for the imports
+    /// route above.
+    func imageSections(imageId: String) async throws -> SectionsResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func imageSections(imageId: String) async throws -> SectionsResponse {
+        try await send(
+            URLRequest(url: try imageURL(imageId: imageId, suffix: "sections")),
+            as: SectionsResponse.self
+        )
     }
 }
