@@ -582,14 +582,11 @@ fn a_fork_is_noted_because_the_child_is_not_followed() {
     assert_eq!(report["ended"], "exited");
 }
 
+/// Run `mode PIDFILE` of the fixture with a time limit of 3 s, and check
+/// that the process whose pid it wrote is gone when `damsel` has ended.
 #[cfg(target_os = "linux")]
-#[test]
-fn at_the_time_limit_a_child_of_the_program_is_ended_too() {
-    if !tools_here() {
-        return;
-    }
-    let _guard = alone();
-    let dir = work_dir("forkhang-time");
+fn time_limit_leaves_no(mode: &str) {
+    let dir = work_dir(mode);
     let pidfile = dir.join("child.pid");
     // Files and not pipes: a child that holds a pipe open would hold up
     // the read of the output.
@@ -606,7 +603,7 @@ fn at_the_time_limit_a_child_of_the_program_is_ended_too() {
         .arg(dir.join("out"))
         .arg("--")
         .arg(fixture())
-        .arg("forkhang")
+        .arg(mode)
         .arg(&pidfile)
         .stdin(std::process::Stdio::null())
         .stdout(std::fs::File::create(dir.join("stdout")).expect("file"))
@@ -624,13 +621,76 @@ fn at_the_time_limit_a_child_of_the_program_is_ended_too() {
         .expect("pid");
     let gone = wait_until(5, || !alive(child));
     kill_all(&[child]);
-    assert!(gone, "child {child} is still running");
+    assert!(gone, "process {child} is still running");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn at_the_time_limit_a_child_of_the_program_is_ended_too() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    time_limit_leaves_no("forkhang");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn at_the_time_limit_a_grandchild_whose_parent_has_exited_is_ended_too() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    time_limit_leaves_no("doublefork");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_that_outlives_a_program_that_exits_by_itself_is_ended() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let dir = work_dir("forkexit");
+    let pidfile = dir.join("child.pid");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["observe", "capture", "--format", "json", "--out"])
+        .arg(dir.join("out"))
+        .arg("--")
+        .arg(fixture())
+        .arg("forkexit")
+        .arg(&pidfile)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("stdout")).expect("file"))
+        .stderr(std::fs::File::create(dir.join("stderr")).expect("file"))
+        .status()
+        .expect("run damsel-cli");
+    assert!(status.success(), "{status:?}");
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("stdout")).expect("stdout")).expect("JSON");
+    assert_eq!(report["ended"], "exited", "{report:#}");
+    let child: u32 = std::fs::read_to_string(&pidfile)
+        .expect("child pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    let gone = wait_until(5, || !alive(child));
+    kill_all(&[child]);
+    assert!(
+        gone,
+        "the child {child} of the exited program is still running"
+    );
 }
 
 /// Run `forkhang` under `damsel`, send `signal` to `damsel`, and check
 /// that neither gdb, the program nor its child is left.
 #[cfg(target_os = "linux")]
 fn nothing_is_left_after(signal: &str) {
+    nothing_is_left_after_mode(signal, "forkhang");
+}
+
+#[cfg(target_os = "linux")]
+fn nothing_is_left_after_mode(signal: &str, mode: &str) {
     let dir = work_dir("signal");
     let out = dir.join("out");
     let pidfile = dir.join("child.pid");
@@ -647,7 +707,7 @@ fn nothing_is_left_after(signal: &str) {
         .arg(&out)
         .arg("--")
         .arg(fixture())
-        .arg("forkhang")
+        .arg(mode)
         .arg(&pidfile)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -727,6 +787,99 @@ fn killing_damsel_still_leaves_no_process() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn sigterm_to_damsel_leaves_no_grandchild_whose_parent_has_exited() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    nothing_is_left_after_mode("TERM", "doublefork");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn killing_damsel_leaves_no_grandchild_whose_parent_has_exited() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    nothing_is_left_after_mode("KILL", "doublefork");
+}
+
+/// A flip in two steps of memory that no caught call made writable.
+#[cfg(target_os = "linux")]
+fn two_step_of(mode: &str) {
+    let (report, out) = capture(mode, &[], &[mode]);
+    let captures = report["captures"].as_array().expect("captures");
+    assert_eq!(captures.len(), 1, "{mode}: {report:#}");
+    assert_eq!(captures[0]["kind"], "writable_to_executable", "{mode}");
+    assert_eq!(captures[0]["old_prot"], "r--", "{mode}");
+    assert_eq!(captures[0]["new_prot"], "r-x", "{mode}");
+    let bytes = std::fs::read(out.join("capture-0001.bin")).expect("bytes");
+    assert_eq!(&bytes[..written_code().len()], written_code(), "{mode}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_in_two_steps_of_the_heap_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    two_step_of("brk");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_in_two_steps_of_data_and_bss_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    two_step_of("data");
+    two_step_of("bss");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_in_two_steps_of_the_stack_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    two_step_of("stack");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flip_in_two_steps_of_memory_that_mremap_moved_is_captured() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // R before the move, and R after it.
+    two_step_of("moved");
+    two_step_of("movedrw");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_file_page_is_not_a_flip_after_a_failed_request_for_write_or_an_unmap() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // A call that asked for write and failed did not make the page
+    // writable; a page that was unmapped holds no history for the next
+    // mapping at its address.
+    for mode in ["failw", "unmapped"] {
+        let (report, _) = capture(mode, &[], &[mode]);
+        assert_eq!(report["exit_status"], 0, "{mode}: {report:#}");
+        assert_eq!(report["captures"], serde_json::json!([]), "{mode}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_flip_in_two_steps_is_captured() {
     if !tools_here() {
         return;
@@ -760,6 +913,145 @@ fn an_unreadable_page_does_not_drop_the_readable_ones() {
         report["notes"].to_string().contains("unreadable"),
         "{report:#}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_note_of_an_unreadable_page_gives_the_address_of_that_page() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("shortfile", &[], &["shortfile"]);
+    let saved = address_of(&report["captures"][0]);
+    let notes = report["notes"].as_array().expect("notes");
+    let note = notes
+        .iter()
+        .find(|note| note["why"] == "unreadable")
+        .unwrap_or_else(|| panic!("no note for the unreadable page: {report:#}"));
+    assert_eq!(note["size"], 4096, "{note}");
+    assert_eq!(address_of(note), saved + 4096, "{note}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_ended_by_a_signal_is_reported_as_such() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("killed", &[], &["killed"]);
+    assert_eq!(report["ended"], "exited", "{report:#}");
+    assert_eq!(report["exit_status"], Value::Null, "{report:#}");
+    assert_eq!(report["exit_signal"], 6, "{report:#}");
+    let out = work_dir("killed-text").join("out");
+    let output = damsel()
+        .args(["observe", "capture", "--out"])
+        .arg(&out)
+        .arg("--")
+        .arg(fixture())
+        .arg("killed")
+        .output()
+        .expect("run");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("ended by signal 6 (SIGABRT)"), "{text}");
+}
+
+/// Start `hang` under `damsel` with `before` run in the shell first, wait
+/// for the flip, and give back the child, the output directory and the
+/// directory that holds its standard output.
+#[cfg(target_os = "linux")]
+fn start_hang(name: &str, before: &str) -> (std::process::Child, PathBuf, PathBuf) {
+    let dir = work_dir(name);
+    let out = dir.join("out");
+    let mut run = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{before}exec \"$0\" \"$@\""))
+        .arg(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["observe", "capture", "--format", "json", "--timeout", "100"])
+        .arg("--out")
+        .arg(&out)
+        .arg("--")
+        .arg(fixture())
+        .arg("hang")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("stdout")).expect("file"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let log = out.join("capture.jsonl");
+    let ready = wait_until(30, || {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains("\"event\":\"capture\""))
+    });
+    if !ready {
+        let _ = run.kill();
+        panic!("the program did not get as far as its flip");
+    }
+    (run, out, dir)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupted_run_exits_non_zero_and_the_report_names_the_signal() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (mut run, _, dir) = start_hang("interrupted", "");
+    std::process::Command::new("kill")
+        .args(["-TERM", &run.id().to_string()])
+        .status()
+        .expect("kill");
+    let ended = wait_until(20, || matches!(run.try_wait(), Ok(Some(_))));
+    let status = run.try_wait().ok().flatten();
+    let _ = run.kill();
+    assert!(ended, "damsel-cli did not end after TERM");
+    assert_eq!(status.and_then(|status| status.code()), Some(143));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("stdout")).expect("stdout")).expect("JSON");
+    assert_eq!(report["ended"], "interrupted", "{report:#}");
+    assert_eq!(report["interrupted_by_signal"], 15, "{report:#}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_that_the_caller_ignores_does_not_end_the_run() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // As under `nohup`: SIGHUP is ignored when damsel starts.
+    let (mut run, _, _) = start_hang("nohup", "trap '' HUP; ");
+    std::process::Command::new("kill")
+        .args(["-HUP", &run.id().to_string()])
+        .status()
+        .expect("kill");
+    let ended_by_hup = wait_until(3, || matches!(run.try_wait(), Ok(Some(_))));
+    std::process::Command::new("kill")
+        .args(["-TERM", &run.id().to_string()])
+        .status()
+        .expect("kill");
+    let ended = wait_until(20, || matches!(run.try_wait(), Ok(Some(_))));
+    let _ = run.kill();
+    assert!(!ended_by_hup, "SIGHUP ended a run that ignored it");
+    assert!(ended, "damsel-cli did not end after TERM");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_file_without_execute_permission_gets_its_own_error() {
+    use std::os::unix::fs::PermissionsExt;
+    if !tools_here() {
+        return;
+    }
+    let dir = work_dir("noexec");
+    let copy = dir.join("flip-no-x");
+    std::fs::copy(fixture(), &copy).expect("copy");
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let (code, text, out) = error_text(&[], &copy);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("program_not_executable"), "{text}");
+    assert!(!out.exists(), "the output directory was made");
 }
 
 #[cfg(target_os = "linux")]

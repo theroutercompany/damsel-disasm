@@ -27,6 +27,19 @@
  *   memfd                 two mappings of one memory file, RW and RX
  *   rie                   personality(READ_IMPLIES_EXEC)
  *   wxfile                a file with code mapped RWX
+ *   brk, data, bss, stack RW -> R -> RX of a page of the heap (brk), of
+ *                         .data, of .bss and of the stack
+ *   moved                 RW mmap, R, mremap to another address, RX there
+ *   movedrw               RW mmap, mremap to another address, then R, RX
+ *   failw                 a read-only file page: a failing mprotect that asks
+ *                         for write, then a real RX (not a flip)
+ *   unmapped              RW page, munmap, a read-only file page at the same
+ *                         address, made RX (not a flip)
+ *   doublefork FILE       a child forks a grandchild (its pid goes to FILE; it
+ *                         sleeps 30 s) and exits; flip once; sleep a minute
+ *   forkexit FILE         fork a child that sleeps 30 s (pid to FILE), flip
+ *                         once, and exit by itself
+ *   killed                flip once, then end by SIGABRT
  *   none                  do nothing out of the ordinary
  */
 #define _GNU_SOURCE
@@ -96,6 +109,91 @@ static int two_step(int middle, int last) {
     if (mprotect(region, page_size(), middle) != 0) return 2;
     if (mprotect(region, page_size(), last) != 0) return 3;
     return call(region);
+}
+
+/* Code in a page that is writable now: RW -> R -> RX, call, RW again. */
+__attribute__((noinline)) static int flip_in_place(void *page) {
+    long size = page_size();
+    memcpy(page, CODE, sizeof CODE);
+    if (mprotect(page, size, PROT_READ) != 0) return 2;
+    if (mprotect(page, size, PROT_READ | PROT_EXEC) != 0) return 3;
+    int result = call(page);
+    mprotect(page, size, PROT_READ | PROT_WRITE);
+    return result;
+}
+
+#define BIG_ALIGN 65536
+static unsigned char data_page[BIG_ALIGN] __attribute__((aligned(BIG_ALIGN))) = {1};
+static unsigned char bss_page[BIG_ALIGN] __attribute__((aligned(BIG_ALIGN)));
+
+static int heap_flip(void) {
+    long size = page_size();
+    uintptr_t now = (uintptr_t)sbrk(0);
+    uintptr_t page = (now + size - 1) & ~(uintptr_t)(size - 1);
+    if (sbrk((intptr_t)(page - now) + 2 * size) == (void *)-1) return 1;
+    return flip_in_place((void *)page);
+}
+
+__attribute__((noinline)) static int stack_flip(void) {
+    long size = page_size();
+    char buffer[2 * BIG_ALIGN];
+    uintptr_t page = ((uintptr_t)buffer + size - 1) & ~(uintptr_t)(size - 1);
+    return flip_in_place((void *)page);
+}
+
+static int moved(int move_while_writable) {
+    long size = page_size();
+    void *region = rw_page(1);
+    void *target = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (target == MAP_FAILED) return 1;
+    if (!move_while_writable && mprotect(region, size, PROT_READ) != 0) return 2;
+    void *now = mremap(region, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
+    if (now == MAP_FAILED) return 3;
+    if (move_while_writable && mprotect(now, size, PROT_READ) != 0) return 4;
+    if (mprotect(now, size, PROT_READ | PROT_EXEC) != 0) return 5;
+    return call(now);
+}
+
+static int file_with_code(long length);
+
+/* A read-only mapping of a file that holds the code, at `hint` when given. */
+static void *read_only_file_page(void *hint) {
+    long size = page_size();
+    int fd = file_with_code(size);
+    void *page = mmap(hint, size, PROT_READ, MAP_PRIVATE | (hint ? MAP_FIXED : 0), fd, 0);
+    if (page == MAP_FAILED) exit(1);
+    return page;
+}
+
+static int failed_write_request(void) {
+    long size = page_size();
+    void *page = read_only_file_page(NULL);
+    if (mprotect(page, size, PROT_READ | PROT_WRITE | 0x40000000) == 0) return 1;
+    if (mprotect(page, size, PROT_READ | PROT_EXEC) != 0) return 2;
+    return call(page);
+}
+
+static int unmapped_history(void) {
+    long size = page_size();
+    void *old = rw_page(1);
+    if (munmap(old, size) != 0) return 1;
+    void *page = read_only_file_page(old);
+    if (mprotect(page, size, PROT_READ | PROT_EXEC) != 0) return 2;
+    return call(page);
+}
+
+static void write_pid(const char *file) {
+    char temporary[4096];
+    snprintf(temporary, sizeof temporary, "%s.tmp", file);
+    FILE *out = fopen(temporary, "w");
+    if (!out) return;
+    fprintf(out, "%d\n", (int)getpid());
+    fclose(out);
+    rename(temporary, file);
+}
+
+static void wait_for(const char *file) {
+    for (int i = 0; i < 500 && access(file, F_OK) != 0; i++) usleep(10000);
 }
 
 static int file_with_code(long length) {
@@ -219,6 +317,46 @@ int main(int argc, char **argv) {
         waitpid(child, &status, 0);
         return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     }
+    if (strcmp(mode, "doublefork") == 0 && argc > 2) {
+        pid_t child = fork();
+        if (child == 0) {
+            if (fork() == 0) {
+                write_pid(argv[2]);
+                sleep(30);
+                _exit(0);
+            }
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
+        wait_for(argv[2]);
+        unpack_and_run(1);
+        sleep(60);
+        return 0;
+    }
+    if (strcmp(mode, "forkexit") == 0 && argc > 2) {
+        if (fork() == 0) {
+            write_pid(argv[2]);
+            sleep(30);
+            _exit(0);
+        }
+        wait_for(argv[2]);
+        unpack_and_run(1);
+        return 0;
+    }
+    if (strcmp(mode, "killed") == 0) {
+        unpack_and_run(1);
+        signal(SIGABRT, SIG_DFL);
+        raise(SIGABRT);
+        return 0;
+    }
+    if (strcmp(mode, "brk") == 0) return heap_flip() == 42 ? 0 : 1;
+    if (strcmp(mode, "data") == 0) return flip_in_place(data_page) == 42 ? 0 : 1;
+    if (strcmp(mode, "bss") == 0) return flip_in_place(bss_page) == 42 ? 0 : 1;
+    if (strcmp(mode, "stack") == 0) return stack_flip() == 42 ? 0 : 1;
+    if (strcmp(mode, "moved") == 0) return moved(0) == 42 ? 0 : 1;
+    if (strcmp(mode, "movedrw") == 0) return moved(1) == 42 ? 0 : 1;
+    if (strcmp(mode, "failw") == 0) return failed_write_request() == 42 ? 0 : 1;
+    if (strcmp(mode, "unmapped") == 0) return unmapped_history() == 42 ? 0 : 1;
     if (strcmp(mode, "twostep") == 0) return two_step(PROT_READ, PROT_READ | PROT_EXEC) == 42 ? 0 : 1;
     if (strcmp(mode, "nonerwx") == 0)
         return two_step(PROT_NONE, PROT_READ | PROT_WRITE | PROT_EXEC) == 42 ? 0 : 1;
