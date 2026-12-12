@@ -36,6 +36,10 @@ Fixture inventory (checked in under `fixtures/bin`):
   `-undefined dynamic_lookup` (ordinal 0xfe); `dual-slot-plugin` is a
   bundle linked with `-bundle_loader` (ordinal 0xff for the host symbols,
   0xfe for `dyld_stub_binder`).
+- `chained-many-libs`: arm64 executable with chained fixups linked against
+  200 dylibs (`-undefined dynamic_lookup`), importing from libraries 1,
+  130 and 200 and one symbol by flat lookup: the library ordinals of its
+  chained imports pass 127.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -64,6 +68,10 @@ Sources:
   plugin `-bundle -bundle_loader <host> -undefined dynamic_lookup
   -no_fixup_chains`, where `<host>` is `dual-slot-host.c` linked like the
   executable with `-export_dynamic` (not checked in).
+  `src/many-libs.c` and `src/many-libs-lib.c` build `chained-many-libs`:
+  200 dylibs `libmlN.dylib` (`-dylib -install_name @rpath/libmlN.dylib`,
+  compiled with `-DNAME=ml_fN`, not checked in), then `-fixup_chains
+  -undefined dynamic_lookup -e _main` against them.
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
