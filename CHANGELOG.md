@@ -8,6 +8,14 @@ GitHub prerelease conventions:
 
 ## [Unreleased]
 
+### Fixed
+
+- Mach-O disassembly: the `import` annotation and import reference of a call
+  to an imported symbol name the import with the exact name of the call target.
+  Imports whose names differ only in case or leading underscores (`_exit_like`,
+  `__exit_like`, `_Exit_like`) were all annotated with the first of them. The
+  folded name is used only when no import has the exact name (#596).
+
 ## [1.0.0] - 2026-12-12
 
 First stable release. damsel analyzes Mach-O (including dyld shared caches)

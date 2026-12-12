@@ -1994,6 +1994,25 @@ impl AnnotationTables {
                 .filter_map(|at| image.imports().get(*at as usize))
         })
     }
+
+    /// The imports a call to `name` can mean. The imports whose name is
+    /// exactly `name` win; the imports of the folded name (`_foo`, `__foo`
+    /// and `_Foo` fold together) are the answer only when none matches
+    /// exactly.
+    fn imports_for_target_name<'i>(
+        &self,
+        image: &'i BinaryImage,
+        name: &str,
+    ) -> Option<Vec<&'i Import>> {
+        let folded = self.imports_named(image, &normalize_import_name(name))?;
+        let folded = folded.collect::<Vec<_>>();
+        let exact = folded
+            .iter()
+            .copied()
+            .filter(|import| import.name == name)
+            .collect::<Vec<_>>();
+        Some(if exact.is_empty() { folded } else { exact })
+    }
 }
 
 /// What the image metadata records at each address, for the lookups that
@@ -2466,9 +2485,7 @@ fn annotate_instructions(
                 );
             }
 
-            if let Some(imports) =
-                tables.imports_named(image, &normalize_import_name(&relocation.target))
-            {
+            if let Some(imports) = tables.imports_for_target_name(image, &relocation.target) {
                 for import in imports {
                     push_reference_if_missing(
                         &mut synthesized_import_refs,
@@ -5952,8 +5969,7 @@ fn push_reference_target_annotations(
         }
 
         for symbol in tables.annotation_symbols(image, target) {
-            let normalized = normalize_import_name(&symbol.name);
-            if let Some(imports) = tables.imports_named(image, &normalized) {
+            if let Some(imports) = tables.imports_for_target_name(image, &symbol.name) {
                 for import in imports {
                     push_reference_if_missing(
                         synthesized_import_refs,
