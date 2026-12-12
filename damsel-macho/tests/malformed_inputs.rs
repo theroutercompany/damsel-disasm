@@ -93,7 +93,7 @@ fn write_synthetic_cache(dir: &Path, text: &str) -> PathBuf {
 }
 
 #[test]
-fn chained_imports_count_is_bounded() {
+fn chained_imports_count_is_bounded_and_the_table_is_skipped() {
     let mut bytes = read_fixture("arm64-symbolized");
     let command = find_load_command(&bytes, |cmd, _| cmd == LC_DYLD_CHAINED_FIXUPS);
     let header = u32_at(&bytes, command + 8) as usize;
@@ -106,8 +106,11 @@ fn chained_imports_count_is_bounded() {
     let result = load_bytes(Some("chained-imports".to_string()), bytes.clone());
     let peak = peak_request();
     assert!(
-        matches!(result, Err(MachoError::MalformedDyldPayload(_))),
-        "expected MalformedDyldPayload, got {result:?}"
+        result
+            .as_ref()
+            .is_ok_and(|image| image.diagnostics().len() == 1
+                && image.diagnostics()[0].table == damsel_core::LoadTable::ChainedFixups),
+        "expected a skipped chained fixups table, got {result:?}"
     );
     assert!(
         peak <= 4 * file_len,
@@ -118,8 +121,11 @@ fn chained_imports_count_is_bounded() {
     put_u32(&mut bytes, header + 16, u32::MAX);
     let result = load_bytes(Some("chained-imports".to_string()), bytes);
     assert!(
-        matches!(result, Err(MachoError::MalformedDyldPayload(_))),
-        "expected MalformedDyldPayload, got {result:?}"
+        result
+            .as_ref()
+            .is_ok_and(|image| image.diagnostics().len() == 1
+                && image.diagnostics()[0].table == damsel_core::LoadTable::ChainedFixups),
+        "expected a skipped chained fixups table, got {result:?}"
     );
 }
 

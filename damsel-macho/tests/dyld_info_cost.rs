@@ -140,6 +140,9 @@ fn with_undefined_symbols(mut bytes: Vec<u8>, extra: usize) -> Vec<u8> {
 #[derive(Debug)]
 struct Measured {
     imports: Option<usize>,
+    /// The load returned an image with a load diagnostic: a table was
+    /// skipped.
+    skipped: bool,
     error: Option<String>,
     elapsed: Duration,
     peak: usize,
@@ -152,7 +155,7 @@ fn measure(bytes: Vec<u8>) -> Option<Measured> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let result = load_bytes(None, bytes)
-            .map(|image| image.imports().len())
+            .map(|image| (image.imports().len(), !image.diagnostics().is_empty()))
             .map_err(|error| error.to_string());
         let _ = sender.send(result);
     });
@@ -160,7 +163,8 @@ fn measure(bytes: Vec<u8>) -> Option<Measured> {
     let elapsed = started.elapsed();
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     Some(Measured {
-        imports: result.as_ref().ok().copied(),
+        imports: result.as_ref().ok().map(|(imports, _)| *imports),
+        skipped: result.as_ref().is_ok_and(|(_, skipped)| *skipped),
         error: result.err(),
         elapsed,
         peak,
@@ -175,9 +179,11 @@ fn slots_in_fixture() -> u64 {
 
 #[test]
 fn a_load_has_a_cost_bounded_by_the_size_of_the_file() {
-    // (name, input, undefined symbols, whether the load is expected to work)
+    // (name, input, undefined symbols, whether the load is expected to
+    // read every table; if not, the bind stream is skipped and named)
     let cases: Vec<(&str, Vec<u8>, usize, bool)> = vec![
-        // More binds than the file has room for: refused, and quickly.
+        // More binds than the file has room for: the stream is skipped, and
+        // quickly.
         ("8-byte name", with_repeated_bind(BINDS, 8), 0, false),
         ("100-byte name", with_repeated_bind(BINDS, 100), 0, false),
         ("1000-byte name", with_repeated_bind(BINDS, 1000), 0, false),
@@ -215,7 +221,7 @@ fn a_load_has_a_cost_bounded_by_the_size_of_the_file() {
             measured.elapsed,
             measured.peak / MIB
         );
-        if measured.imports.is_some() != loads {
+        if measured.imports.is_none() || measured.skipped == loads {
             failures.push(format!("{name}: expected loads={loads}: {measured:?}"));
         }
         // The work is bounded by the size of the file and by the symbol

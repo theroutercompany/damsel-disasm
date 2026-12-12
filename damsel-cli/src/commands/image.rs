@@ -1,6 +1,6 @@
 use super::common::{
     CliRunError, ImportSortArg, SectionSortArg, SymbolSortArg, contains_case_insensitive,
-    load_image, sort_imports, sort_sections, sort_symbols,
+    load_image, load_image_quiet, sort_imports, sort_sections, sort_symbols,
 };
 use super::demangle;
 use super::name_filter::{CaseMode, NameMatcher, pattern_error};
@@ -233,7 +233,7 @@ pub(crate) fn handle_info(
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let InfoArgs { path } = args;
-    let image = load_image(path)?;
+    let image = load_image_quiet(path)?;
     output::print_info(&image, output_settings);
     Ok(())
 }
