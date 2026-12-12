@@ -46,6 +46,7 @@ fn run(initial: &[(&str, u64)], statements: Vec<IrStatement>) -> BTreeMap<String
         instruction_count: statements.len(),
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
         blocks: vec![IrBlock {
             id: 1,
             start_address: 0x1000,
