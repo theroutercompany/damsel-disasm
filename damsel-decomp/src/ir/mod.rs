@@ -297,10 +297,13 @@ fn callee_name(
             let c_name = import
                 .strip_prefix('_')
                 .filter(|c_name| mach_o && printable_callee_name(c_name));
-            let origin = if mach_o {
-                CallOrigin::MachOImport
-            } else {
-                CallOrigin::ElfImport
+            // A Mach-O import has exactly one leading underscore; one
+            // without is not a C name (as for the noreturn lookup), and no
+            // prototype applies to it.
+            let origin = match (mach_o, c_name) {
+                (true, Some(_)) => CallOrigin::MachOImport,
+                (true, None) => CallOrigin::Symbol,
+                (false, _) => CallOrigin::ElfImport,
             };
             c_name
                 .or(printable_callee_name(import).then_some(import))
@@ -552,6 +555,18 @@ pub struct IrBlock {
     pub terminator_site: Option<u64>,
 }
 
+/// The architecture a function was lifted from; it fixes the registers the
+/// renderer reads call arguments from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IrArchitecture {
+    /// AAPCS64: `x0` to `x7`. What IR stored before the field was recorded
+    /// reads as.
+    #[default]
+    Arm64,
+    /// System V x86_64: `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`.
+    X86_64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrFunction {
     pub entry_address: u64,
@@ -562,6 +577,10 @@ pub struct IrFunction {
     /// lifters; not serialized, so IR read back from storage has none.
     #[serde(default, skip_serializing)]
     pub mnemonics: std::collections::BTreeMap<u64, String>,
+    /// The lifter that made the function. Part of the IR: it is serialized
+    /// and compared.
+    #[serde(default)]
+    pub architecture: IrArchitecture,
 }
 
 /// Equality is that of the IR itself: the mnemonics are provenance, kept
@@ -577,11 +596,13 @@ impl PartialEq for IrFunction {
             instruction_count,
             unknown_count,
             mnemonics: _,
+            architecture,
         } = self;
         *entry_address == other.entry_address
             && *blocks == other.blocks
             && *instruction_count == other.instruction_count
             && *unknown_count == other.unknown_count
+            && *architecture == other.architecture
     }
 }
 

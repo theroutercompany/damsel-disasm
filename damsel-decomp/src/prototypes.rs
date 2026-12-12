@@ -216,6 +216,8 @@ const PROTOTYPES: &[(&str, Prototype)] = &[
     // void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *))
     ("qsort", proto(4, Variadic::No, VOID)),
     // id objc_msgSend(id self, SEL op, ...)  (called through a cast)
+    // Applies on x86_64 only: the arm64 lift turns every `objc_msgSend`
+    // call into an `objc:` message statement before a call is printed.
     ("objc_msgSend", proto(2, Variadic::Cast, WORD)),
     // id objc_retain(id obj)
     ("objc_retain", proto(1, Variadic::No, WORD)),

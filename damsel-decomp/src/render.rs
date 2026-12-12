@@ -375,30 +375,6 @@ struct CallSegment<'a> {
     arm64: bool,
 }
 
-/// Whether a lifted function is arm64: it writes an `x` or `w` register.
-/// An x86_64 function writes some other general register; with no write
-/// of either, arm64 is assumed.
-fn function_is_arm64(function: &IrFunction) -> bool {
-    let mut other = false;
-    for statement in function.blocks.iter().flat_map(|block| &block.statements) {
-        let (IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. }) =
-            statement
-        else {
-            continue;
-        };
-        match crate::registers::classify(destination) {
-            crate::registers::Register::View(view) if view.tracked => {
-                if view.canonical.starts_with('x') {
-                    return true;
-                }
-                other = true;
-            }
-            _ => {}
-        }
-    }
-    !other
-}
-
 /// The argument registers written between the start of the call's
 /// segment and the call: for each position in `registers`, `Some(value)`
 /// when the write left a known constant in it, `None` when the register
@@ -457,8 +433,10 @@ fn defined_arguments(
         };
         // A write of 16 or 8 bits keeps the rest of the register.
         let whole = view.bits == 64 || view.zero_extends;
+        // A 32-bit write zero-extends: the register holds the low 32 bits
+        // of the constant (the arm64 lift sign-extends `mov w0, #-1`).
         let constant = match expression {
-            Some(IrExpr::Value(IrValue::Const(value))) if whole => Some(*value),
+            Some(IrExpr::Value(IrValue::Const(value))) if whole => Some(*value & view.mask()),
             _ => None,
         };
         defined.insert(position, constant);
@@ -527,7 +505,7 @@ fn call_arguments(statement: &IrStatement, segment: &CallSegment) -> String {
                 crate::prototypes::Variadic::C
                     if segment.arm64 && origin == CallOrigin::MachOImport =>
                 {
-                    marker = Some("+ variadic on stack".to_string());
+                    marker = Some("variadic args on stack not shown".to_string());
                 }
                 crate::prototypes::Variadic::C | crate::prototypes::Variadic::Cast => {
                     let extra = if fixed < registers.len() {
@@ -888,7 +866,7 @@ fn render_pseudocode_impl(
     });
     let simplified = crate::simplify::simplify(function, &bound);
     let entries = function.branch_entries();
-    let arm64 = function_is_arm64(function);
+    let arm64 = function.architecture == crate::ir::IrArchitecture::Arm64;
     let position_of = |block: &crate::ir::IrBlock| {
         function
             .blocks

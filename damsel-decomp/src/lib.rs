@@ -32,7 +32,7 @@ pub use diff::{
 };
 pub use emulate::{EmulationOutcome, Emulator, Memory};
 pub use ir::{
-    CallOrigin, IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement,
+    CallOrigin, IrArchitecture, IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement,
     IrTerminator, IrValue, MemAccess, lift_arm64, lift_x86_64,
 };
 pub use prototypes::is_noreturn_function;

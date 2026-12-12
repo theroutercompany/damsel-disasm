@@ -1138,6 +1138,7 @@ fn a_statement_whose_text_looks_like_a_keyword_keeps_its_kind() {
         instruction_count: 4,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let pseudocode = render_pseudocode(&function, Some("f"));
     let kinds: Vec<(&str, &str)> = pseudocode

@@ -388,8 +388,8 @@ fn x86_64_edi_minus_one_is_a_32_bit_argument() {
 #[test]
 fn x86_64_function_with_only_stack_writes_names_sysv_registers() {
     let lines = x86_64(&X86_PUSH_CALL, 0x1006, "puts", Naming::ElfStub);
-    assert!(has(&lines, "puts(arg0);"), "{}", listing(&lines));
-    assert!(!listing(&lines).contains("x0"), "{}", listing(&lines));
+    assert!(has(&lines, "puts(rdi);"), "{}", listing(&lines));
+    assert!(!listing(&lines).contains("(x0"), "{}", listing(&lines));
 }
 
 #[test]
