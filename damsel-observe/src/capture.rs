@@ -1191,7 +1191,10 @@ mod linux_run {
 
     /// The children of `me` in any state, zombies included (one look at
     /// `/proc`, bounded as `family` is): a child that has ended and has not
-    /// been waited for yet is still its parent's to wait for.
+    /// been waited for yet is still its parent's to wait for. At most
+    /// `MAX_PROCESSES` children are returned, with no note of its own: the
+    /// bound is far above what a program of this tool's kind has, and the
+    /// rest of the run still notes a family that was cut.
     fn children_of(me: u32) -> Vec<(u32, u64)> {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
@@ -1656,8 +1659,16 @@ mod linux_run {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The rounds are used up: as at the time cap, what was handed to
+        // this process since the last look is found, killed and reaped too.
         *cut = true;
+        if let Some(owned) = owned {
+            adopt(owned.me, owned.before, known, cut);
+        }
         kill_running(known);
+        if let Some(owned) = owned {
+            reap(owned.me, owned.direct);
+        }
     }
 
     /// SIGKILL to every process of `known` that is still the one that was

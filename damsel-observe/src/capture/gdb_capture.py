@@ -697,7 +697,7 @@ def other_attachments(lines, line):
     """The mappings of the same SysV segment as `line` (same inode and
     name) that reach some of the same bytes of it, at another address."""
     start, end, _, offset, inode, name = line
-    if not inode:
+    if not name.startswith("/SYSV"):
         return []
     return [
         other
@@ -755,7 +755,7 @@ def finish_shmat(pending, result, inferior, thread):
                 why="more than %d segments were attached writable; later ones are not remembered, so from now on every segment attached executable is saved at the attach as if it had been written"
                 % MAX_EVER_RANGES,
             )
-    if writable or was_written:
+    if writable or was_written or state["shm_full"]:
         remember_writable(inferior.pid, start, end - start)
     if (writable and (executable or any("x" in o[2] for o in other))) or (
         executable and any("w" in o[2] for o in other)
@@ -795,10 +795,12 @@ MAX_SNAPSHOT = 4096
 
 def attachment_parts(lines, address):
     """What a `shmdt` of `address` may end, as (start, end, inode) tuples:
-    the mapping that starts there and, when it is a SysV segment, every
-    mapping of the same segment (an attachment that `mprotect` split is
-    several mappings, and the kernel decides which of them go). At most
-    MAX_SNAPSHOT."""
+    the mapping that starts there and every SysV mapping above it that
+    lies as far from `address` as it is into its segment (the kernel's own
+    test: an attachment that `mprotect` split is several mappings, and a
+    mapping other than the attachment may sit at `address`, so a part that
+    the kernel detaches need not be the one at `address`). More is looked
+    at again than goes, never less. At most MAX_SNAPSHOT."""
     first = None
     for line in lines:
         if line[0] == address:
@@ -807,15 +809,15 @@ def attachment_parts(lines, address):
     if first is None:
         return []
     parts = [(first[0], first[1], first[4])]
-    # Some kernels show inode 0 for every segment: the mappings of one
-    # segment are then not told apart from those of another (more is
-    # looked at again, never less).
-    if first[5].startswith("/SYSV"):
-        for line in lines:
-            if len(parts) >= MAX_SNAPSHOT:
-                break
-            if line[4] == first[4] and line[5] == first[5] and line[0] != address:
-                parts.append((line[0], line[1], line[4]))
+    for line in lines:
+        if len(parts) >= MAX_SNAPSHOT:
+            break
+        if (
+            line[0] > address
+            and line[5].startswith("/SYSV")
+            and (line[0] - address) // PAGE == line[3] // PAGE
+        ):
+            parts.append((line[0], line[1], line[4]))
     return parts
 
 
@@ -844,9 +846,10 @@ def check_shared_executable(syscall, low, high, inferior, thread):
     for line in lines:
         if line[1] <= low or line[0] >= high:
             continue
-        if "x" not in line[2] or "w" in line[2] or not line[5].startswith("/SYSV"):
+        if not line[5].startswith("/SYSV") or ("x" in line[2]) == ("w" in line[2]):
             continue
-        if any("w" in other[2] for other in other_attachments(lines, line)):
+        want = "w" if "x" in line[2] else "x"
+        if any(want in other[2] for other in other_attachments(lines, line)):
             note_shared_writable_and_executable(syscall, line, inferior, thread)
 
 
@@ -1056,7 +1059,7 @@ def handle():
     shared = None
     if (
         syscall != "mremap"
-        and prot & PROT_EXEC
+        and prot & (PROT_EXEC | PROT_WRITE)
         and args[1]
         and not args[0] % PAGE
         and inferior.pid in shm_seen
