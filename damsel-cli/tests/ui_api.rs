@@ -888,7 +888,8 @@ fn second_host_header_is_refused() {
 
 /// Standard base64 with padding, as the hex route sends it.
 fn base64_decode(text: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     assert_eq!(text.len() % 4, 0, "padded base64: {text}");
     let mut out = Vec::new();
     for group in text.as_bytes().chunks(4) {
@@ -1104,18 +1105,17 @@ fn annotation_round_trip_and_undo() {
         })
     };
 
-    assert_eq!(list(), serde_json::json!({ "count": 0, "annotations": [] }));
+    assert_eq!(
+        list(),
+        serde_json::json!({ "count": 0, "annotations": [] })
+    );
 
     // A rename by current name, then a comment and a tag by address.
     let (status, added) = add("_main", "rename", "entry");
     assert_eq!(status, reqwest::StatusCode::OK, "{added}");
     assert_eq!(added["annotation"], entry("rename", "entry"));
     assert!(added["eventSeq"].is_i64());
-    assert!(
-        add("0x1000004b8", "comment", "parses the arguments | first")
-            .0
-            .is_success()
-    );
+    assert!(add("0x1000004b8", "comment", "parses the arguments | first").0.is_success());
     assert!(add("entry", "tag", "reviewed").0.is_success());
     let listed = list();
     assert_eq!(listed["count"], 3);
@@ -1144,12 +1144,7 @@ fn annotation_round_trip_and_undo() {
     assert!(add("entry", "rename", "start").0.is_success());
     let listed = list();
     assert_eq!(listed["count"], 3);
-    assert!(
-        listed["annotations"]
-            .as_array()
-            .unwrap()
-            .contains(&entry("rename", "start"))
-    );
+    assert!(listed["annotations"].as_array().unwrap().contains(&entry("rename", "start")));
 
     // Remove one annotation; removing it again finds nothing.
     let remove = |kind: &str, value: &str| {

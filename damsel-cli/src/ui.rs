@@ -673,10 +673,8 @@ fn bind_project(
     }
     let project = damsel_project::open_store(&db, damsel_project::Create::Existing, &open_meta())
         .map_err(crate::commands::common::map_store_error)?;
-    let meta = damsel_project::ProjectStore::meta(&project)
-        .map_err(crate::commands::common::map_store_error)?;
-    let sources = damsel_project::ProjectStore::sources(&project)
-        .map_err(crate::commands::common::map_store_error)?;
+    let meta = damsel_project::ProjectStore::meta(&project).map_err(crate::commands::common::map_store_error)?;
+    let sources = damsel_project::ProjectStore::sources(&project).map_err(crate::commands::common::map_store_error)?;
     let image = ServedImage::from_project(project_dir)?;
     let directory_name = project_dir
         .file_name()
@@ -1785,7 +1783,8 @@ async fn image_hex(
 /// this way: a third larger than the bytes, where a JSON string per byte
 /// is five times larger.
 fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let mut group = [0u8; 3];
@@ -3301,7 +3300,12 @@ async fn list_annotations(
     let entries: Vec<_> = annotations
         .iter()
         .map(|record| {
-            annotation_entry(&record.object_id, record.kind, &record.value, &record.actor)
+            annotation_entry(
+                &record.object_id,
+                record.kind,
+                &record.value,
+                &record.actor,
+            )
         })
         .collect();
     Ok(Json(
