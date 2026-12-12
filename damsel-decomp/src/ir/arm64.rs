@@ -797,6 +797,7 @@ pub fn lift_arm64(instructions: &[DecodedInstruction]) -> IrFunction {
         instruction_count: instructions.len(),
         unknown_count,
         mnemonics,
+        architecture: super::IrArchitecture::Arm64,
     }
 }
 
