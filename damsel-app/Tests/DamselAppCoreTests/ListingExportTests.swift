@@ -193,6 +193,17 @@ final class ListingExportTests: XCTestCase {
         XCTAssertEqual(ListingExport.noRowsMessage(for: "_main"), "There are no instructions to export for _main.")
     }
 
+    func testTheSubtitleHasTheEscapedNameAndTheCount() {
+        XCTAssertEqual(ListingExport.subtitle(function: "_main", count: 1), "_main \u{B7} 1 instruction")
+        XCTAssertEqual(ListingExport.subtitle(function: "a\nb", count: 16), "a\\nb \u{B7} 16 instructions")
+        XCTAssertEqual(ListingExport.subtitle(function: "f", count: 0), "f \u{B7} 0 instructions")
+    }
+
+    func testTheRequestsAllowedGrowWithTheBound() {
+        XCTAssertEqual(ListingExport.maxRequests(limit: 20_000), 28)
+        XCTAssertEqual(ListingExport.maxRequests(limit: 10), 8)
+    }
+
     // MARK: - The preview
 
     func testPreviewKeepsTheFirstLinesAndCountsTheRest() {
@@ -219,6 +230,16 @@ final class ListingExportTests: XCTestCase {
             ListingExport.fileName(file: String(repeating: "a", count: 60), function: "f", format: .text),
             String(repeating: "a", count: 50) + "-f.s"
         )
+        // Spaces at the ends go after each step, and no name starts with a dash.
+        XCTAssertEqual(ListingExport.fileName(file: " . name ", function: "f", format: .text), "name-f.s")
+        XCTAssertEqual(ListingExport.fileName(file: nil, function: "-[NSObject init]", format: .text), "[NSObject init].s")
+        XCTAssertEqual(ListingExport.fileName(file: "-x", function: "--f", format: .markdown), "x-f.md")
+        XCTAssertEqual(ListingExport.fileName(file: "-", function: " - ", format: .text), "listing.s")
+        XCTAssertEqual(
+            ListingExport.fileName(file: String(repeating: "a", count: 49) + " b", function: "f", format: .text),
+            String(repeating: "a", count: 49) + "-f.s"
+        )
+        XCTAssertEqual(ListingExport.fileName(file: "a\tb", function: "c\r", format: .text), "a_b-c_.s")
         XCTAssertEqual(ListingExportFormat.text.fileExtension, "s")
         XCTAssertEqual(ListingExportFormat.markdown.fileExtension, "md")
         XCTAssertEqual(ListingExportFormat.allCases.map(\.title), ["Plain text", "Markdown"])
@@ -390,6 +411,78 @@ final class ListingExportTests: XCTestCase {
         XCTAssertEqual(asked.map(\.target.value), ["0x100000460", "0x100000480"])
         XCTAssertEqual(asked.map(\.window.to), ["0x1000004a0", "0x1000004a0"])
         XCTAssertEqual(store.listingExport?.rows.map(\.address), (0..<16).map { Self.helper + UInt64($0 * 4) })
+    }
+
+    @MainActor
+    func testTheRequestsGoOnUntilTheFunctionIsWhole() async throws {
+        // Two rows a page: eight requests, more than a fixed few pages.
+        let client = ExportClient(projectId: exportProjectPath, listingCount: 3, pageCap: 2)
+        let store = try await exportOpenedStore(client)
+        let before = await client.requests.count
+
+        let opened = await store.exportFunctionListing()
+
+        XCTAssertTrue(opened)
+        let all = await client.requests
+        let asked = Array(all.dropFirst(before))
+        XCTAssertEqual(asked.map(\.target.value), [
+            "0x100000460", "0x100000468", "0x100000470", "0x100000478",
+            "0x100000480", "0x100000488", "0x100000490", "0x100000498",
+        ])
+        XCTAssertEqual(store.listingExport?.rows.map(\.address), (0..<16).map { Self.helper + UInt64($0 * 4) })
+    }
+
+    @MainActor
+    func testAServerThatNeverReachesTheEndStopsAtTheRequestCap() async throws {
+        // A bound of 10 allows 8 requests; one row a page gives 8 rows.
+        let client = ExportClient(projectId: exportProjectPath, listingCount: 3, pageCap: 1)
+        let store = try await exportOpenedStore(client)
+        store.listingExportLimit = 10
+        let before = await client.requests.count
+
+        let opened = await store.exportFunctionListing()
+
+        XCTAssertFalse(opened)
+        let all = await client.requests
+        XCTAssertEqual(all.count - before, 8)
+        XCTAssertNil(store.listingExport)
+        XCTAssertEqual(store.bannerMessage, ListingExport.tooLargeMessage(for: "_helper", limit: 10))
+    }
+
+    @MainActor
+    func testTheFetchedRowsFollowTheAnnotationToggle() async throws {
+        let client = ExportClient(projectId: exportProjectPath, listingCount: 3)
+        let store = try await exportOpenedStore(client)
+        store.includeAnnotations = false
+        let before = await client.requests.count
+
+        let opened = await store.exportFunctionListing()
+
+        XCTAssertTrue(opened)
+        let all = await client.requests
+        let asked = Array(all.dropFirst(before))
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(
+            asked.first?.options,
+            DisasmOptions(includeAnnotations: false, includeValueFlow: false, includeAnalysis: false)
+        )
+    }
+
+    @MainActor
+    func testWithoutAProjectTheNextNameInTheListingNeedsNoRequest() async throws {
+        // 9 rows from 0x460: the row at 0x480 has the next name.
+        let client = ExportClient(projectId: nil, listingCount: 9)
+        let store = WorkbenchStore(client: client, loadedImage: exportImage())
+        try await store.runDisassembly()
+        XCTAssertEqual(store.currentFunctionName, "_helper")
+
+        let opened = await store.exportFunctionListing()
+
+        XCTAssertTrue(opened)
+        let all = await client.requests
+        XCTAssertEqual(all.filter { $0.target.kind == .address }.count, 0)
+        XCTAssertEqual(store.listingExport?.instructionCount, 8)
+        XCTAssertEqual(store.listingExport?.rows.last?.address, 0x10000047c)
     }
 
     @MainActor
@@ -667,9 +760,10 @@ private func exportRowObject(
     labels: [String] = [],
     note: String? = nil
 ) -> [String: Any] {
+    let mnemonic: String = rendered.split(separator: " ").first.map(String.init) ?? rendered
     var object: [String: Any] = [
         "address": NSNumber(value: address),
-        "mnemonic": rendered.split(separator: " ").first.map(String.init) ?? rendered,
+        "mnemonic": mnemonic,
         "rendered": rendered,
         "references": [Any](),
         "labels": labels,
