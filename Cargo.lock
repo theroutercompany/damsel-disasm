@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "capstone",
  "thiserror",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-decomp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "damsel-core",
  "damsel-elf",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-elf"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "damsel-core",
  "damsel-project",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-macho"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "damsel-core",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-observe"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "damsel-elf",
  "libc",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-project"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "damsel-core",
  "rusqlite",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "damsel-recon-catalog"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "damsel-core",
  "damsel-macho",

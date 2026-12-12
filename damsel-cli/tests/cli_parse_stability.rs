@@ -27,7 +27,6 @@ info path --format text
 (no arguments)
 no-such-command
 --no-such-flag
---version
 --pretty
 info path --format yaml
 info path --format
@@ -1241,7 +1240,13 @@ fn check_command(
         .collect();
     let own_arguments = command
         .get_arguments()
-        .filter(|arg| arg.get_id() != "help" && (path.is_empty() || !arg.is_global_set()));
+        // clap's own `--help` and `--version` print and exit; `cli_release_surface`
+        // covers `--version`.
+        .filter(|arg| {
+            arg.get_id() != "help"
+                && arg.get_id() != "version"
+                && (path.is_empty() || !arg.is_global_set())
+        });
     if command.has_subcommands() {
         let none = [ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand];
         if !cases
