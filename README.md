@@ -30,7 +30,7 @@ damsel search <project> <query>   # Unified search (functions/symbols/imports/st
 damsel query <project> --callers-of _f --depth 3   # Callers of callers, as a tree (--callees-of: downwards; depth 1 has no default bound, deeper answers stop at 10000 nodes)
 damsel callgraph <project> --root _main --depth 2 --dot | dot -Tsvg > g.svg  # A neighbourhood as a Graphviz graph
 DAMSEL_NAV_INDEX=off damsel functions <project>  # Readers use nav.db, built first if missing, stale or damaged, else an error; off (listings, callgraph, resolve/at/inspect, explain, summary only): read the facts
-DAMSEL_NAV_WAIT_MS=5000 damsel functions <project>  # Wait at most 5 s for another process that builds nav.db (default 600 s), then fail
+DAMSEL_NAV_WAIT_MS=5000 damsel functions <project>  # Wait at most 5 s for another process that builds nav.db (default and most 600 s), then fail
 ```
 
 ### Decompiler

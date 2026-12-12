@@ -42,7 +42,8 @@ const INDEX_WAIT: Duration = Duration::from_secs(600);
 
 /// The wait for another process that holds the index: [`NAV_WAIT_ENV`] in
 /// milliseconds, else [`INDEX_WAIT`]. A value that is not a number of
-/// milliseconds is an error, not the default.
+/// milliseconds, or is longer than [`INDEX_WAIT`] (the longest wait of the
+/// index), is an error, not the default.
 pub(crate) fn index_wait() -> Result<Duration, String> {
     match std::env::var_os(NAV_WAIT_ENV) {
         None => Ok(INDEX_WAIT),
@@ -50,9 +51,10 @@ pub(crate) fn index_wait() -> Result<Duration, String> {
             .to_str()
             .and_then(|text| text.trim().parse::<u64>().ok())
             .map(Duration::from_millis)
+            .filter(|wait| *wait <= INDEX_WAIT)
             .ok_or_else(|| {
                 format!(
-                    "{NAV_WAIT_ENV} must be a number of milliseconds, got `{}`",
+                    "{NAV_WAIT_ENV} must be a number of milliseconds up to 600000, got `{}`",
                     value.to_string_lossy()
                 )
             }),

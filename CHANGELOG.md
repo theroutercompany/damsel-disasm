@@ -521,7 +521,7 @@ GitHub prerelease conventions:
   250 ms with `the navigation index is not ready (Busy)`. Before the readers
   stopped reading the facts this wait ended in a facts read; since then it
   failed ordinary concurrent first use (#593). `DAMSEL_NAV_WAIT_MS` bounds
-  the wait in milliseconds; a value that is not a number is an error.
+  the wait in milliseconds, up to 600000; any other value is an error.
 - Commands and web UI routes no longer answer from a scan of the project
   facts when the navigation index (`nav.db`) is missing, stale or damaged.
   They build the index first and answer from it, or fail with an error
