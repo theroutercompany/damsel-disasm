@@ -100,6 +100,7 @@ cc0e8ac9aa579cc55065cd167b397244e011c949e31c74bcc7beb02e1fba5907 dynamic-lookup-
 a78615959f33f56a0652a0ab3ae4b2298961517533e546d4f1c0e79c963dbcd9 dynamic-lookup-fold-chained
 7a2f68be56cae20e1194d51aa3ff31d4ecd1c50712f72b7dd2839dfa013cd579 same-lib-fold-flat-classic
 8fff3889576909679bdcc3ec8e8003926ad902268e2efb84942f5986169aba26 same-lib-fold-flat-chained
+a702d7a4ad21acb847e0ba7f3b32b46ce0b72839b616c4eb837baee328e6d8c2 same-lib-fold.o
 EOF
 }
 
@@ -407,7 +408,8 @@ build_elf_fixtures() {
 # `_Exit_like`; the executable calls all three), dynamic-lookup-fold-classic
 # and dynamic-lookup-fold-chained (`_F9` and `__f9` looked up dynamically) and
 # same-lib-fold-flat-classic and same-lib-fold-flat-chained (the three names
-# above, linked `-flat_namespace` with no library). No SDK is
+# above, linked `-flat_namespace` with no library), and same-lib-fold.o (the
+# object file of the executable source, with the three names undefined). No SDK is
 # needed: the sources name no library. Like the ELF fixtures they are
 # installed only when clang and ld64.lld have the pinned versions.
 build_lld_macho_fixtures() {
@@ -451,6 +453,7 @@ build_lld_macho_fixtures() {
     "$lm_clang" --target="$lm_triple" -c same-lib-fold-lib.c -o "$lm_tmp/slfl.o" \
       && lm_link -dylib -install_name "@rpath/libslf.dylib" -o "$lm_tmp/libslf.dylib" "$lm_tmp/slfl.o" \
       && "$lm_clang" --target="$lm_triple" -c same-lib-fold.c -o "$lm_tmp/slf.o" \
+      && cp "$lm_tmp/slf.o" "$lm_tmp/same-lib-fold.o" \
       && lm_link -no_fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" -lslf -o "$lm_tmp/same-lib-fold-classic" "$lm_tmp/slf.o" \
       && lm_link -fixup_chains -e _main -L"$lm_tmp" -lslf -o "$lm_tmp/same-lib-fold-chained" "$lm_tmp/slf.o" \
       && lm_link -flat_namespace -undefined suppress -no_fixup_chains -e _main -o "$lm_tmp/same-lib-fold-flat-classic" "$lm_tmp/slf.o" \
@@ -489,7 +492,7 @@ build_lld_macho_fixtures() {
     return 0
   fi
   lm_status=0
-  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs chained-many-libs-254 classic-many-libs-fold same-lib-fold-classic same-lib-fold-chained same-lib-fold-flat-classic same-lib-fold-flat-chained dynamic-lookup-fold-classic dynamic-lookup-fold-chained; do
+  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs chained-many-libs-254 classic-many-libs-fold same-lib-fold-classic same-lib-fold-chained same-lib-fold-flat-classic same-lib-fold-flat-chained same-lib-fold.o dynamic-lookup-fold-classic dynamic-lookup-fold-chained; do
     mv "$lm_tmp/$lm_name" "$BIN/$lm_name"
     expected_hash="$(print_manifest | awk -v n="$lm_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$lm_name")"

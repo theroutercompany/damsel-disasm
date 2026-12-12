@@ -71,6 +71,9 @@ Fixture inventory (checked in under `fixtures/bin`):
   executable object linked `-flat_namespace -undefined suppress`, with no
   library, so the three names are flat-lookup imports. Classic binds and
   chained fixups.
+- `same-lib-fold.o`: the arm64 object file of `src/same-lib-fold.c`, with
+  `_exit_like`, `__exit_like` and `_Exit_like` undefined and called by three
+  `bl` instructions (relocations, no stubs).
 - `dynamic-lookup-fold-classic`, `dynamic-lookup-fold-chained`: arm64
   executables that call `_F9` and `__f9`, both looked up dynamically
   (`-undefined dynamic_lookup`). Classic binds and chained fixups.
