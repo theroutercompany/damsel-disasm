@@ -568,6 +568,10 @@ fn refresh_replaces_an_orphan_index_with_its_side_files() {
     }
 }
 
+/// The size SQLite gives its shared-memory file: one page of 32 KiB, here
+/// with nothing in it.
+const SHM_PAGE: [u8; 32768] = [0; 32768];
+
 /// An index file that a build created and never wrote to holds nothing.
 /// Beside it only side files without data of their own are taken: the
 /// rebuildable `-shm`, and an empty `-wal` or `-journal`.
@@ -579,7 +583,7 @@ fn refresh_replaces_an_empty_index_file() {
             if side {
                 files.extend([
                     ("nav.db-wal", &b""[..]),
-                    ("nav.db-shm", b"shared"),
+                    ("nav.db-shm", &SHM_PAGE),
                     ("nav.db-journal", b""),
                 ]);
             }
@@ -758,8 +762,7 @@ fn refresh_refuses_a_shm_file_that_cannot_be_sqlites() {
             assert_refresh_refuses(&target, &project, &state);
         }
         // One page of it is what SQLite writes.
-        let page = [0u8; 32768];
-        let mut files: Files = vec![("nav.db-shm", &page)];
+        let mut files: Files = vec![("nav.db-shm", &SHM_PAGE)];
         files.extend(store.map(|bytes| ("project.db", bytes)));
         let state = format!("shm of one page, store: {store:?}");
         let (_dir, target, project) = hand_built_project("page-shm", &files);
@@ -908,16 +911,11 @@ fn commands_that_build_the_index_leave_nothing_when_the_store_goes_away() {
             store_gone::make_index_stale(&project);
 
             let lock = store_gone::hold_index_lock(&project, &dir.join("holder.damsel"));
-            let mut child =
-                std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"));
-            child.args(
-                command
-                    .iter()
-                    .map(|arg| match *arg {
-                        "<dir>" => project.as_os_str(),
-                        other => other.as_ref(),
-                    }),
-            );
+            let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("damsel-cli"));
+            child.args(command.iter().map(|arg| match *arg {
+                "<dir>" => project.as_os_str(),
+                other => other.as_ref(),
+            }));
             let mut child = child
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

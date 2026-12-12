@@ -231,17 +231,69 @@ pub fn file_kind(path: &Path) -> NavFileKind {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let read = || -> Result<NavFileKind, StoreError> {
         let conn = Connection::open_with_flags(uri, flags)?;
+        // The file is another program's until it is shown to be an index:
+        // nothing in it may act on the connection.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         let entries: i64 =
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         if entries == 0 {
             return Ok(NavFileKind::Empty);
         }
-        Ok(match nav_key(&conn)? {
-            Some(key) if key.starts_with("nav=") => NavFileKind::Index,
+        // The tables that every build creates and every layout of the
+        // index has. A database of another program that has a table of
+        // the name `nav_meta` is not taken for an index.
+        let tables = INDEX_TABLES.map(|name| format!("'{name}'")).join(", ");
+        let found: i64 = conn.query_row(
+            &format!(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({tables})"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if found != INDEX_TABLES.len() as i64 {
+            return Ok(NavFileKind::Other);
+        }
+        Ok(match nav_key_start(&conn)? {
+            Some(start) if start.starts_with("nav=") => NavFileKind::Index,
             _ => NavFileKind::Other,
         })
     };
     read().unwrap_or(NavFileKind::Other)
+}
+
+/// Tables that a build always creates: the look at a file takes it for an
+/// index only when it has all of them.
+const INDEX_TABLES: [&str; 4] = ["nav_meta", "nav_function", "nav_xref", "nav_string"];
+
+/// The longest key value that the look at a file reads. A key holds an id
+/// per source of the project, so it grows with the project; a value past
+/// this is not read, and the file is not taken for an index. That makes
+/// what the look reads independent of the content of the file.
+const MAX_KEY_BYTES: i64 = 8 << 20;
+
+/// The start of the key stored in the file, as much of it as tells an
+/// index from another file; `None` when there is no key or it is longer
+/// than [`MAX_KEY_BYTES`]. The length is asked first: the value of a row
+/// is read only once it is known to be within the bound.
+fn nav_key_start(conn: &Connection) -> Result<Option<String>, StoreError> {
+    let length: Option<i64> = conn
+        .query_row(
+            "SELECT octet_length(value) FROM nav_meta WHERE key = 'key'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if length.is_none_or(|length| length > MAX_KEY_BYTES) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT substr(value, 1, 16) FROM nav_meta WHERE key = 'key'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// The key of the project state an index must have been built from.
@@ -888,13 +940,13 @@ mod tests {
         let conn = Connection::open(&huge).unwrap();
         conn.execute_batch(
             "UPDATE nav_meta
-             SET value = 'nav=' || replace(hex(zeroblob(2000000)), '0', 'a')
+             SET value = 'nav=' || replace(hex(zeroblob(4500000)), '0', 'a')
              WHERE key = 'key';
              PRAGMA journal_mode = DELETE;",
         )
         .unwrap();
         drop(conn);
-        assert!(std::fs::metadata(&huge).unwrap().len() > 3_000_000);
+        assert!(std::fs::metadata(&huge).unwrap().len() > MAX_KEY_BYTES as u64);
         assert_eq!(file_kind(&huge), NavFileKind::Other);
     }
 

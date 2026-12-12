@@ -89,8 +89,15 @@ pub fn open(
                 Err(error) => return Err(error.into()),
             }
         }
-        // Whether the file exists is answered by the open below.
-        Create::Existing => {}
+        // Only a plain path to a regular file names a store here. SQLite
+        // would take a `file:` URI for a database with options of its own,
+        // and a trailing slash or a directory is no file; none of them
+        // is opened or created.
+        Create::Existing => {
+            if !is_plain_file_path(path) {
+                return Err(no_project_database(path));
+            }
+        }
     }
     if create == Create::Existing
         && matches!(
@@ -119,7 +126,7 @@ pub fn open(
             if create == Create::New {
                 let _ = std::fs::remove_file(path);
             } else if !path.exists() {
-                return Err(StoreError::ProjectNotFound(path.display().to_string()));
+                return Err(no_project_database(path));
             }
             return Err(error.into());
         }
@@ -143,6 +150,20 @@ pub fn open(
         }
     }
     result
+}
+
+fn no_project_database(path: &Path) -> StoreError {
+    StoreError::ProjectNotFound(format!("no project database found at {}", path.display()))
+}
+
+/// True when `path` is spelled as a plain path and names an existing
+/// regular file (a link to one counts). The spellings that SQLite reads
+/// differently, a `file:` URI and a name with a trailing slash, are not.
+fn is_plain_file_path(path: &Path) -> bool {
+    let text = path.as_os_str().as_encoded_bytes();
+    !text.starts_with(b"file:")
+        && !text.ends_with(b"/")
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 /// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
