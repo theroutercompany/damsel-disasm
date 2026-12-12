@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 #[group(id = "Recon")]
-#[command(about = "First-touch triage: stripped-ness, entropy, packers, anti-analysis ")]
+#[command(about = "First-touch triage: stripped-ness, entropy, packers, anti-analysis")]
 pub(crate) struct ReconArgs {
     pub(crate) path: PathBuf,
 }

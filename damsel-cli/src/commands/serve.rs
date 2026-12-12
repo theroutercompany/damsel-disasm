@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 #[group(id = "Ui")]
-#[command(about = "Open the web interface for a binary or an analyzed project")]
+#[command(about = "Open the web interface (upload a binary in the page, or pass --project)")]
 pub(crate) struct UiArgs {
     #[arg(long, default_value_t = 4317)]
     port: u16,

@@ -22,12 +22,12 @@ Commands:
   swift           Swift semantic surface: symbols, protocols, types, conformances, fields
   objc            List the Objective-C classes, protocols, categories and methods of a Mach-O file
   disasm          Disassemble part of a Mach-O file, or a function of an analyzed project
-  ui              Open the web interface for a binary or an analyzed project
+  ui              Open the web interface (upload a binary in the page, or pass --project)
   analyze         Analyze a binary into a persistent project database
   project         Inspect or export an analysis project database
   index           Bring a project's navigation index up to date
   functions       List functions discovered in an analyzed project
-  recon           First-touch triage: stripped-ness, entropy, packers, anti-analysis 
+  recon           First-touch triage: stripped-ness, entropy, packers, anti-analysis
   identify        Name the functions of a project that match a known library corpus
   corpus-export   Write the functions of a project as a library corpus for `identify`
   trace           Time-travel debugging: deterministic trace with write queries
@@ -50,7 +50,7 @@ Commands:
   import-symbols  Rename functions from a symbol list of another tool (CSV or IDC)
   strings         List strings harvested from an analyzed project
   xrefs           Query stored cross-references by direction
-  cache           Inspect a dyld shared cache and the images inside it (read only)
+  cache           Inspect and index a dyld shared cache and the images inside it
   observe         Observe a running process (Linux)
   resolve         Resolve an expression to an address and its function, section and segment
   at              Show what is at an address: segment, section, function and offset, string
@@ -402,7 +402,7 @@ Examples:
   damsel disasm app.damsel --function main_entry
   damsel disasm app.damsel --at main_entry+0x10 --count 8
 ===== damsel-cli ui --help
-Open the web interface for a binary or an analyzed project
+Open the web interface (upload a binary in the page, or pass --project)
 
 Usage: damsel-cli ui [OPTIONS]
 
@@ -526,7 +526,7 @@ Options:
       --raw-names        Show and match raw names only, with no display_name in JSON. By default Swift and C++ names are demangled in process; a name over 4096 bytes stays raw
   -h, --help             Print help
 ===== damsel-cli recon --help
-First-touch triage: stripped-ness, entropy, packers, anti-analysis 
+First-touch triage: stripped-ness, entropy, packers, anti-analysis
 
 Usage: damsel-cli recon [OPTIONS] <PATH>
 
@@ -1167,7 +1167,7 @@ Options:
       --limit <LIMIT>                Maximum rows to print
   -h, --help                         Print help
 ===== damsel-cli cache --help
-Inspect a dyld shared cache and the images inside it (read only)
+Inspect and index a dyld shared cache and the images inside it
 
 Usage: damsel-cli cache [OPTIONS] <COMMAND>
 

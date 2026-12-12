@@ -48,6 +48,7 @@ fn top_level_help_names_both_formats_and_every_command_has_a_description() {
             "command `{name}` has no description"
         );
         assert!(!line.contains("Wave"), "planning label in help: {line}");
+        assert!(!line.ends_with(' '), "trailing space in help: {line:?}");
     }
     let cache = stdout(&["cache", "--help"]);
     for line in cache

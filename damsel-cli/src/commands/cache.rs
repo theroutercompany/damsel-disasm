@@ -43,7 +43,7 @@ pub(crate) enum CacheDependencyKindArg {
 
 #[derive(Debug, Args)]
 #[group(id = "Cache")]
-#[command(about = "Inspect a dyld shared cache and the images inside it (read only)")]
+#[command(about = "Inspect and index a dyld shared cache and the images inside it")]
 pub(crate) struct CacheArgs {
     #[command(subcommand)]
     pub(crate) command: CacheCommand,
