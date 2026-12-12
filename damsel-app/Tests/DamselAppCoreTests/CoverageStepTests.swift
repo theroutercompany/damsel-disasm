@@ -290,6 +290,76 @@ final class CoverageStepTests: XCTestCase {
         XCTAssertEqual(store.selectedInstruction?.address, Self.secondGap)
     }
 
+    /// The project is opened again while the buckets are on their way:
+    /// the coverage state was reset, so the step ends without a jump and
+    /// without a word.
+    @MainActor
+    func testAProjectOpenedWhileAStepWaitsEndsTheStepQuietly() async throws {
+        let (store, client) = try await openedStore()
+        await client.holdNextBuckets()
+
+        let step = Task { await store.stepUnexploredRange(forward: true) }
+        let waiting = await stepWaitUntil { await client.isWaiting }
+        XCTAssertTrue(waiting)
+
+        await store.openProject(URL(fileURLWithPath: stepProjectPath))
+        XCTAssertNil(store.bannerMessage)
+        await client.release()
+        let moved = await step.value
+
+        XCTAssertFalse(moved)
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
+        XCTAssertTrue(store.backAddressRoutes.isEmpty)
+        // The late answer was dropped: nothing of it is in the navigator.
+        XCTAssertNil(store.expandedCoverageSectionID)
+        XCTAssertNil(store.coverageDetail)
+        XCTAssertEqual(store.projectCoverageLoad, .idle)
+
+        // The next step starts from the new state and asks again.
+        let again = await store.stepUnexploredRange(forward: true)
+        XCTAssertTrue(again)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.firstGap)
+        let sectionRequests = await client.sectionRequests
+        XCTAssertEqual(sectionRequests.count, 2)
+        let bucketRequests = await client.bucketRequests
+        XCTAssertEqual(bucketRequests.count, 2)
+    }
+
+    /// The selection moves to another row of the listing while the
+    /// buckets are on their way: the step does not jump from an address
+    /// that is no longer the selection, and says nothing.
+    @MainActor
+    func testASelectionMovedWhileAStepWaitsEndsTheStepQuietly() async throws {
+        let (store, client) = try await openedStore()
+        let rows = store.visibleInstructions
+        XCTAssertEqual(rows.map(\.address), [Self.helper, Self.helper + 4, Self.helper + 8])
+        await client.holdNextBuckets()
+
+        let step = Task { await store.stepUnexploredRange(forward: true) }
+        let waiting = await stepWaitUntil { await client.isWaiting }
+        XCTAssertTrue(waiting)
+
+        XCTAssertTrue(store.selectInstruction(rows[1]))
+        await client.release()
+        let moved = await step.value
+
+        XCTAssertFalse(moved)
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.helper + 4)
+        XCTAssertTrue(store.backAddressRoutes.isEmpty)
+        // The answer is for the open project, so the navigator keeps it.
+        XCTAssertEqual(store.coverageDetailLoad, .loaded)
+
+        // The next step goes on from the new selection, with the buckets
+        // that arrived.
+        let again = await store.stepUnexploredRange(forward: true)
+        XCTAssertTrue(again)
+        XCTAssertEqual(store.selectedInstruction?.address, Self.firstGap)
+        let bucketRequests = await client.bucketRequests
+        XCTAssertEqual(bucketRequests.count, 1)
+    }
+
     @MainActor
     func testWithoutAProjectNothingIsAskedAndTheCommandsAreDisabled() async {
         let client = StepCoverageClient(projectId: nil)
