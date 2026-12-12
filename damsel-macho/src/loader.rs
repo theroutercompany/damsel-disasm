@@ -1702,6 +1702,36 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn flat_namespace_image_names_no_library_for_its_indirect_symbols() {
+        // import-lazy is two-level and its undefined symbols carry library
+        // ordinals. The same bytes with MH_TWOLEVEL cleared (the 32-bit flags
+        // field of the header at offset 24) are a flat-namespace image: the
+        // ordinals are not libraries there.
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/import-lazy");
+        let mut bytes = std::fs::read(path).expect("read fixture");
+        let metadata_dylibs = |bytes: &[u8]| {
+            let macho = goblin::mach::MachO::parse(bytes, 0).expect("parse");
+            super::build_indirect_symbol_metadata(&macho, &[])
+                .into_values()
+                .map(|entry| (entry.ordinal, entry.dylib))
+                .collect::<Vec<_>>()
+        };
+        let twolevel = metadata_dylibs(&bytes);
+        assert!(
+            twolevel
+                .iter()
+                .any(|(ordinal, dylib)| ordinal.is_some_and(|o| o != 0) && dylib.is_some()),
+            "{twolevel:?}"
+        );
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_ne!(flags & object::macho::MH_TWOLEVEL.0, 0);
+        bytes[24..28].copy_from_slice(&(flags & !object::macho::MH_TWOLEVEL.0).to_le_bytes());
+        let flat = metadata_dylibs(&bytes);
+        assert!(flat.iter().all(|(_, dylib)| dylib.is_none()), "{flat:?}");
+    }
+
+    #[test]
     fn dylib_ordinals_are_one_based_and_skip_special_ordinals() {
         let libs = ["/usr/lib/libA.dylib", "/usr/lib/libB.dylib"];
 
