@@ -317,6 +317,11 @@ static int grow_result = 1;
 
 static void *grow_thread(void *unused) {
     (void)unused;
+    /* The main thread is to be blocked in pthread_join when the stack is
+     * made R+X: a main thread that is still on its way there writes to the
+     * stack (a changed capture, then SIGSEGV; seen on a slow arm64 runner
+     * where gdb's stops delay it). */
+    usleep(500000);
     long size = page_size();
     uintptr_t low = (uintptr_t)grow_low;
     uintptr_t top = low + 16 * size;
