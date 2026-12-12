@@ -95,6 +95,7 @@ impl Row {
 /// The address an object names: `function:0x..` and the like.
 fn object_address(key: &str) -> Option<u64> {
     key.strip_prefix("0x")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
 }
 
