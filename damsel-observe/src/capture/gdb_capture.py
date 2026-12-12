@@ -149,6 +149,7 @@ state = {
     "ever_full": False,
     "shm_full": False,
     "forks": 0,
+    "failed": False,
 }
 last_stop = {
     "catchpoint": False,
@@ -167,6 +168,9 @@ shm_written = {}
 # The processes that attached a SysV segment (the attachments themselves
 # are read from the memory map when they are needed).
 shm_seen = set()
+# (pid, segment, lower address, higher address) of the pairs that were noted: a
+# pair is noted once, however often a call touches it again.
+shm_noted = set()
 fork_points = set()
 exec_points = set()
 
@@ -603,6 +607,8 @@ def forget_process(pid):
     ever_writable.pop(pid, None)
     shm_written.pop(pid, None)
     shm_seen.discard(pid)
+    for pair in [pair for pair in shm_noted if pair[0] == pid]:
+        shm_noted.discard(pair)
     for key in [key for key in state["pending"] if key[0] == pid]:
         del state["pending"][key]
 
@@ -722,6 +728,24 @@ def note_shared_writable_and_executable(syscall, line, inferior, thread):
     )
 
 
+def note_pairs_once(syscall, line, others, inferior, thread):
+    """Note `line` as writable at one address and executable at another,
+    unless every pair of it with one of `others` was noted before: a pair
+    is noted once, however often a call touches it again (a pair that is
+    new is noted even if another pair of the same mapping was)."""
+    pairs = [
+        (inferior.pid, line[4], min(line[0], other[0]), max(line[0], other[0]))
+        for other in others
+    ]
+    fresh = [pair for pair in pairs if pair not in shm_noted]
+    if not fresh:
+        return
+    for pair in fresh:
+        if len(shm_noted) < MAX_NOTES * 16:
+            shm_noted.add(pair)
+    note_shared_writable_and_executable(syscall, line, inferior, thread)
+
+
 def finish_shmat(pending, result, inferior, thread):
     """A SysV segment was attached at `result`. Writable, or a segment that
     was attached writable before (its bytes are the program's): remembered
@@ -761,7 +785,14 @@ def finish_shmat(pending, result, inferior, thread):
         executable and any("w" in o[2] for o in other)
     ):
         if not (writable and executable):
-            note_shared_writable_and_executable("shmat", found, inferior, thread)
+            want = "x" if writable else "w"
+            note_pairs_once(
+                "shmat",
+                found,
+                [o for o in other if want in o[2]],
+                inferior,
+                thread,
+            )
     if not executable:
         return None
     if writable:
@@ -800,15 +831,14 @@ def attachment_parts(lines, address):
     test: an attachment that `mprotect` split is several mappings, and a
     mapping other than the attachment may sit at `address`, so a part that
     the kernel detaches need not be the one at `address`). More is looked
-    at again than goes, never less. At most MAX_SNAPSHOT."""
-    first = None
+    at again than goes, never less. When nothing starts at `address` the
+    kernel still detaches what lies above it, so the mappings above are
+    looked at all the same. At most MAX_SNAPSHOT."""
+    parts = []
     for line in lines:
         if line[0] == address:
-            first = line
+            parts.append((line[0], line[1], line[4]))
             break
-    if first is None:
-        return []
-    parts = [(first[0], first[1], first[4])]
     for line in lines:
         if len(parts) >= MAX_SNAPSHOT:
             break
@@ -849,8 +879,13 @@ def check_shared_executable(syscall, low, high, inferior, thread):
         if not line[5].startswith("/SYSV") or ("x" in line[2]) == ("w" in line[2]):
             continue
         want = "w" if "x" in line[2] else "x"
-        if any(want in other[2] for other in other_attachments(lines, line)):
-            note_shared_writable_and_executable(syscall, line, inferior, thread)
+        note_pairs_once(
+            syscall,
+            line,
+            [other for other in other_attachments(lines, line) if want in other[2]],
+            inferior,
+            thread,
+        )
 
 
 def finish_call(key, pending, frame, inferior, thread):
@@ -1207,10 +1242,45 @@ except AttributeError:
     pass  # gdb before 12: damsel ends what is left
 
 
+def start():
+    """The driver's `run`: a failure ends the run and is written down (the
+    driver sends gdb's own messages to /dev/null)."""
+    resume("run")
+
+
+def resume(command="continue"):
+    """Run or continue the program. A command that fails would end the
+    driver at once, with gdb's message in /dev/null; here it is a note and
+    the end of the run (`step` sees `failed`)."""
+    try:
+        gdb.execute(command)
+    except gdb.error as error:
+        gdb_failed("gdb_command_failed", command, error)
+
+
+def gdb_failed(kind, command, error):
+    state["failed"] = True
+    state["reason"] = "gdb_error"
+    note(kind, why=clip("%s: %s" % (command, error)))
+
+
 def step():
+    """`_step`, with an exception that is not gdb's own written down as a
+    note and the end of the run: the driver would end at once otherwise."""
+    try:
+        _step()
+    except Exception as error:  # noqa: BLE001
+        gdb_failed("script_failed", "step", repr(error))
+        gdb.set_convenience_variable("damsel_go", 0)
+
+
+def _step():
     """Called at every stop, and once when the program has exited. Sets
     the gdb variable $damsel_go to 1 while the program is to be
     continued."""
+    if state["failed"]:
+        gdb.set_convenience_variable("damsel_go", 0)
+        return
     inferior = gdb.selected_inferior()
     if not state["started"]:
         state["started"] = True

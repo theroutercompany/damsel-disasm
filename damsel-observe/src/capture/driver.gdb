@@ -3,10 +3,10 @@ set logging file /dev/null
 set logging redirect on
 set logging enabled on
 set $damsel_go = 1
-run
+python start()
 python step()
 while $damsel_go
-  continue
+  python resume()
   python step()
 end
 set logging enabled off

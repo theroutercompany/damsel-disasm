@@ -870,12 +870,14 @@ fn finish(
     out: &Path,
     limits: &CaptureLimits,
     forced: Option<Ended>,
-    gdb_exit: Option<i32>,
+    gdb_end: (Option<i32>, Option<i32>),
     interrupted_by: Option<i32>,
     run_notes: Vec<CaptureNote>,
 ) -> Result<CaptureReport, CaptureError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // How gdb ended: its exit status, or the signal that ended it.
+    let (gdb_exit, gdb_signal) = gdb_end;
     let Some((script_version, gdb_version, arch)) = log.start else {
         let why = match &log.fatal {
             Some((kind, arch)) if kind == "unsupported_architecture" => {
@@ -887,7 +889,10 @@ fn finish(
             Some((kind, _)) => format!("the script stopped: {kind}"),
             None => format!(
                 "the script did not start (gdb exited with {}); gdb's own message is above",
-                gdb_exit.map_or_else(|| "a signal".to_string(), |code| code.to_string())
+                gdb_exit.map_or_else(
+                    || format!("signal {}", gdb_signal.unwrap_or(0)),
+                    |code| code.to_string()
+                )
             ),
         };
         return Err(CaptureError::NotStarted(why));
@@ -988,6 +993,9 @@ fn finish(
     let log_cut = log.cut;
     let (ended, exit_status, exit_signal, stops) = match log.end {
         _ if forced.is_some() => (forced.unwrap_or(Ended::Timeout), None, None, timeout_stops),
+        // The script's own command failed (its note says how): gdb ended
+        // the run, the program did not.
+        Some((reason, _, _, _, _)) if reason == "gdb_error" => (Ended::GdbStopped, None, None, 0),
         Some((reason, true, exit_code, exit_signal, stops)) => (
             if reason == "limit" {
                 Ended::Limit
@@ -1001,11 +1009,16 @@ fn finish(
         _ => (Ended::GdbStopped, None, None, 0),
     };
     if ended == Ended::GdbStopped && !log_cut {
+        let how = match (gdb_exit, gdb_signal) {
+            (_, Some(signal)) => format!("gdb was ended by signal {signal}"),
+            (Some(code), None) => format!("gdb exited with status {code}"),
+            (None, None) => "how gdb ended is not known".to_string(),
+        };
         notes.push(CaptureNote {
             kind: "gdb_stopped".to_string(),
-            why: Some(
-                "gdb ended before the program did (it was killed or it failed; the program or a process of it can kill it): the run is not complete, and the program's own processes were ended by damsel afterwards".to_string(),
-            ),
+            why: Some(format!(
+                "gdb ended before the program did (it was killed or it failed; the program or a process of it can kill it): the run is not complete, and the program's own processes were ended by damsel afterwards; {how}"
+            )),
             ..CaptureNote::default()
         });
     }
@@ -1192,15 +1205,19 @@ mod linux_run {
     /// The children of `me` in any state, zombies included (one look at
     /// `/proc`, bounded as `family` is): a child that has ended and has not
     /// been waited for yet is still its parent's to wait for. At most
-    /// `MAX_PROCESSES` children are returned, with no note of its own: the
-    /// bound is far above what a program of this tool's kind has, and the
-    /// rest of the run still notes a family that was cut.
-    fn children_of(me: u32) -> Vec<(u32, u64)> {
+    /// `limit` children are returned, and whether the bound or the bound on
+    /// the entries of `/proc` cut the look.
+    pub(super) fn children_of(me: u32, limit: usize) -> (Vec<(u32, u64)>, bool) {
         let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let mut children = Vec::new();
-        for entry in entries.flatten().take(10 * MAX_PROCESSES) {
+        let mut cut = false;
+        for (seen, entry) in entries.flatten().enumerate() {
+            if seen >= 10 * MAX_PROCESSES {
+                cut = true;
+                break;
+            }
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -1210,12 +1227,15 @@ mod linux_run {
             };
             if let Some((_, parent, start)) = stat_full(pid)
                 && parent == me
-                && children.len() < MAX_PROCESSES
             {
+                if children.len() >= limit {
+                    cut = true;
+                    break;
+                }
                 children.push((pid, start));
             }
         }
-        children
+        (children, cut)
     }
 
     /// The processes below `roots` in `family` (at most `MAX_PROCESSES`),
@@ -1412,8 +1432,9 @@ mod linux_run {
             let (look, cut_look) = family();
             let (below_me, cut_walk) = below(&look, &[me]);
             before = below_me;
-            direct = children_of(me);
-            if cut_look || cut_walk {
+            let (children, cut_children) = children_of(me, MAX_PROCESSES);
+            direct = children;
+            if cut_look || cut_walk || cut_children {
                 run_notes_before.push(CaptureNote {
                     kind: "process_walk_bounded".to_string(),
                     why: Some(format!(
@@ -1481,12 +1502,14 @@ mod linux_run {
         let mut log = read_log(&bytes, limits);
         log.cut = cut;
         let gdb_exit = status.and_then(|status| status.code());
+        let gdb_signal =
+            status.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status));
         finish(
             log,
             out,
             limits,
             forced,
-            gdb_exit,
+            (gdb_exit, gdb_signal),
             interrupted_by,
             run_notes,
         )
@@ -1843,6 +1866,30 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(found.iter().any(|(pid, _)| *pid == child.id()), "{found:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_look_at_the_children_of_this_process_says_when_its_bound_cut_it() {
+        use super::linux_run::children_of;
+        let mut children: Vec<std::process::Child> = (0..3)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("5")
+                    .spawn()
+                    .expect("sleep")
+            })
+            .collect();
+        let me = std::process::id();
+        let (all, cut_all) = children_of(me, 1000);
+        let (some, cut_some) = children_of(me, 2);
+        for child in &mut children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(all.len() >= 3 && !cut_all, "{all:?}");
+        assert_eq!(some.len(), 2);
+        assert!(cut_some);
     }
 
     #[cfg(target_os = "linux")]
