@@ -104,7 +104,6 @@ const INDEXES: &str = r#"
     CREATE INDEX nav_function_name ON nav_function (name, addr, source_id) WHERE name IS NOT NULL;
     CREATE INDEX nav_xref_dst ON nav_xref (dst, src, n) WHERE dst IS NOT NULL;
     CREATE INDEX nav_xref_obj ON nav_xref (dst_obj, src, n) WHERE dst_obj IS NOT NULL;
-    INSERT INTO name_fts (name_fts) VALUES ('rebuild');
 "#;
 
 /// The Swift names (`$s` or `_$s` first), with every column a search
@@ -214,6 +213,11 @@ fn build_token() -> String {
         BUILDS.fetch_add(1, Ordering::Relaxed)
     )
 }
+
+/// The FTS5 `automerge` setting the name index keeps (FTS5's default).
+/// The build turns merging off while it fills the index in one pass and
+/// sets this back afterwards, so later patches merge as usual.
+const FTS_AUTOMERGE: i64 = 4;
 
 /// Fill `nav` from `project`. Runs inside the caller's transaction on
 /// `nav`; the caller holds one read snapshot of `project`.
@@ -563,6 +567,17 @@ pub(super) fn build(
     drop(insert_annotation);
     drop(insert_name);
     nav.execute_batch(INDEXES)?;
+    // A rebuild reads every name in one pass. Incremental merges during
+    // it only rewrite segments the pass is still adding to.
+    nav.execute(
+        "INSERT INTO name_fts (name_fts, rank) VALUES ('automerge', 0)",
+        [],
+    )?;
+    nav.execute("INSERT INTO name_fts (name_fts) VALUES ('rebuild')", [])?;
+    nav.execute(
+        "INSERT INTO name_fts (name_fts, rank) VALUES ('automerge', ?1)",
+        [FTS_AUTOMERGE],
+    )?;
     nav.execute_batch(&swift_name_index())?;
     nav.execute(
         "INSERT INTO nav_meta (key, value) VALUES ('key', ?1)",

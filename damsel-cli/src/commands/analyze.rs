@@ -110,7 +110,7 @@ pub(crate) fn handle_analyze(
     let mut store =
         open_store(&db_path, damsel_project::Create::New, &meta).map_err(map_store_error)?;
     // One transaction per analysis (see the cache handler for rationale).
-    store.begin_batch().map_err(map_store_error)?;
+    store.begin_load().map_err(map_store_error)?;
     let analysis = (|| {
         let outcome = ingest_binary_image(&mut store, &image, analyzer_version())
             .map_err(map_ingest_error)?;
@@ -241,7 +241,7 @@ fn handle_analyze_cache_image(
     // One transaction for the whole analysis: WAL commits once instead of
     // once per fact. Large cache images emit >10^5 facts, and autocommit
     // fsync-per-fact turns a seconds-long ingest into minutes.
-    store.begin_batch().map_err(map_store_error)?;
+    store.begin_load().map_err(map_store_error)?;
     let analysis = (|| {
         let outcome = ingest_projected_cache_image(&mut store, &projected, analyzer_version())
             .map_err(map_ingest_error)?;
@@ -549,7 +549,7 @@ fn run_batch_target(
     };
 
     // One transaction per target: one fsync instead of one per fact.
-    if let Err(error) = store.begin_batch() {
+    if let Err(error) = store.begin_load() {
         return Err(
             serde_json::json!({"input": line_of(path), "status": "error", "error": error.to_string()}),
         );
@@ -648,7 +648,7 @@ fn handle_analyze_elf(
     )
     .map_err(map_store_error)?;
     // One transaction per analysis, as in `handle_analyze`.
-    store.begin_batch().map_err(map_store_error)?;
+    store.begin_load().map_err(map_store_error)?;
     let analysis = (|| {
         let outcome = damsel_elf::ingest_elf_image(&mut store, &image, analyzer_version())
             .map_err(|e| CliRunError::command("ingest_error", e.to_string()))?;

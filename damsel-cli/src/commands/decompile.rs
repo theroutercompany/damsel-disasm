@@ -764,7 +764,9 @@ pub(crate) fn handle_decompile(
 /// Whether `selector` can name a function of the ELF project: a defined
 /// symbol of the image has the name, or a rename does. Every project name
 /// is one of these: a seed's name is a defined symbol's name up to its
-/// first `|` (the seed payload's separator), else a rename. Reads only
+/// first `|` (the seed payload's separator), else a rename. A selector
+/// equal to the full name of a defined symbol is accepted too, since a
+/// symbol name may itself contain `|`. Reads only
 /// the annotation facts, and those only when no symbol has the name.
 fn elf_name_may_resolve(
     store: &damsel_project::StoreHandle,
@@ -775,7 +777,10 @@ fn elf_name_may_resolve(
     if image
         .symbols
         .iter()
-        .any(|symbol| symbol.defined && symbol.name.split('|').next() == Some(selector))
+        .any(|symbol| {
+            symbol.defined
+                && (symbol.name == selector || symbol.name.split('|').next() == Some(selector))
+        })
     {
         return Ok(true);
     }

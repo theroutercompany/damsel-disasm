@@ -398,9 +398,9 @@ fn a_second_mapping_has_the_protection_of_the_area_at_the_old_address() {
     // of the area at the old address (checked on Linux 6.18: `r--s` for
     // both pages here, though the second page of the first mapping is
     // `rw-s`). The memory was writable through the first mapping, and
-    // every page of it says so from the call on, the third page of the
-    // first mapping too: which pages the second mapping reaches is not
-    // followed.
+    // every page of it that was written says so: the second page, in
+    // both mappings, and not the first or the third (pages are followed
+    // by their place in the memory).
     let mut log = Log::new();
     log.call(&format!(
         "mmap(NULL, 12288, PROT_READ, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = {A:#x}"
@@ -422,11 +422,11 @@ fn a_second_mapping_has_the_protection_of_the_area_at_the_old_address() {
     assert_eq!(
         seen,
         [
+            ("r--", false),
             ("r--", true),
-            ("r--", true),
-            ("r--", true),
+            ("r--", false),
             ("rw-", true),
-            ("r--", true)
+            ("r--", false)
         ]
     );
     // The second mapping is a mapping the call made.
@@ -618,17 +618,14 @@ fn one_file_mapped_shared_twice_has_one_history() {
 
 #[test]
 fn mappings_that_share_no_memory_have_their_own_history() {
-    // Another file, a private mapping of the same file, and another
-    // anonymous shared mapping: none of them is the memory written.
+    // Another file and another anonymous shared mapping: neither is
+    // the memory written. (A private mapping of the same file shows
+    // what was written to it: it raises an alarm.)
     let mut log = Log::new();
     shared_file(&mut log, 1, RW, A);
     log.call(&format!(
         "mmap(NULL, 4096, {RX}, MAP_SHARED, 4</tmp/g>, 0) = {:#x}",
         A + 0x10_0000
-    ));
-    log.call(&format!(
-        "mmap(NULL, 4096, {RX}, MAP_PRIVATE, 3</tmp/f>, 0) = {:#x}",
-        A + 0x20_0000
     ));
     assert_eq!(kinds(&log.report()), Vec::<Vec<&str>>::new());
 
