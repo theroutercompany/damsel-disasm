@@ -561,13 +561,16 @@ final class PseudocodeLinkTests: XCTestCase {
     func testSplitCommandInThePalette() {
         let alwaysEnabled: (DamselCommandID) -> DamselCommandAvailability = { _ in .enabled }
 
-        for query in ["split", "listing"] {
-            XCTAssertEqual(
-                DamselCommandPalette.results(matching: query, availability: alwaysEnabled).map(\.id),
-                [.togglePseudocodeSplit],
-                query
-            )
-        }
+        XCTAssertEqual(
+            DamselCommandPalette.results(matching: "split", availability: alwaysEnabled).map(\.id),
+            [.togglePseudocodeSplit]
+        )
+        // Export Function Listing has the word too. The titles tie, so they
+        // come in the order of their titles.
+        XCTAssertEqual(
+            DamselCommandPalette.results(matching: "listing", availability: alwaysEnabled).map(\.id),
+            [.exportFunctionListing, .togglePseudocodeSplit]
+        )
         // Other commands may toggle something too.
         XCTAssertTrue(
             DamselCommandPalette.results(matching: "toggle", availability: alwaysEnabled)
@@ -590,7 +593,8 @@ final class PseudocodeLinkTests: XCTestCase {
         XCTAssertEqual(defaultCommand(matching: "pseudocode"), .showPseudocode)
         XCTAssertEqual(defaultCommand(matching: "pseudo"), .showPseudocode)
         XCTAssertEqual(defaultCommand(matching: "split"), .togglePseudocodeSplit)
-        XCTAssertEqual(defaultCommand(matching: "listing"), .togglePseudocodeSplit)
+        // Export Function Listing has fewer words besides "listing".
+        XCTAssertEqual(defaultCommand(matching: "listing"), .exportFunctionListing)
 
         // Refresh Disassembly sorts before Show Disassembly while it can
         // run. Without a listing to refresh, Show Disassembly is first.
