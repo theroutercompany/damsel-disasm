@@ -68,6 +68,9 @@
  *                         all detached, a file page at page three made RX
  *                         (not a flip)
  *   shmagain              attached RW and R, the second made R+X three times
+ *   shmreattach           attached RW and R, the second made R+X, both detached,
+ *                         attached again at the same two addresses, the second
+ *                         made R+X again
  *   shmrev2, shmro2late   attached R and made R+X, then attached RW; attached
  *                         RW and R, the second made R+X by mprotect
  *   shmcapdt N, shmheld N N segments attached and detached before one that is
@@ -580,6 +583,24 @@ static int shared_made_exec_again(void) {
     return call(second);
 }
 
+/* Attached RW and R, the second made R+X, both detached, attached again at
+ * the same two addresses, the second made R+X again. */
+static int shared_reattached(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *first = shmat(id, NULL, 0);
+    char *second = shmat(id, NULL, SHM_RDONLY);
+    if (first == (void *)-1 || second == (void *)-1) return 2;
+    if (mprotect(second, size, PROT_READ | PROT_EXEC) != 0) return 3;
+    if (shmdt(second) != 0 || shmdt(first) != 0) return 4;
+    if (shmat(id, first, 0) != (void *)first) return 5;
+    if (shmat(id, second, SHM_RDONLY) != (void *)second) return 6;
+    shmctl(id, IPC_RMID, NULL);
+    if (mprotect(second, size, PROT_READ | PROT_EXEC) != 0) return 7;
+    return 0;
+}
+
 /* Attached R, made R+X, a second attachment RW, written: noted when the
  * second attach is made. */
 static int shared_exec_by_mprotect_then_writable(void) {
@@ -816,6 +837,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "dtsplit") == 0) return detach_split();
     if (strcmp(mode, "dthole") == 0) return detach_with_hole();
     if (strcmp(mode, "shmagain") == 0) return shared_made_exec_again() == 42 ? 0 : 1;
+    if (strcmp(mode, "shmreattach") == 0) return shared_reattached();
     if (strcmp(mode, "shmrev2") == 0) return shared_exec_by_mprotect_then_writable() == 42 ? 0 : 1;
     if (strcmp(mode, "shmro2late") == 0) return shared_made_exec_with_writable_other() == 42 ? 0 : 1;
     if (strcmp(mode, "shmcapdt") == 0 && argc > 2) return many_segments_then_one(atoi(argv[2]));

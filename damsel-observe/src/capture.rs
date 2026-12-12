@@ -1709,6 +1709,66 @@ mod linux_run {
 mod tests {
     use super::*;
 
+    /// `finish` over a hand-written events log, with no gdb involved.
+    #[cfg(target_os = "linux")]
+    fn finish_of(events: &[&str]) -> Result<CaptureReport, CaptureError> {
+        let out = std::env::temp_dir().join(format!(
+            "damsel-observe-finish-test-{}-{}",
+            std::process::id(),
+            events.len()
+        ));
+        std::fs::create_dir_all(&out).expect("dir");
+        let limits = CaptureLimits::default();
+        let log = read_log(events.join("\n").as_bytes(), &limits);
+        let result = finish(log, &out, &limits, None, (Some(0), None), None, Vec::new());
+        let _ = std::fs::remove_dir_all(&out);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_line() -> String {
+        format!(
+            r#"{{"event":"start","script_version":{SCRIPT_VERSION},"gdb_version":"15.1","arch":"i386:x86-64"}}"#
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    const GDB_ERROR_END: &str =
+        r#"{"event":"end","reason":"gdb_error","started":false,"exit_code":null,"stops":0}"#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_never_ran_under_gdb_is_not_started_even_when_the_script_wrote_an_end() {
+        let start = start_line();
+        let note = r#"{"event":"note","kind":"gdb_command_failed","why":"run: During startup program exited with code 127."}"#;
+        let result = finish_of(&[&start, note, GDB_ERROR_END]);
+        let Err(CaptureError::NotStarted(why)) = result else {
+            panic!("expected NotStarted, got {result:?}");
+        };
+        assert!(why.contains("ptrace"), "{why}");
+        assert!(why.contains("During startup program exited"), "{why}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_script_that_ended_a_run_that_had_started_says_so_and_not_that_gdb_was_killed() {
+        let start = start_line();
+        let running = r#"{"event":"running","pid":4242}"#;
+        let note = r#"{"event":"note","kind":"gdb_command_failed","why":"continue: Cannot access memory"}"#;
+        let end = GDB_ERROR_END.replace(r#""started":false"#, r#""started":true"#);
+        let report = finish_of(&[&start, running, note, &end]).expect("report");
+        assert_eq!(report.ended, Ended::GdbStopped);
+        let stopped = report
+            .notes
+            .iter()
+            .find(|note| note.kind == "gdb_stopped")
+            .expect("gdb_stopped note");
+        let why = stopped.why.as_deref().unwrap_or_default();
+        assert!(why.contains("the script ended the run"), "{why}");
+        assert!(!why.contains("killed"), "{why}");
+        assert!(!why.contains("status 0"), "{why}");
+    }
+
     #[test]
     fn the_script_says_the_version_this_adapter_reads() {
         assert!(

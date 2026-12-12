@@ -1616,6 +1616,78 @@ fn the_note_of_a_segment_pair_is_made_once_however_often_mprotect_repeats() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_segment_attached_again_at_the_same_addresses_after_a_detach_is_noted_again() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let (report, _) = capture("shmreattach", &[], &["shmreattach"]);
+    assert_eq!(report["exit_status"], 0, "{report:#}");
+    let notes = notes_of(&report, "shared_writable_and_executable");
+    assert_eq!(notes.len(), 2, "{report:#}");
+}
+
+/// A copy of the fixture whose ELF interpreter is a path that is not
+/// there: the program cannot start, whatever gdb does.
+#[cfg(target_os = "linux")]
+fn fixture_without_interpreter(dir: &Path) -> Option<PathBuf> {
+    let mut bytes = std::fs::read(fixture()).expect("read the fixture");
+    let needle = b"/lib64/ld-linux-x86-64.so.2\0";
+    let alt = b"/lib/ld-linux-aarch64.so.1\0";
+    let at = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|at| (at, needle.len()))
+        .or_else(|| {
+            bytes
+                .windows(alt.len())
+                .position(|window| window == alt)
+                .map(|at| (at, alt.len()))
+        })?;
+    // The same length, a name that is not there.
+    bytes[at.0 + 1..at.0 + 6].copy_from_slice(b"nonex");
+    let program = dir.join("no-interpreter");
+    std::fs::write(&program, bytes).expect("write the copy");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    Some(program)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_cannot_start_under_gdb_is_a_tool_failure_and_not_a_report() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    let dir = work_dir("nointerp");
+    let Some(program) = fixture_without_interpreter(&dir) else {
+        eprintln!("skipped: the fixture has no known interpreter path");
+        return;
+    };
+    let output = damsel()
+        .args(["observe", "capture", "--format", "json", "--out"])
+        .arg(dir.join("out"))
+        .arg("--")
+        .arg(&program)
+        .arg("none")
+        .output()
+        .expect("run damsel-cli");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("tool_failed") || stderr.contains("tool_failed"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("ptrace") || stderr.contains("ptrace"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_full_table_of_written_segments_is_noted_and_a_later_executable_attach_is_captured() {
     if !tools_here() {
         return;
