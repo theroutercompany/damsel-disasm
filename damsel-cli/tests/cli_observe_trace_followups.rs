@@ -699,7 +699,8 @@ fn two_signals_after_strace_ended_leave_no_log_directory() {
         "i=0; while [ $i -lt 1500 ]; do /bin/true; i=$((i+1)); done; echo $$ > \"$1\"",
         &[&done],
     );
-    wait_for("the program", Duration::from_secs(60), || {
+    // 1,500 traced processes took over 60 s on a loaded CI runner.
+    wait_for("the program", Duration::from_secs(300), || {
         number_in(&done).is_some()
     });
     std::thread::sleep(Duration::from_millis(300));
