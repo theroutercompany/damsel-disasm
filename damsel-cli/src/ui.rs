@@ -32,6 +32,7 @@ mod open_path;
 #[cfg(test)]
 mod project_image_tests;
 mod project_images;
+mod sections;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -151,6 +152,8 @@ struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
+    /// The sections route's answer, measured by the first request.
+    sections: Arc<OnceLock<serde_json::Value>>,
     /// The file the image was read from, for an image opened by path: its
     /// requests check that it is still that file. `None` for an upload.
     origin: Option<Arc<open_path::Origin>>,
@@ -164,6 +167,7 @@ struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
+    sections: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
 }
 
@@ -173,6 +177,7 @@ impl StoredImage {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
             exports: Arc::clone(&self.exports),
+            sections: Arc::clone(&self.sections),
             origin: self.origin.clone(),
         }
     }
@@ -577,6 +582,7 @@ impl ImageStore {
             image,
             labels: Arc::new(OnceLock::new()),
             exports: Arc::new(OnceLock::new()),
+            sections: Arc::new(OnceLock::new()),
             origin,
             digest,
             len,
@@ -591,8 +597,9 @@ impl ImageStore {
     /// Bring the stored images back inside the bounds after a request on
     /// `image_id` that may have built the lookup tables of its image. The
     /// bounds count the bytes of the images only; the tables built on a
-    /// request (the exports cache, the labels) are not counted. The least
-    /// recently used images go first; `image_id` stays, as the newest image of an upload does.
+    /// request (the exports and sections caches, the labels) are not
+    /// counted. The least recently used images go first; `image_id` stays,
+    /// as the newest image of an upload does.
     fn settle(&self, image_id: &str) {
         self.inner
             .lock()
@@ -819,6 +826,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/exports",
             get(exports::image_exports_page),
+        )
+        .route(
+            "/api/images/{image_id}/sections",
+            get(sections::image_sections),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state);

@@ -471,12 +471,36 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         Task { await store.selectFunction(.previous) }
     }
 
+    @objc private func nextUnexploredRange(_ sender: Any?) {
+        guard store.commandAvailability(for: .nextUnexploredRange).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.stepUnexploredRange(forward: true) }
+    }
+
+    @objc private func previousUnexploredRange(_ sender: Any?) {
+        guard store.commandAvailability(for: .previousUnexploredRange).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.stepUnexploredRange(forward: false) }
+    }
+
     @objc private func revealLoadedBinary(_ sender: Any?) {
         guard let url = store.selectedFileURL else {
             NSSound.beep()
             return
         }
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    @objc private func reloadLoadedFile(_ sender: Any?) {
+        guard store.commandAvailability(for: .reloadFile).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        Task { await store.reopenFile() }
     }
 
     @objc private func copyLoadedBinaryPath(_ sender: Any?) {
@@ -624,6 +648,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.revealBinary, action: #selector(revealLoadedBinary(_:))))
         menu.addItem(commandMenuItem(.copyBinaryPath, action: #selector(copyLoadedBinaryPath(_:))))
+        menu.addItem(commandMenuItem(.reloadFile, action: #selector(reloadLoadedFile(_:))))
         menu.addItem(.separator())
         menu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
             .keyEquivalentModifierMask = [.command]
@@ -747,6 +772,8 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.previousReference, action: #selector(previousReference(_:))))
         menu.addItem(commandMenuItem(.nextFunction, action: #selector(nextFunction(_:))))
         menu.addItem(commandMenuItem(.previousFunction, action: #selector(previousFunction(_:))))
+        menu.addItem(commandMenuItem(.nextUnexploredRange, action: #selector(nextUnexploredRange(_:))))
+        menu.addItem(commandMenuItem(.previousUnexploredRange, action: #selector(previousUnexploredRange(_:))))
         menu.addItem(commandMenuItem(.stringXrefs, action: #selector(showStringXrefs(_:))))
         menu.addItem(commandMenuItem(.showCallers, action: #selector(showCalls(_:))))
         menu.addItem(commandMenuItem(.showCallees, action: #selector(showCalls(_:))))

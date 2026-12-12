@@ -28,7 +28,11 @@ public struct ContentView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let banner = store.bannerMessage {
-                BannerView(message: banner) {
+                BannerView(
+                    message: banner,
+                    reopen: store.bannerOffersReopen ? reopenFile : nil,
+                    reopenEnabled: !store.isBusy
+                ) {
                     store.clearBanner()
                 }
             }
@@ -172,6 +176,10 @@ public struct ContentView: View {
         symbolSuggestionTask = nil
     }
 
+    private func reopenFile() {
+        Task { await store.reopenFile() }
+    }
+
     private func activateDisassemblyAction() {
         if store.canCancelOperation {
             store.cancelCurrentOperation()
@@ -205,6 +213,8 @@ public struct ContentView: View {
                 return
             }
             copyToPasteboard(url.path)
+        case .reloadFile:
+            Task { await store.reopenFile() }
         case .runDisassembly, .refreshDisassembly:
             Task { try? await store.runDisassembly() }
         case .cancelAnalysis:
@@ -268,6 +278,10 @@ public struct ContentView: View {
             Task { await store.selectFunction(.next) }
         case .previousFunction:
             Task { await store.selectFunction(.previous) }
+        case .nextUnexploredRange:
+            Task { await store.stepUnexploredRange(forward: true) }
+        case .previousUnexploredRange:
+            Task { await store.stepUnexploredRange(forward: false) }
         case .undoAnnotation:
             Task { await store.undoAnnotation() }
         case .redoAnnotation:
@@ -443,6 +457,10 @@ private struct TitlebarStatusView: View {
 
 private struct BannerView: View {
     let message: String
+    /// Opens the file again; set when the banner says the file changed.
+    let reopen: (() -> Void)?
+    /// False while a Damsel operation runs, as for the Reload File command.
+    let reopenEnabled: Bool
     let dismiss: () -> Void
 
     var body: some View {
@@ -453,6 +471,11 @@ private struct BannerView: View {
                 .font(.system(.callout, design: .monospaced))
                 .lineLimit(3)
             Spacer(minLength: 16)
+            if let reopen {
+                Button("Reopen", action: reopen)
+                    .disabled(!reopenEnabled)
+                    .help("Open the file again")
+            }
             Button(action: dismiss) {
                 Image(systemName: "xmark")
             }

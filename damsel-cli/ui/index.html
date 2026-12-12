@@ -223,6 +223,15 @@
               >Imports</button>
               <button
                 class="tool-button"
+                id="sections-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="sections-pane"
+                title="The sections of the image with flags, sizes and entropy (e)"
+                hidden
+              >Sections</button>
+              <button
+                class="tool-button"
                 id="calls-button"
                 type="button"
                 aria-pressed="false"
@@ -487,6 +496,32 @@
                 tabindex="0"
                 aria-labelledby="imports-title"
               ><div class="functions-space" id="imports-space" role="presentation"></div></div>
+            </section>
+            <section class="functions-pane sections-pane" id="sections-pane" aria-labelledby="sections-title" hidden>
+              <div class="section-head functions-head">
+                <p class="micro-label">Image</p>
+                <h2 id="sections-title">Sections</h2>
+                <button class="bookmark-remove functions-close" id="sections-close" type="button" title="Close the sections (Esc)" aria-label="Close the sections">×</button>
+              </div>
+              <div class="functions-bar">
+                <p class="functions-status" id="sections-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="sections-retry" type="button" hidden>Try again</button>
+              </div>
+              <p class="functions-message" id="sections-message" role="alert" hidden></p>
+              <div class="functions-list sections-list" id="sections-list" hidden>
+                <table class="sections-table" aria-labelledby="sections-title">
+                  <thead>
+                    <tr>
+                      <th scope="col">Section</th>
+                      <th scope="col">Range</th>
+                      <th scope="col">Size</th>
+                      <th scope="col">Flags</th>
+                      <th scope="col" title="Shannon entropy of the bytes the file holds, in bits per byte">Entropy</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sections-rows"></tbody>
+                </table>
+              </div>
             </section>
             <header class="pane-header">
               <div>
