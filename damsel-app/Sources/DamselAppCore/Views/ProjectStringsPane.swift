@@ -2,8 +2,8 @@ import SwiftUI
 
 /// The list at the bottom of the control pane of an open project: its
 /// functions, its strings (MAC-F27), the search of its names (issue 489),
-/// the coverage of its sections (issue 531) or the search of a byte pattern
-/// (issue 537).
+/// the coverage of its sections (issue 531), the search of a byte pattern
+/// (issue 537) or the imports of its image (issue 542).
 /// The picker switches between them.
 struct ProjectNavigatorPane: View {
     @ObservedObject var store: WorkbenchStore
@@ -32,6 +32,8 @@ struct ProjectNavigatorPane: View {
                 ProjectCoveragePane(store: store)
             case .bytes:
                 FindBytesPane(store: store)
+            case .imports:
+                ImportsPane(store: store)
             }
         }
     }
