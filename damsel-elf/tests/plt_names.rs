@@ -5,7 +5,7 @@
 //! GOT slot that its code jumps through and the `JUMP_SLOT` relocation of
 //! that slot, not by its position.
 
-use damsel_core::{DecodedInstruction, Reference};
+use damsel_core::{DecodedInstruction, Reference, StubKind};
 use damsel_elf::{ElfImage, load, load_bytes};
 use std::path::PathBuf;
 
@@ -149,4 +149,161 @@ fn an_entry_without_a_relocation_has_no_name() {
     let names = image.target_names();
     assert_eq!(names.name_at(0x1490), None);
     assert_eq!(names.name_at(0x14a0), Some("puts"));
+}
+
+/// `elf-plt-x86_64` with its text segment stretched over `len` bytes of
+/// zeros and `headers` section headers (the `.plt` one and others renamed
+/// to it) all claiming `[0x1480, 0x1480 + len - 0x60)`: the shape of a
+/// crafted file that makes a naive scan decode the same range again and
+/// again. Only the file's tables change; the PLT itself is as linked.
+fn stretched_plt(len: usize, headers: usize) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-x86_64")).unwrap();
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    // The text segment (R E, vaddr 0x1420, offset 0x420): extend it.
+    let phoff = u64_at(&bytes, 0x20);
+    let phnum = u16_at(&bytes, 0x38);
+    let text = (0..phnum)
+        .map(|i| phoff + i * 56)
+        .find(|p| bytes[*p..*p + 4] == 1u32.to_le_bytes() && u64_at(&bytes, p + 16) == 0x1420)
+        .expect("text segment");
+    bytes[text + 32..text + 40].copy_from_slice(&(len as u64).to_le_bytes());
+    bytes[text + 40..text + 48].copy_from_slice(&(len as u64).to_le_bytes());
+    bytes.resize(0x420 + len, 0);
+    // Section headers: `.plt` is index 10; point `headers - 1` more at
+    // its name and give them the same stretched, executable range.
+    let shoff = u64_at(&bytes, 0x28);
+    let plt = shoff + 10 * 64;
+    let name = bytes[plt..plt + 4].to_vec();
+    let size = ((len - 0x60) as u64).to_le_bytes();
+    bytes[plt + 32..plt + 40].copy_from_slice(&size);
+    for index in [6usize, 7, 12, 13, 14, 9, 8]
+        .into_iter()
+        .take(headers - 1)
+    {
+        let at = shoff + index * 64;
+        bytes[at..at + 4].copy_from_slice(&name);
+        bytes[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&6u64.to_le_bytes()); // ALLOC|EXEC
+        bytes[at + 16..at + 24].copy_from_slice(&0x1480u64.to_le_bytes());
+        bytes[at + 24..at + 32].copy_from_slice(&0x480u64.to_le_bytes());
+        bytes[at + 32..at + 40].copy_from_slice(&size);
+    }
+    bytes
+}
+
+/// A `.plt` header stretched over megabytes, repeated by several
+/// headers, must not make every name lookup decode all of it: real PLTs
+/// are a few dozen bytes per relocation. The names stay right.
+#[test]
+fn a_stretched_plt_header_costs_a_bounded_scan() {
+    let image = load_bytes(
+        Some("stretched".to_string()),
+        stretched_plt(1 << 20, 4),
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..3 {
+        let names = image.target_names();
+        assert_eq!(names.name_at(0x1490), Some("printf"));
+        assert_eq!(names.name_at(0x14c0), Some("exit"));
+    }
+    let spent = start.elapsed();
+    assert!(
+        spent < std::time::Duration::from_secs(2),
+        "three lookups took {spent:?}"
+    );
+}
+
+/// The kind of the stub reference of each call of `plt_main`.
+fn stub_kinds(instructions: &[DecodedInstruction]) -> Vec<StubKind> {
+    instructions
+        .iter()
+        .flat_map(|i| i.references.iter())
+        .filter_map(|r| match r {
+            Reference::Stub { stub_kind, .. } => Some(stub_kind.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Overwrite the 24-byte relocation record `to` of `.rela.plt` of
+/// `elf-plt-x86_64` with record `from`, then apply `edit` to it.
+fn with_record(to: usize, from: usize, edit: impl Fn(&mut [u8])) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-x86_64")).unwrap();
+    let record = bytes[0x348 + from * 24..0x348 + from * 24 + 24].to_vec();
+    bytes[0x348 + to * 24..0x348 + to * 24 + 24].copy_from_slice(&record);
+    edit(&mut bytes[0x348 + to * 24..0x348 + to * 24 + 24]);
+    bytes
+}
+
+/// One slot bound by a `JUMP_SLOT` and a `GLOB_DAT` of the same symbol
+/// is one import under one name, not a conflict.
+#[test]
+fn one_slot_bound_twice_to_the_same_name_keeps_the_name() {
+    // Record 1 (puts) becomes a GLOB_DAT (type 6) of record 0 (printf).
+    let bytes = with_record(1, 0, |record| {
+        let info = u64::from_le_bytes(record[8..16].try_into().unwrap());
+        record[8..16].copy_from_slice(&((info & !0xffff_ffff) | 6).to_le_bytes());
+    });
+    let image = load_bytes(Some("twice".to_string()), bytes).unwrap();
+    let names = image.target_names();
+    assert_eq!(names.name_at(0x1490), Some("printf"));
+    // The slot of puts is now unbound.
+    assert_eq!(names.name_at(0x14a0), None);
+}
+
+/// Two relocations that bind one slot to different symbols name nothing:
+/// neither is more likely than the other.
+#[test]
+fn one_slot_bound_to_two_names_has_no_name() {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-x86_64")).unwrap();
+    // Record 1 (puts) now relocates the slot of record 0 (printf).
+    let slot = bytes[0x348..0x348 + 8].to_vec();
+    bytes[0x348 + 24..0x348 + 32].copy_from_slice(&slot);
+    let image = load_bytes(Some("clash".to_string()), bytes).unwrap();
+    let names = image.target_names();
+    assert_eq!(names.name_at(0x1490), None);
+    assert_eq!(names.name_at(0x14a0), None);
+    assert_eq!(names.name_at(0x14b0), Some("abort"));
+    assert_eq!(names.name_at(0x14c0), Some("exit"));
+}
+
+/// `JUMP_SLOT` slots are bound at the first call only when the image is
+/// not linked `-z now`.
+#[test]
+fn stub_kind_follows_the_bind_now_flags() {
+    let kinds = |bytes: Vec<u8>| {
+        stub_kinds(&plt_main(
+            &load_bytes(Some("flags".to_string()), bytes).unwrap(),
+        ))
+    };
+    let original = std::fs::read(fixture_path("elf-plt-x86_64")).unwrap();
+    assert_eq!(kinds(original.clone()), vec![StubKind::Lazy; 4]);
+    // `.dynamic` is at 0x4d0: NEEDED, FLAGS_1, DEBUG, ...
+    let flags_1 = 0x4d0 + 16;
+    let debug = 0x4d0 + 32;
+    let mut now = original.clone();
+    now[flags_1 + 8..flags_1 + 16].copy_from_slice(&0x0800_0001u64.to_le_bytes()); // DF_1_NOW|DF_1_PIE
+    assert_eq!(kinds(now), vec![StubKind::NonLazy; 4]);
+    let mut bind_now = original.clone();
+    bind_now[debug..debug + 8].copy_from_slice(&24u64.to_le_bytes()); // DT_BIND_NOW
+    assert_eq!(kinds(bind_now), vec![StubKind::NonLazy; 4]);
+    let mut flags = original;
+    flags[debug..debug + 8].copy_from_slice(&30u64.to_le_bytes()); // DT_FLAGS
+    flags[debug + 8..debug + 16].copy_from_slice(&8u64.to_le_bytes()); // DF_BIND_NOW
+    assert_eq!(kinds(flags), vec![StubKind::NonLazy; 4]);
+}
+
+/// An aarch64 PAC PLT entry (`adrp; ldr; add; autia1716; br x17`, the
+/// encodings of `llvm-mc -mattr=+pauth`) is named like a plain one.
+#[test]
+fn aarch64_pac_plt_entry_carries_the_import_name() {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-aarch64")).unwrap();
+    // The printf entry (0x104d0, file offset 0x4d0): its `br x17` becomes
+    // `autia1716` and the `br x17` moves to the next word.
+    bytes[0x4dc..0x4e0].copy_from_slice(&[0x9f, 0x21, 0x03, 0xd5]);
+    bytes[0x4e0..0x4e4].copy_from_slice(&[0x20, 0x02, 0x1f, 0xd6]);
+    let image = load_bytes(Some("pac".to_string()), bytes).unwrap();
+    assert_eq!(image.target_names().name_at(0x104d0), Some("printf"));
 }
