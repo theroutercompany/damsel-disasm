@@ -56,7 +56,9 @@
 //! tracked, cannot be placed, so the function folds nothing. A copy of
 //! `sp` that goes through memory (`str x9, [sp, #16]` then a load) is not
 //! followed. The x86 sub-register names (`eax`, `ax`, `al`, `spl`, `r8d`)
-//! count as the 64-bit register they belong to.
+//! count as the 64-bit register they belong to. A write to an 8-bit or 16-bit
+//! name of a register that may hold a copy of `sp` keeps the other bits of the
+//! address, so it does not end the copy: the function folds nothing.
 //!
 //! x86 `lea rbp, [rsp+n]` counts as a frame-pointer setup, like `mov rbp,
 //! rsp`. The setup is recognised only in the entry block, once; a frame
@@ -173,6 +175,24 @@ fn canon(name: &str) -> String {
         }
     }
     lower
+}
+
+/// x86 8- and 16-bit register names: a write keeps the other bits.
+fn is_partial(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "al" | "ah" | "ax" | "bl" | "bh" | "bx" | "cl" | "ch" | "cx" | "dl" | "dh" | "dx"
+            | "sil" | "si" | "dil" | "di"
+    ) || lower.strip_prefix('r').is_some_and(|rest| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && matches!(&rest[digits..], "w" | "b")
+    })
+}
+
+/// Whether the register (canonical name) may hold a copy of `sp` here.
+fn may_hold_copy(ctx: &Context, register: &str) -> bool {
+    ctx.copy_regs.contains(register) && ctx.block_copies.get(register) != Some(&None)
 }
 
 fn is_callee_saved(register: &str) -> bool {
@@ -563,6 +583,7 @@ fn walk(
                 expression,
                 ..
             } => {
+                let partial = is_partial(destination);
                 let destination = canon(destination);
                 if destination == "sp" {
                     let (new_offset, event) = match expression {
@@ -652,7 +673,11 @@ fn walk(
                 if copy.is_none() && mentions_copy(ctx, expression) {
                     ctx.copy_unknown = true;
                 }
-                ctx.block_copies.insert(destination.clone(), copy);
+                if partial && may_hold_copy(ctx, &destination) {
+                    ctx.copy_unknown = true;
+                } else {
+                    ctx.block_copies.insert(destination.clone(), copy);
+                }
                 touch(ctx, id, &destination, is_entry);
             }
             IrStatement::Load {
@@ -661,13 +686,18 @@ fn walk(
                 access,
                 ..
             } => {
+                let partial = is_partial(destination);
                 let destination = canon(destination);
                 if destination == "sp" {
                     return None;
                 }
                 let width = u64::from(access.bytes);
                 let position = frame_address(ctx, id, address, offset, fp, is_entry, width)?;
-                ctx.block_copies.insert(destination.clone(), None);
+                if partial && may_hold_copy(ctx, &destination) {
+                    ctx.copy_unknown = true;
+                } else {
+                    ctx.block_copies.insert(destination.clone(), None);
+                }
                 if let Some(position) = position {
                     ctx.accesses.push((position, width, id));
                     ctx.loads.push((id, destination.clone(), position, width));
