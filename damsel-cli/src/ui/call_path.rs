@@ -44,7 +44,12 @@
 //! more than a step. A graph that reached [`MAX_INDEX_INSTRUCTIONS`]
 //! instructions or [`MAX_CALLS`] recorded calls stops there; it says so
 //! (`index.complete: false`, `stopped: "index_budget"`) and so does every
-//! answer made from it.
+//! answer made from it. `index.stage` says where the build is: `"decode"`
+//! (the steps over the code), `"resolve"` (the answer of the request that
+//! resolved the functions), `"link"` (reserved: the request after it links
+//! the edges and answers the search) and `"done"` (the answer of a finished
+//! graph, including one that stopped at the budget); the page counts an
+//! answer that moved to a later stage as progress.
 //!
 //! A search visits at most [`EDGE_BUDGET`] edges (steps of the walk back
 //! over the paths found count too). A search that ran out says so
@@ -71,7 +76,7 @@
 //!   "more": false, "target_is": null | "entry" | "export",
 //!   "complete": true, "stopped": null, "edges_visited": 12,
 //!   "index": { "functions": 3, "edges": 2, "decoded": 40, "complete": true,
-//!              "done": 160, "total": 160,
+//!              "done": 160, "total": 160, "stage": "done",
 //!              "unwind": "none" | "read" | "partial" | "skipped" },
 //!   "indirect_calls": "not_followed" }
 //! ```
@@ -82,8 +87,10 @@
 //! of over 200 steps sends its first 100 and last 100, and `elided` counts
 //! the steps between (`length` is the whole path's). `index.unwind` says
 //! what was made of `.eh_frame` (the function starts of a stripped image):
-//! `"skipped"` when a CIE is far longer than a real one or the table is too
-//! costly to read, and the nearest-symbol start is used instead.
+//! `"partial"` when the table was cut at its FDE (or CIE) cap and
+//! `"skipped"` when none of its FDEs could be read (each points at no CIE of
+//! the table, or at one with no readable encoding): the nearest-symbol
+//! start is used for what was not read.
 //! `target_is` says the target is itself an entry point (`"entry"`: the
 //! entry, `main` or a constructor) or a dynamic export (`"export"`); with
 //! `from=entry` such a target is a path of no calls only when it is the
@@ -559,6 +566,9 @@ pub(super) struct IndexBuilder {
 /// How far a graph on its way has come.
 #[derive(Debug, Clone)]
 pub(super) struct Progress {
+    /// Where the build is: `"decode"`, `"resolve"` or `"link"` (the last
+    /// answer of a build, which is the graph itself, says `"done"`).
+    stage: &'static str,
     decoded: u64,
     done: u64,
     total: u64,
@@ -653,6 +663,7 @@ impl IndexBuilder {
 
     pub(super) fn progress(&self) -> Progress {
         Progress {
+            stage: "decode",
             decoded: self.decoded,
             done: self.done.min(self.total),
             total: self.total,
@@ -1225,6 +1236,7 @@ fn building(request: &Request, progress: &Progress) -> serde_json::Value {
             "complete": false,
             "done": progress.done,
             "total": progress.total,
+            "stage": progress.stage,
         },
         "indirect_calls": "not_followed",
     })
@@ -1345,6 +1357,7 @@ fn answer(
             "complete": index.complete,
             "done": index.done,
             "total": index.total,
+            "stage": "done",
             "unwind": index.unwind.name(),
         },
         "indirect_calls": "not_followed",
@@ -1379,7 +1392,10 @@ impl StoredImageHandle {
             }
             // The decoding is over: the functions are the next request's.
             Stage::Decoding(builder) => {
-                let progress = builder.progress();
+                let progress = Progress {
+                    stage: "resolve",
+                    ..builder.progress()
+                };
                 let (index, edges) = builder.resolve(&self.image);
                 *stage = Some(Stage::Linking(index, edges));
                 Step::Building(progress)

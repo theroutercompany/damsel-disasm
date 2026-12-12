@@ -11518,12 +11518,17 @@ function callPathAnswer(payload, maxPaths = CALL_PATH_MAX) {
       decoded: count(index.decoded),
       done: count(index.done),
       total: count(index.total),
+      stage: CALL_PATH_STAGES.includes(index.stage) ? index.stage : null,
       complete: index.complete !== false,
     },
   };
 }
 
 const CALL_PATH_STOPS = ["budget", "index_budget", "index_building"];
+
+// The stages of a build as the server names them, in the order it goes
+// through them; the answer of a finished graph says "done".
+const CALL_PATH_STAGES = ["decode", "resolve", "link", "done"];
 
 // Whether the page asks again by itself: the server is still building the
 // call graph, and this request is still the current one (`ticket` against
@@ -11546,29 +11551,38 @@ function callPathContinues(answer, { ticket, current, image, shown, stalls = 0, 
 
 // Weighs one answer of a build in progress. `tally` is what the answers
 // before it left (`undefined` for the first); the result is the new tally
-// `{ best, total, stalls, rounds, stop }`. An answer moves the build on only
-// when its `total` is the one of the first answer (a total that changes is
-// no progress) and its `done` is a count that rises above the highest `done`
-// so far by at least a thousandth of `total` (at least 1) and does not pass
-// `total`: a `done` that falls back, repeats, creeps or runs past `total` is
-// no progress, so a server that alternates, creeps or lies cannot keep the
-// page asking. `stop` is `"stalled"` after `CALL_PATH_MAX_STALLS` answers in
-// a row that moved nothing, `"rounds"` after `CALL_PATH_MAX_ROUNDS` answers,
-// else null.
+// `{ best, total, stage, stalls, rounds, stop }`. An answer moves the build
+// on when it is the final answer (it does not say `index_building`), or its
+// `stage` is later than the latest stage seen (a stage that repeats or goes
+// back, or one the page does not know, is not), or, in the same stage
+// ("decode", which is also what an answer with no stage is), its `total` is
+// the one of the first answer (a total that changes is no progress) and its
+// `done` is a count that rises above the highest `done` so far by at least a
+// thousandth of `total` (at least 1) and does not pass `total`: a `done`
+// that falls back, repeats, creeps or runs past `total` is no progress, so a
+// server that alternates, creeps or lies cannot keep the page asking, and
+// the stages can only advance three times. `stop` is `"stalled"` after
+// `CALL_PATH_MAX_STALLS` answers in a row that moved nothing, `"rounds"`
+// after `CALL_PATH_MAX_ROUNDS` answers, else null.
 function callPathRound(tally, answer) {
   const first = tally === undefined || tally === null;
-  const before = first ? { best: -1, total: undefined, stalls: 0, rounds: 0 } : tally;
-  const { done, total } = answer?.index ?? {};
+  const before = first ? { best: -1, total: undefined, stage: -1, stalls: 0, rounds: 0 } : tally;
+  const { done, total, stage } = answer?.index ?? {};
   const sum = total === null || total === undefined ? null : total;
   const real = Number.isSafeInteger(done) && done >= 0 && (sum === null || done <= sum);
   const same = first || sum === before.total;
   const least = sum === null ? 1 : Math.max(1, Math.floor(sum / 1000));
-  const moved = real && same && (first ? done >= 0 : done - before.best >= least);
+  const rank = CALL_PATH_STAGES.indexOf(stage ?? "decode");
+  const final = answer?.stopped !== "index_building";
+  const later = rank > (before.stage ?? -1);
+  const climbed = real && same && rank === 0 && (before.stage ?? -1) <= 0 && (first ? done >= 0 : done - before.best >= least);
+  const moved = final || later || climbed;
   const stalls = moved ? 0 : before.stalls + 1;
   const rounds = before.rounds + 1;
   return {
-    best: moved ? done : before.best,
+    best: climbed ? done : before.best,
     total: first ? sum : before.total,
+    stage: later ? rank : (before.stage ?? -1),
     stalls,
     rounds,
     stop: stalls >= CALL_PATH_MAX_STALLS ? "stalled" : rounds >= CALL_PATH_MAX_ROUNDS ? "rounds" : null,
