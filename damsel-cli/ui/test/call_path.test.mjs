@@ -427,3 +427,74 @@ test("a_path_the_server_elided_is_drawn_with_its_elision", async () => {
   assert.equal(visible.head.length, 100);
   assert.equal(visible.tail.length, 100);
 });
+
+// --- Fourth round: the stage of the build is progress.
+
+test("a_build_that_stops_at_the_index_budget_is_followed_to_its_final_answer", async () => {
+  const { callPathRound, callPathAnswer, callPathContinues } = await loadApp();
+  const total = 8000000;
+  const at = (done, stage) => callPathAnswer(building({}, { done, total, stage }));
+  // Big and tiny decode steps alternate (a tiny one is under a thousandth of
+  // `total`); the last two decode steps are tiny too (the budget was hit
+  // there); then the resolve answer repeats `done`; then the final answer.
+  const log = [
+    at(1000000, "decode"),
+    at(1000100, "decode"),
+    at(2000000, "decode"),
+    at(2000100, "decode"),
+    at(3000000, "decode"),
+    at(3000100, "decode"),
+    at(3000200, "decode"),
+    at(3000200, "resolve"),
+  ];
+  let tally;
+  for (const [number, entry] of log.entries()) {
+    tally = callPathRound(tally, entry);
+    assert.equal(tally.stop, null, `gave up at answer ${number + 1}`);
+  }
+  const now = { ticket: 1, current: 1, image: "7", shown: "7", stalls: tally.stalls, rounds: tally.rounds };
+  assert.equal(callPathContinues(log.at(-1), now), true, "asks for the final answer");
+  const last = callPathAnswer(
+    answer([], {
+      found: false,
+      complete: false,
+      stopped: "index_budget",
+      index: { functions: 3, edges: 2, decoded: 400000, complete: false, done: 3000200, total, stage: "done" },
+    }),
+  );
+  tally = callPathRound(tally, last);
+  assert.equal(tally.stop, null);
+  assert.equal(callPathContinues(last, now), false);
+});
+
+test("an_answer_counts_as_progress_when_its_stage_advanced", async () => {
+  const { callPathRound, callPathAnswer } = await loadApp();
+  const at = (done, stage) => callPathAnswer(building({}, { done, total: 1000, stage }));
+  let tally = callPathRound(undefined, at(500, "decode"));
+  tally = callPathRound(tally, at(500, "resolve"));
+  assert.equal(tally.stalls, 0);
+  tally = callPathRound(tally, at(500, "link"));
+  assert.equal(tally.stalls, 0);
+  // A final answer is progress whatever its numbers.
+  const final = callPathAnswer(answer([], { found: false, complete: false, stopped: "index_budget", index: { done: 500, total: 1000, stage: "done" } }));
+  assert.equal(callPathRound(tally, final).stalls, 0);
+});
+
+test("a_server_that_repeats_or_goes_back_in_stage_is_given_up_on_quickly", async () => {
+  const { callPathRound, callPathAnswer } = await loadApp();
+  const run = (stages) => {
+    let tally;
+    const verdicts = [];
+    for (const stage of stages) {
+      tally = callPathRound(tally, callPathAnswer(building({}, { done: 500, total: 1000, stage })));
+      verdicts.push(tally.stop);
+    }
+    return verdicts;
+  };
+  // The same stage again and again, with the same `done`: three stalls after the first.
+  assert.deepEqual(run(["resolve", "resolve", "resolve", "resolve", "resolve"]), [null, null, null, "stalled", "stalled"]);
+  // A stage that goes back, or alternates, is no progress.
+  assert.deepEqual(run(["link", "resolve", "link", "resolve", "link"]), [null, null, null, "stalled", "stalled"]);
+  // A stage the page does not know is no progress either.
+  assert.deepEqual(run(["resolve", "later", "later", "later"]), [null, null, null, "stalled"]);
+});

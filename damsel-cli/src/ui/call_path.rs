@@ -2121,6 +2121,42 @@ mod tests {
     }
 
     #[test]
+    fn a_build_in_progress_says_which_stage_each_answer_is_in() {
+        let image = fixture("elf-x86_64-dynamic-stripped");
+        let handle = StoredImageHandle {
+            image: std::sync::Arc::new(image),
+            labels: std::sync::Arc::new(std::sync::OnceLock::new()),
+            exports: std::sync::Arc::new(std::sync::OnceLock::new()),
+            call_index: std::sync::Arc::new(CallState::default()),
+            sections: std::sync::Arc::new(std::sync::OnceLock::new()),
+            overview: std::sync::Arc::new(std::sync::OnceLock::new()),
+            origin: None,
+        };
+        let request = Request {
+            from: None,
+            to: 0x118a,
+            max_paths: 3,
+            reverse: false,
+        };
+        let mut stages = Vec::new();
+        for _ in 0..100 {
+            match handle.call_index_step() {
+                Step::Building(progress) => {
+                    let said = building(&request, &progress);
+                    stages.push(said["index"]["stage"].as_str().map(str::to_string));
+                }
+                Step::Ready(_) => break,
+            }
+        }
+        let stages: Vec<_> = stages.into_iter().map(|stage| stage.unwrap_or_default()).collect();
+        assert_eq!(stages.first().map(String::as_str), Some("decode"), "{stages:?}");
+        assert_eq!(stages.last().map(String::as_str), Some("resolve"), "{stages:?}");
+        let rank = |stage: &String| ["decode", "resolve", "link"].iter().position(|s| s == stage);
+        assert!(stages.iter().all(|stage| rank(stage).is_some()), "{stages:?}");
+        assert!(stages.windows(2).all(|pair| rank(&pair[0]) <= rank(&pair[1])), "{stages:?}");
+    }
+
+    #[test]
     fn a_long_path_sends_its_two_ends_and_the_count_between() {
         let (kept, elided) = kept_steps(200_000);
         let sent: Vec<usize> = (0..200_000).filter(|at| kept(at)).collect();
