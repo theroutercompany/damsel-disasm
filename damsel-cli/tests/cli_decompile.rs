@@ -715,6 +715,29 @@ fn elf_name_before_a_pipe_selects_its_own_symbol() {
 
 const PREFIX_FN_ADDRESS: u64 = 0x401020;
 
+// A function renamed to the part of its `|` symbol name before the `|` is
+// selected by that name when no symbol has it as its whole name.
+#[test]
+fn elf_rename_to_the_part_before_a_pipe_selects_the_function() {
+    let target = scratch_dir("pipe-rename").file("pipe-named");
+    if !build_pipe_named_elf(&target) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+    damsel()
+        .arg("annotate")
+        .arg(&target)
+        .args(["--function", &format!("{PIPE_FN_ADDRESS:#x}"), "--rename", "weird"])
+        .assert()
+        .success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address = decompile_json(&target, &["--function", &format!("{PIPE_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
 /// `_start` at 0x401000, `weird|name` at `PIPE_FN_ADDRESS` (returns 12)
 /// and `weird` at `PREFIX_FN_ADDRESS` (returns 1).
 const PIPE_AND_PREFIX_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
