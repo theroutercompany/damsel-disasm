@@ -383,7 +383,7 @@ the owner states.
 - Segment-register TLS access (fs:/gs:).
 - Memory-destination arithmetic as read-modify-write.
 - xchg, imul, movzx/movsx, cdq, leave, movs, stos instruction modeling.
-- Private GitHub release hardening with nightly and beta lanes.
+- GitHub release pipeline with nightly and beta channels.
 - Release validation, packaging, checksum, and notes-generation helpers.
 - Disassembler validation harnesses for LLVM fixture comparison and local
   real-cache smoke coverage.
