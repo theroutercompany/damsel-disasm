@@ -1,5 +1,8 @@
 use crate::bind::{BindRecord, read_binds};
-use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
+use crate::dyld::{
+    DyldAnalysis, FLAT_LOOKUP_DYLIB, MAIN_EXECUTABLE_DYLIB, SELF_DYLIB, collect_dyld_metadata,
+    detect_platform,
+};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
 use crate::object_compat;
@@ -840,10 +843,10 @@ fn collect_imports<'a>(
     // found. The binds read above are then all the image has.
     //
     // A bad library ordinal degrades like a bad range and does not fail the
-    // load. The dependency rejects any ordinal past the linked libraries,
-    // and a valid linked image can carry one it does not count (flat or
-    // dynamic lookup, executable ordinals), so a hard error would refuse
-    // images that dyld loads. The symbol names stay a hard error.
+    // load. The dependency rejects any ordinal past the linked libraries
+    // (the reserved self, dynamic lookup and executable ordinals are named
+    // and never reach this), so a hard error would refuse an image over one
+    // bad symbol. The symbol names stay a hard error.
     let file_imports = match crate::dysymtab_symbols::imports_of_file(file) {
         Ok(file_imports) => file_imports,
         Err(error) => {
@@ -1680,7 +1683,10 @@ mod tests {
     fn dylib_ordinals_are_one_based_and_skip_special_ordinals() {
         let libs = ["/usr/lib/libA.dylib", "/usr/lib/libB.dylib"];
 
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0x00), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0x00).as_deref(),
+            Some("self")
+        );
         assert_eq!(
             resolve_dylib_name_from_ordinal(&libs, 0x01).as_deref(),
             Some("/usr/lib/libA.dylib")
@@ -1690,8 +1696,14 @@ mod tests {
             Some("/usr/lib/libB.dylib")
         );
         assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0x03), None);
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0xfe), None);
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0xff), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0xfe).as_deref(),
+            Some("flat-lookup")
+        );
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0xff).as_deref(),
+            Some("main-executable")
+        );
     }
 
     #[test]
@@ -1703,7 +1715,10 @@ mod tests {
             "/usr/lib/libSystem.B.dylib",
         ];
 
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0x00), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0x00).as_deref(),
+            Some("self")
+        );
         assert_eq!(
             resolve_dylib_name_from_ordinal(&libs, 0x01).as_deref(),
             Some("@rpath/libdupalpha.dylib")
@@ -1716,7 +1731,10 @@ mod tests {
             resolve_dylib_name_from_ordinal(&libs, 0x03).as_deref(),
             Some("/usr/lib/libSystem.B.dylib")
         );
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0xff), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0xff).as_deref(),
+            Some("main-executable")
+        );
     }
 
     #[test]
@@ -1730,7 +1748,10 @@ mod tests {
             resolve_dylib_name_from_ordinal(&refs, 0xfe).as_deref(),
             Some("/usr/lib/lib254.dylib")
         );
-        assert_eq!(resolve_dylib_name_from_ordinal(&refs, 0xff), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&refs, 0xff).as_deref(),
+            Some("main-executable")
+        );
 
         let mut self_prefixed = Vec::with_capacity(255);
         self_prefixed.push("self".to_string());
@@ -1888,6 +1909,7 @@ fn build_indirect_symbol_metadata(
     macho: &goblin::mach::MachO<'_>,
 ) -> BTreeMap<usize, IndirectSymbolMetadata> {
     let mut result = BTreeMap::new();
+    let twolevel = macho.header.flags & object::macho::MH_TWOLEVEL.0 != 0;
     let Some(symbols) = macho.symbols.as_ref() else {
         return result;
     };
@@ -1924,7 +1946,13 @@ fn build_indirect_symbol_metadata(
             continue;
         };
         let ordinal = ((nlist.n_desc >> 8) & 0xff) as u32;
-        let dylib = resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal);
+        // A flat-namespace image carries no library ordinal in n_desc; the
+        // symbol table reader (`dysymtab_symbols`) agrees.
+        let dylib = if twolevel {
+            resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal)
+        } else {
+            None
+        };
         result.insert(
             symbol_index,
             IndirectSymbolMetadata {
@@ -1941,16 +1969,21 @@ fn resolve_dylib_name_from_ordinal(libs: &[&str], ordinal: u32) -> Option<String
     const SELF_LIBRARY_ORDINAL: u32 = 0x00;
     const DYNAMIC_LOOKUP_ORDINAL: u32 = 0xfe;
     const EXECUTABLE_ORDINAL: u32 = 0xff;
+    // The legacy rule shared with `dysymtab_symbols`: 0xfe names the 254th
+    // library when that many are linked, and is dynamic lookup otherwise.
+    const LEGACY_LIBRARY_COUNT: usize = 254;
 
-    if ordinal == SELF_LIBRARY_ORDINAL || ordinal == EXECUTABLE_ORDINAL {
-        return None;
-    }
     let has_self_prefix = libs
         .first()
         .is_some_and(|name| name.is_empty() || *name == "self");
     let loaded_library_count = libs.len().saturating_sub(usize::from(has_self_prefix));
-    if ordinal == DYNAMIC_LOOKUP_ORDINAL && loaded_library_count < ordinal as usize {
-        return None;
+    match ordinal {
+        SELF_LIBRARY_ORDINAL => return Some(SELF_DYLIB.to_string()),
+        EXECUTABLE_ORDINAL => return Some(MAIN_EXECUTABLE_DYLIB.to_string()),
+        DYNAMIC_LOOKUP_ORDINAL if loaded_library_count < LEGACY_LIBRARY_COUNT => {
+            return Some(FLAT_LOOKUP_DYLIB.to_string());
+        }
+        _ => {}
     }
 
     let library_index = if has_self_prefix {
@@ -2061,6 +2094,15 @@ fn resolve_import_for_indirect_symbol<'a>(
         match imports_by_name.get(normalized_name) {
             None => Ok(None),
             Some(matches) if matches.len() == 1 => Ok(Some(matches[0])),
+            // One symbol bound at several slots (called and stored in data)
+            // is several rows of one library: any of them names it.
+            Some(matches)
+                if matches
+                    .iter()
+                    .all(|import| import.dylib == matches[0].dylib) =>
+            {
+                Ok(Some(matches[0]))
+            }
             Some(matches) => Err(MachoError::MalformedDyldPayload(format!(
                 "indirect symbol {symbol_index} ({normalized_name}) is ambiguous across {} imports",
                 matches.len()

@@ -125,7 +125,13 @@ where
                 // get the names the bind readers give them.
                 match symbol.library_ordinal(endian).0 {
                     SELF_LIBRARY_ORDINAL => SELF_DYLIB.as_bytes(),
-                    DYNAMIC_LOOKUP_ORDINAL => FLAT_LOOKUP_DYLIB.as_bytes(),
+                    // Legacy rule: 0xfe names the 254th library when that
+                    // many are linked (`libraries` has a leading slot).
+                    DYNAMIC_LOOKUP_ORDINAL
+                        if libraries.len() <= usize::from(DYNAMIC_LOOKUP_ORDINAL) =>
+                    {
+                        FLAT_LOOKUP_DYLIB.as_bytes()
+                    }
                     EXECUTABLE_ORDINAL => MAIN_EXECUTABLE_DYLIB.as_bytes(),
                     ordinal => libraries
                         .get(usize::from(ordinal))

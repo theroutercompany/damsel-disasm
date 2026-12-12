@@ -24,15 +24,15 @@ fn assert_clean(image: &BinaryImage, name: &str, symbol: &str, dylib: &str) {
         "{name}: unexpected load diagnostics {:?}",
         image.diagnostics()
     );
-    // Both bind slots of the symbol are binds, and every bind is an import
-    // of the same library.
-    let slots = image
-        .dyld()
-        .import_bindings
+    // The symbol has several import rows, the shape that made the
+    // indirect symbol lookup ambiguous.
+    let rows = image
+        .imports()
         .iter()
-        .filter(|binding| binding.name == symbol)
+        .filter(|import| import.name == symbol)
         .count();
-    assert!(slots >= 2, "{name}: {symbol} must have two bind slots");
+    assert!(rows >= 2, "{name}: {symbol} must have two import rows");
+    // Every named bind is an import of the same library.
     for binding in image
         .dyld()
         .import_bindings
