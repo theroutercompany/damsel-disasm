@@ -1,7 +1,7 @@
 use super::callgraph::{direct_callers, line_text};
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, map_store_error, project_json,
-    resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
+    project_json, resolve_project_dir,
 };
 use super::listing_source::IndexMode;
 use crate::output;
@@ -28,6 +28,8 @@ pub(crate) fn handle_summary(
     use damsel_project::{Create, ProjectStore, open_store};
 
     let project_dir = resolve_project_dir(&project)?;
+    // See `IndexGuard`: declared before the store.
+    let mut guard = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -35,6 +37,7 @@ pub(crate) fn handle_summary(
         &meta_for_open,
     )
     .map_err(map_store_error)?;
+    guard.arm();
     let sources = store.sources().map_err(map_store_error)?;
     let Some(source) = sources.first() else {
         return Err(CliRunError::command(
@@ -42,8 +45,19 @@ pub(crate) fn handle_summary(
             "project has no sources",
         ));
     };
-    let report = damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
-        .map_err(|e| CliRunError::command("function_not_found", e.to_string()))?;
+    // `DAMSEL_NAV_INDEX=off` is the explicit way to read the facts; every
+    // other mode answers from the index, built first when it is not fresh.
+    let mode = IndexMode::from_env()?;
+    let summary = if mode == IndexMode::Off {
+        damsel_decomp::summarize_named(&store, source.source_id, selector)
+    } else {
+        damsel_decomp::summarize_named_indexed(&store, source.source_id, selector)
+    };
+    let report = summary
+        .map_err(|e| match e {
+            damsel_decomp::SummaryError::Store(error) => map_store_error(error),
+            other => CliRunError::command("function_not_found", other.to_string()),
+        })?;
 
     if markdown {
         print!("{}", damsel_decomp::render_summary_markdown(&report));
@@ -56,9 +70,10 @@ pub(crate) fn handle_summary(
         .strip_prefix("function:0x")
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
     {
-        Some(address) => direct_callers(&store, IndexMode::from_env()?, address)?,
+        Some(address) => direct_callers(&store, mode, address)?,
         None => (Vec::new(), false),
     };
+    guard.check()?;
 
     if output_settings.format == output::OutputFormat::Json {
         let mut summary = serde_json::to_value(&report).unwrap_or_default();

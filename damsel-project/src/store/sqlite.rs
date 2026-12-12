@@ -89,8 +89,15 @@ pub fn open(
                 Err(error) => return Err(error.into()),
             }
         }
-        // Whether the file exists is answered by the open below.
-        Create::Existing => {}
+        // Only a plain path to a regular file names a store here. SQLite
+        // would take a `file:` URI for a database with options of its own,
+        // and a trailing slash or a directory is no file; none of them
+        // is opened or created.
+        Create::Existing => {
+            if !is_plain_file_path(path) {
+                return Err(no_project_database(path));
+            }
+        }
     }
     if create == Create::Existing
         && matches!(
@@ -119,7 +126,7 @@ pub fn open(
             if create == Create::New {
                 let _ = std::fs::remove_file(path);
             } else if !path.exists() {
-                return Err(StoreError::ProjectNotFound(path.display().to_string()));
+                return Err(no_project_database(path));
             }
             return Err(error.into());
         }
@@ -143,6 +150,20 @@ pub fn open(
         }
     }
     result
+}
+
+fn no_project_database(path: &Path) -> StoreError {
+    StoreError::ProjectNotFound(format!("no project database found at {}", path.display()))
+}
+
+/// True when `path` is spelled as a plain path and names an existing
+/// regular file (a link to one counts). The spellings that SQLite reads
+/// differently, a `file:` URI and a name with a trailing slash, are not.
+fn is_plain_file_path(path: &Path) -> bool {
+    let text = path.as_os_str().as_encoded_bytes();
+    !text.starts_with(b"file:")
+        && !text.ends_with(b"/")
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 /// Fails with [`StoreError::ProjectNotFound`] unless `conn` holds a damsel
@@ -807,7 +828,7 @@ impl ProjectStore for SqliteStore {
             rows.iter()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
-                .ok_or_else(|| StoreError::ProjectNotFound(key.to_string()))
+                .ok_or_else(|| StoreError::ProjectNotFound(format!("project metadata `{key}` not found")))
         };
         Ok(AnalysisProjectMeta {
             project_id: crate::ProjectId::new(get("project_id")?),
@@ -1575,6 +1596,83 @@ mod tests {
             Err(crate::StoreError::ProjectNotFound(_))
         ));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// `Create::Existing` takes a plain path to a regular file: a `file:`
+    /// URI, or a spelling with a trailing slash, is refused and nothing is
+    /// opened or created.
+    #[test]
+    fn opening_an_existing_store_refuses_spellings_that_are_not_plain_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let db = new_dir(root.path(), "p.damsel").join("project.db");
+        drop(open_store(&db, Create::New, &meta()).unwrap());
+        let dir = db.parent().unwrap().to_path_buf();
+        let before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let spellings = [
+            std::path::PathBuf::from(format!("file:{}", db.display())),
+            std::path::PathBuf::from(format!("file:{}?mode=ro", db.display())),
+            std::path::PathBuf::from(format!("{}/", db.display())),
+            dir.clone(),
+        ];
+        for spelling in spellings {
+            let result = open_store(&spelling, Create::Existing, &meta());
+            assert!(
+                matches!(result, Err(crate::StoreError::ProjectNotFound(_))),
+                "{}: {:?}",
+                spelling.display(),
+                result.map(|_| ())
+            );
+        }
+        let after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            {
+                let mut names = before;
+                names.sort();
+                names
+            },
+            {
+                let mut names = after;
+                names.sort();
+                names
+            }
+        );
+        // The plain path still opens.
+        drop(open_store(&db, Create::Existing, &meta()).unwrap());
+    }
+
+    /// The error for a missing store says what is missing, with the path.
+    #[test]
+    fn a_missing_store_is_reported_as_no_project_database() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let Err(crate::StoreError::ProjectNotFound(message)) =
+            open_store(&db, Create::Existing, &meta())
+        else {
+            panic!("expected ProjectNotFound");
+        };
+        assert!(message.contains("no project database found"), "{message}");
+        assert!(message.contains(&db.display().to_string()), "{message}");
+    }
+
+    /// The error reads as a sentence on its own, without a wrapper around
+    /// the message.
+    #[test]
+    fn a_missing_store_displays_as_a_plain_sentence() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("project.db");
+        let Err(error) = open_store(&db, Create::Existing, &meta()) else {
+            panic!("expected an error");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("no project database found at {}", db.display())
+        );
     }
 
     /// A store that is deleted while another thread opens it is never

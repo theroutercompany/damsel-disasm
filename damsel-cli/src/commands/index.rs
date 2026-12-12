@@ -1,6 +1,6 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, OrphanIndexCleanup, analyzer_version, holds_no_store,
-    map_store_error, project_json, resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
+    project_json, resolve_project_dir,
 };
 use crate::output;
 use clap::Args;
@@ -36,7 +36,7 @@ pub(crate) fn handle_index(
     // closed, on every way out: it removes the index files if the store is
     // gone or empty by then, and nothing otherwise. Armed only once the
     // store has opened: before that, this command has written nothing.
-    let mut cleanup = OrphanIndexCleanup::idle(&project_dir);
+    let mut cleanup = IndexGuard::new(&project_dir, &project);
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
     let store = open_store(
         &project_dir.join("project.db"),
@@ -84,13 +84,8 @@ pub(crate) fn handle_index(
             std::fs::metadata(name).map_or(0, |meta| meta.len())
         })
         .sum::<u64>();
-    if holds_no_store(&project_dir) {
-        // The same answer as for a project that was gone at the start.
-        return Err(CliRunError::command(
-            "project_not_found",
-            format!("no project database found for `{}`", project.display()),
-        ));
-    }
+    // The same answer as for a project that was gone at the start.
+    cleanup.check()?;
     let status = match status {
         NavStatus::Fresh => "fresh",
         NavStatus::Rebuilt => "rebuilt",

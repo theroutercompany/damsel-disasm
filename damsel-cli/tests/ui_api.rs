@@ -1815,8 +1815,7 @@ impl Drop for XrefProject {
 
 /// The cross-reference route says the same with a current index, with no
 /// index and with an index of an older project state. It reads the index
-/// only: it neither creates a missing one nor rebuilds a stale one, which
-/// is the work of `analyze` and `index`.
+/// only, built or brought up to date first: it never scans the facts.
 fn xrefs_answer_in_every_index_state(
     tag: &str,
     name: &str,
@@ -1837,7 +1836,8 @@ fn xrefs_answer_in_every_index_state(
     // No index: an older project, or one whose index was deleted.
     project.remove_index();
     assert_eq!(project.get(&server, route), expected, "no index");
-    assert!(!index.exists(), "the route does not create the index");
+    assert!(index.is_file(), "the route builds the missing index");
+    project.remove_index();
 
     // An annotation moves the project on; with no index file there is
     // nothing to patch, so the index put back is one of an older state.
@@ -1851,11 +1851,12 @@ fn xrefs_answer_in_every_index_state(
     project.remove_index();
     std::fs::write(&index, &built).expect("restore index");
     assert_eq!(project.get(&server, route), expected, "stale index");
-    assert_eq!(
+    assert_ne!(
         std::fs::read(&index).expect("read index"),
         built,
-        "the route does not rebuild the index"
+        "the route rebuilds the stale index"
     );
+    project.remove_index();
 
     // `index` brings it up to date, and the answer stays.
     let report = project.cli(&["--format", "json", "index"]);
@@ -1892,6 +1893,74 @@ fn ui_project_xrefs_answer_in_every_index_state_elf() {
             "count": 1,
             "xrefs": [{ "from": "0xec", "kind": "call", "to": "function:0xf7" }],
         }),
+    );
+}
+
+/// The index of `dir` held by another connection, as a process that is
+/// stopped in the middle of a build holds it.
+fn hold_index(dir: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(dir.join("nav.db")).expect("open index");
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         SELECT count(*) FROM sqlite_master;",
+    )
+    .expect("hold index");
+    conn
+}
+
+/// An index that another process holds past the reader's wait is `503`
+/// with the code `index_busy` on every route that reads it, the substring
+/// search included; it is never an answer from the facts.
+#[test]
+fn ui_project_routes_answer_index_busy_while_the_index_is_held() {
+    let server = UiServer::spawn();
+    let project = XrefProject::new(
+        "busy",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let routes = ["xrefs?to=0x1000004a0", "search?q=main"];
+    for route in routes {
+        let _ = project.get(&server, route);
+    }
+    let _held = hold_index(&project.dir);
+    for route in routes {
+        let response = server
+            .client()
+            .get(project.url(&server, route))
+            .send()
+            .expect("project request");
+        assert_eq!(response.status().as_u16(), 503, "{route}");
+        let body = parse_json(response);
+        assert_eq!(body["code"], "index_busy", "{route}: {body}");
+    }
+}
+
+/// An index that is fresh but damaged (a table is gone) is an error that
+/// says the index is damaged and how to rebuild it.
+#[test]
+fn ui_project_damaged_index_names_the_rebuild() {
+    let server = UiServer::spawn();
+    let project = XrefProject::new(
+        "damaged",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let conn = rusqlite::Connection::open(project.index_file()).expect("open index");
+    conn.execute_batch("DROP TABLE nav_function").expect("drop table");
+    drop(conn);
+    let response = server
+        .client()
+        .get(project.url(&server, "search?q=main"))
+        .send()
+        .expect("project request");
+    assert_eq!(response.status().as_u16(), 500);
+    let body = parse_json(response);
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("damaged") && message.contains("damsel index --force"),
+        "{body}"
     );
 }
 
@@ -1994,8 +2063,8 @@ fn strings_answers(project: &XrefProject, server: &UiServer, class: Option<&str>
 }
 
 /// The strings route answers the same with the index `analyze` built,
-/// with no index, and with the index `damsel index` builds again; it
-/// creates no index of its own.
+/// with no index (it builds one), and with the index `damsel index`
+/// builds again.
 fn assert_strings_same_in_every_index_state(project: &XrefProject, class: Option<&str>) {
     let server = UiServer::spawn();
     let index = project.index_file();
@@ -2007,10 +2076,8 @@ fn assert_strings_same_in_every_index_state(project: &XrefProject, class: Option
         indexed,
         "no index"
     );
-    assert!(
-        !index.exists(),
-        "the strings route does not create the index"
-    );
+    assert!(index.is_file(), "the strings route builds the index");
+    project.remove_index();
     let report = project.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(
@@ -2386,8 +2453,8 @@ fn callgraph_answers(project: &XrefProject, server: &UiServer) -> Vec<Value> {
 }
 
 /// The callgraph route answers the same with the index `analyze` built,
-/// with no index, and with the index `damsel index` builds again; it
-/// creates no index of its own.
+/// with no index (it builds one), and with the index `damsel index`
+/// builds again.
 fn assert_callgraph_same_in_every_index_state(project: &XrefProject) -> Vec<Value> {
     let server = UiServer::spawn();
     let index = project.index_file();
@@ -2395,10 +2462,8 @@ fn assert_callgraph_same_in_every_index_state(project: &XrefProject) -> Vec<Valu
     let indexed = callgraph_answers(project, &server);
     project.remove_index();
     assert_eq!(callgraph_answers(project, &server), indexed, "no index");
-    assert!(
-        !index.exists(),
-        "the callgraph route does not create the index"
-    );
+    assert!(index.is_file(), "the callgraph route builds the index");
+    project.remove_index();
     let report = project.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(
@@ -2637,10 +2702,8 @@ fn ui_symbols_fuzzy_mach_o() {
     assert_eq!(answer["truncated"], false, "{answer}");
     project.remove_index();
     assert_eq!(answers(), indexed, "no index");
-    assert!(
-        !project.index_file().exists(),
-        "the route does not create the index"
-    );
+    assert!(project.index_file().is_file(), "the route builds the index");
+    project.remove_index();
     let report = project.cli(&["--format", "json", "index"]);
     assert!(report.contains("\"rebuilt\""), "{report}");
     assert_eq!(answers(), indexed, "rebuilt index");

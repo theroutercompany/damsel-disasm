@@ -218,6 +218,13 @@ pub(crate) fn register_patch_display() {
     });
 }
 
+/// Lets every reader of this process that builds the index
+/// ([`nav::open_for_reader`]) build it with the CLI's readable names, so
+/// that the CLI does not build it again.
+pub(crate) fn register_reader_open() {
+    nav::set_reader_open(open_index_within);
+}
+
 type StoreResult<T> = Result<T, damsel_project::StoreError>;
 
 /// [`nav::open_with`] for the index of the CLI: builds it, with readable C++
