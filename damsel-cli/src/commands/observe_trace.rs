@@ -1562,6 +1562,13 @@ mod tests {
             self.names_asked.set(self.names_asked.get() + 1);
             Ok(Some(self.name.clone()))
         }
+
+        fn name_len_of(&self, _start: u64) -> Result<Option<u64>, String> {
+            if self.names_asked.get() >= self.names_fail_after {
+                return Err("the database is gone".to_string());
+            }
+            Ok(Some(self.name.len() as u64))
+        }
     }
 
     /// `/opt/app` with `functions` functions of 16 bytes from 0x1000,
@@ -1731,7 +1738,8 @@ mod tests {
         let (starts_asked, names_asked) =
             (project.starts_asked.clone(), project.names_asked.clone());
         name(&mut report, project);
-        assert_eq!((starts_asked.get(), names_asked.get()), (200, 100));
+        // A name that does not fit is not read: 64 of the 100 are.
+        assert_eq!((starts_asked.get(), names_asked.get()), (200, 64));
         // The names of the symbols went before the project's came: the
         // report holds as many names as before, each once, and every
         // frame is in a function of the project.

@@ -475,6 +475,23 @@ impl Nav {
             .optional()?)
     }
 
+    /// The length in bytes of the name of the function that starts at
+    /// `address` (the one `function_at` gives), without reading the
+    /// name: `None` when no function starts there or it has no name. A
+    /// caller with a budget for names can leave one out before it is
+    /// in memory.
+    pub fn function_name_len(&self, address: u64) -> Result<Option<u64>, StoreError> {
+        let length: Option<Option<i64>> = self
+            .conn
+            .prepare_cached(
+                "SELECT length(CAST(f.name AS BLOB)) FROM nav_function f
+                 WHERE f.addr = ?1 ORDER BY f.source_id LIMIT 1",
+            )?
+            .query_row([key_of(address)], |row| row.get(0))
+            .optional()?;
+        Ok(length.flatten().map(|length| length as u64))
+    }
+
     /// Start of the innermost recovered bound that contains `address`.
     pub fn function_containing(&self, address: u64) -> Result<Option<u64>, StoreError> {
         let key = key_of(address);

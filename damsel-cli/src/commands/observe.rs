@@ -489,6 +489,9 @@ pub(crate) trait FunctionSource {
     /// Name of the function that starts at `start`: the recovered
     /// name, or the one the analyst gave it.
     fn name_of(&self, start: u64) -> Result<Option<String>, String>;
+    /// Length in bytes of that name, without reading it: a name that
+    /// will be left out is then never in memory.
+    fn name_len_of(&self, start: u64) -> Result<Option<u64>, String>;
 }
 
 impl FunctionSource for damsel_project::nav::Nav {
@@ -503,6 +506,11 @@ impl FunctionSource for damsel_project::nav::Nav {
             .map_err(|error| error.to_string())?
             .and_then(|function| function.name))
     }
+
+    fn name_len_of(&self, start: u64) -> Result<Option<u64>, String> {
+        self.function_name_len(start)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// What a project says of the name of one function, kept for the
@@ -510,12 +518,19 @@ impl FunctionSource for damsel_project::nav::Nav {
 enum KnownName {
     /// The project has no name for it.
     Unnamed,
-    /// Its name. The first thread in the function took it from the
-    /// budget, so the names kept here are never more than the budget.
+    /// Its name. It was kept because it fit in what was left of the
+    /// budget plus the name the asker held, which goes back to the
+    /// budget. So the names kept here are bounded by the budget plus the
+    /// names the threads held when the project was asked (about twice
+    /// the budget), not by the budget alone.
     Named(String),
     /// Its name, of this many bytes, did not fit in what was left of
-    /// the budget, and was not kept. A thread that comes when more is
-    /// left asks the project for it again.
+    /// the budget, and was not kept (nor read: the length is asked
+    /// first). A thread of this function that comes later, and is not
+    /// named yet, asks the project again when more is left. The thread
+    /// that was left out is not asked again: a thread is named by a
+    /// project once, so it stays `name_left_out` even if room is freed
+    /// afterwards.
     LeftOut(u64),
 }
 
@@ -692,8 +707,9 @@ impl<S: FunctionSource> OpenedProject<S> {
     /// when the project's answer takes their place.
     ///
     /// `Ok(None)` when the project has no function there, and also when
-    /// the asker holds a name and the project's name does not fit: the
-    /// asker keeps the name it holds, and the budget is not changed.
+    /// the asker holds a name and the project has no name that replaces
+    /// it (the function is unnamed there, or its name does not fit):
+    /// the asker keeps the name it holds, and the budget is not changed.
     pub(crate) fn function_of(
         &mut self,
         address: u64,
@@ -714,24 +730,41 @@ impl<S: FunctionSource> OpenedProject<S> {
                 return Ok(self.left_out(start, address, held));
             }
             // Not asked yet, or left out when there was less room: the
-            // name is read, once more at most, since it is kept or
-            // given out when it fits.
-            Some(KnownName::LeftOut(_)) | None => match self.source.name_of(start)? {
+            // length is asked first, and the name is read only when it
+            // fits, so a name that is left out is never in memory. It
+            // is kept or given out once it is read.
+            Some(KnownName::LeftOut(_)) | None => match self.source.name_len_of(start)? {
                 None => {
                     self.known.insert(start, KnownName::Unnamed);
                     None
                 }
-                Some(name) if fits(name.len() as u64) => {
-                    self.known.insert(start, KnownName::Named(name.clone()));
-                    Some(name)
-                }
-                Some(name) => {
-                    self.known
-                        .insert(start, KnownName::LeftOut(name.len() as u64));
+                Some(bytes) if !fits(bytes) => {
+                    self.known.insert(start, KnownName::LeftOut(bytes));
                     return Ok(self.left_out(start, address, held));
                 }
+                Some(_) => match self.source.name_of(start)? {
+                    None => {
+                        self.known.insert(start, KnownName::Unnamed);
+                        None
+                    }
+                    Some(name) if fits(name.len() as u64) => {
+                        self.known.insert(start, KnownName::Named(name.clone()));
+                        Some(name)
+                    }
+                    // Longer than its length said a moment ago.
+                    Some(name) => {
+                        self.known
+                            .insert(start, KnownName::LeftOut(name.len() as u64));
+                        return Ok(self.left_out(start, address, held));
+                    }
+                },
             },
         };
+        // The project knows the function and has no name for it: a name
+        // the asker holds stays, with its source.
+        if name.is_none() && held > 0 {
+            return Ok(None);
+        }
         names.left = room - name.as_ref().map_or(0, |name| name.len() as u64);
         Ok(Some(FunctionName {
             name,
@@ -1397,6 +1430,11 @@ mod tests {
             );
             Ok(self.name.clone())
         }
+
+        fn name_len_of(&self, start: u64) -> Result<Option<u64>, String> {
+            assert_eq!(start, 0x1000);
+            Ok(self.name.as_ref().map(|name| name.len() as u64))
+        }
     }
 
     const MIB: usize = 1 << 20;
@@ -1543,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_longer_than_the_budget_is_asked_for_once_and_not_kept() {
+    fn a_name_longer_than_the_budget_is_not_read_and_not_kept() {
         use super::NameBudget;
         let mut threads = threads_at(40, 40, 0, None);
         let placed: Vec<usize> = (0..40).collect();
@@ -1553,9 +1591,11 @@ mod tests {
         project
             .name_threads(&placed, &mut threads, &mut names)
             .expect("named");
+        // Its length is asked first (once: the answer is kept), and the
+        // name itself is never read.
         assert_eq!(
             project.source.names_asked.get(),
-            1,
+            0,
             "times the name was read from the project"
         );
         assert_eq!(project.kept_bytes(), 0);
@@ -1921,8 +1961,14 @@ mod tests {
             )
         };
         if set != 0 {
-            // A file system without ACLs: nothing to tell apart here.
-            eprintln!("skipped the ACL case: {}", std::io::Error::last_os_error());
+            // A file system without ACLs: nothing to tell apart here,
+            // except in CI, where the ACL is set or the test fails.
+            let error = std::io::Error::last_os_error();
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "the ACL could not be set in CI: {error}"
+            );
+            eprintln!("skipped the ACL case: {error}");
         } else {
             assert!(super::has_acl(&project));
             assert!(!super::trusted_dir_in(&project, Some(own), files));
