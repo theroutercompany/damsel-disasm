@@ -1184,7 +1184,7 @@ fn answer(
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(at, _)| kept.contains(at))
+                .filter(|(at, _)| kept(at))
                 .map(|(at, node)| {
                     let address = index.nodes[*node as usize];
                     json!({
