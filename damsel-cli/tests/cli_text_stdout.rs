@@ -81,9 +81,11 @@ fn json_payload(args: &[String], payload: &[&str]) -> Value {
     value
 }
 
-/// Every file under `fixtures/bin` for which `command` succeeds. The
-/// malformed fixtures and the files that are not binaries fail to load and
-/// are left out.
+/// Every file under `fixtures/bin` for which `command` succeeds without a
+/// word on stderr. The malformed fixtures and the files that are not
+/// binaries fail to load and are left out; a fixture that loads with a load
+/// diagnostic warns on stderr, which these tests hold empty, so it is left
+/// out too.
 fn fixtures_accepted_by(command: impl Fn(&str) -> Vec<String>) -> Vec<String> {
     fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read fixture directory") {
@@ -101,7 +103,10 @@ fn fixtures_accepted_by(command: impl Fn(&str) -> Vec<String>) -> Vec<String> {
     let fixtures: Vec<String> = files
         .into_iter()
         .map(|path| path.to_str().expect("utf8 fixture path").to_string())
-        .filter(|path| run(&command(path)).status.success())
+        .filter(|path| {
+            let output = run(&command(path));
+            output.status.success() && output.stderr.is_empty()
+        })
         .collect();
     assert!(
         fixtures.len() >= 15,

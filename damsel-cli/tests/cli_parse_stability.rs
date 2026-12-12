@@ -900,6 +900,8 @@ observe trace --import logs/trace --project project --timeline 5
 observe trace --import logs/trace --page-size 4096
 observe trace --import logs/trace --page-size 16384
 observe trace --import logs/trace --page-size 65536
+observe trace --import logs/trace --unwinder libunwind
+observe trace --import logs/trace --unwinder libdw
 # rejected
 observe trace
 observe trace /bin/true
@@ -912,6 +914,9 @@ observe trace --keep -- /bin/true
 observe trace --import logs/trace --page-size 5000
 observe trace --page-size 4096
 observe trace --page-size 4096 -- /bin/true
+observe trace --import logs/trace --unwinder gdb
+observe trace --unwinder libdw
+observe trace --unwinder libdw -- /bin/true
 observe trace --no-such-flag -- /bin/true
 
 # observe capture

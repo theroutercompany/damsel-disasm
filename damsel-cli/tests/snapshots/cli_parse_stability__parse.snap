@@ -8211,6 +8211,7 @@ Cli {
             keep: None,
             import: None,
             page_size: None,
+            unwinder: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -8233,6 +8234,7 @@ Cli {
             keep: None,
             import: None,
             page_size: None,
+            unwinder: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -8256,6 +8258,7 @@ Cli {
             keep: None,
             import: None,
             page_size: None,
+            unwinder: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -8278,6 +8281,7 @@ Cli {
             keep: None,
             import: None,
             page_size: None,
+            unwinder: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -8299,6 +8303,7 @@ Cli {
             ),
             import: None,
             page_size: None,
+            unwinder: None,
             timeline: 200,
             program: [
                 "/bin/true",
@@ -8318,6 +8323,7 @@ Cli {
             keep: None,
             import: None,
             page_size: None,
+            unwinder: None,
             timeline: 0,
             program: [
                 "/bin/true",
@@ -8339,6 +8345,7 @@ Cli {
                 "logs/trace",
             ),
             page_size: None,
+            unwinder: None,
             timeline: 200,
             program: [],
         },
@@ -8360,6 +8367,7 @@ Cli {
                 "logs/trace",
             ),
             page_size: None,
+            unwinder: None,
             timeline: 5,
             program: [],
         },
@@ -8381,6 +8389,7 @@ Cli {
             page_size: Some(
                 "4096",
             ),
+            unwinder: None,
             timeline: 200,
             program: [],
         },
@@ -8402,6 +8411,7 @@ Cli {
             page_size: Some(
                 "16384",
             ),
+            unwinder: None,
             timeline: 200,
             program: [],
         },
@@ -8422,6 +8432,51 @@ Cli {
             ),
             page_size: Some(
                 "65536",
+            ),
+            unwinder: None,
+            timeline: 200,
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe trace --import logs/trace --unwinder libunwind
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Trace {
+            syscalls: [],
+            projects: [],
+            keep: None,
+            import: Some(
+                "logs/trace",
+            ),
+            page_size: None,
+            unwinder: Some(
+                "libunwind",
+            ),
+            timeline: 200,
+            program: [],
+        },
+    },
+}
+
+$ damsel-cli observe trace --import logs/trace --unwinder libdw
+Cli {
+    format: Text,
+    pretty: false,
+    command: Observe {
+        command: Trace {
+            syscalls: [],
+            projects: [],
+            keep: None,
+            import: Some(
+                "logs/trace",
+            ),
+            page_size: None,
+            unwinder: Some(
+                "libdw",
             ),
             timeline: 200,
             program: [],
@@ -8514,6 +8569,31 @@ ArgumentConflict, exit code 2
 error: the argument '--page-size <BYTES>' cannot be used with '[PROGRAM]...'
 
 Usage: damsel-cli observe trace --import <PATH> --page-size <BYTES> [-- <PROGRAM>...]
+
+For more information, try '--help'.
+
+$ damsel-cli observe trace --import logs/trace --unwinder gdb
+InvalidValue, exit code 2
+error: invalid value 'gdb' for '--unwinder <NAME>'
+  [possible values: libunwind, libdw]
+
+For more information, try '--help'.
+
+$ damsel-cli observe trace --unwinder libdw
+MissingRequiredArgument, exit code 2
+error: the following required arguments were not provided:
+  --import <PATH>
+  <PROGRAM>...
+
+Usage: damsel-cli observe trace --import <PATH> --unwinder <NAME> -- <PROGRAM>...
+
+For more information, try '--help'.
+
+$ damsel-cli observe trace --unwinder libdw -- /bin/true
+ArgumentConflict, exit code 2
+error: the argument '--unwinder <NAME>' cannot be used with '[PROGRAM]...'
+
+Usage: damsel-cli observe trace --import <PATH> --unwinder <NAME> [-- <PROGRAM>...]
 
 For more information, try '--help'.
 

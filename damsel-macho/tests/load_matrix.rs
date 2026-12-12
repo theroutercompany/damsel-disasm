@@ -1,4 +1,4 @@
-use damsel_core::Architecture;
+use damsel_core::{Architecture, LoadTable};
 use damsel_macho::{MachoError, load};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The tables a load skipped, in the order the loader named them.
+fn skipped(image: &damsel_core::BinaryImage) -> Vec<LoadTable> {
+    image
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.table)
+        .collect()
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -783,18 +792,19 @@ fn maps_unknown_build_version_platform_without_host_dependency() {
 }
 
 #[test]
-fn rejects_malformed_dysymtab_fixture_without_panicking() {
+fn skips_malformed_dysymtab_fixture_and_names_it() {
     let path = fixture("malformed-dysymtab-indirect");
     if !path.exists() {
         eprintln!("malformed-dysymtab-indirect fixture not present; skipping");
         return;
     }
-    let error = load(path).expect_err("expected malformed dyld fixture to fail");
-    assert!(matches!(error, MachoError::MalformedDyldPayload(_)));
+    let image = load(path).expect("a malformed indirect symbol table loads");
+    assert_eq!(skipped(&image), [LoadTable::IndirectSymbols]);
+    assert!(image.diagnostics()[0].message.contains("indirect symbol"));
 }
 
 #[test]
-fn rejects_malformed_stub_helper_fixture_without_panicking() {
+fn skips_malformed_stub_helper_fixture_and_names_it() {
     let Some(path) = optional_fixture(&[
         "malformed-stub-helper-size",
         "malformed-stub-reserved2",
@@ -805,12 +815,19 @@ fn rejects_malformed_stub_helper_fixture_without_panicking() {
         eprintln!("malformed stub-helper fixture not present; skipping");
         return;
     };
-    let error = load(path).expect_err("expected malformed stub-helper fixture to fail");
-    assert!(matches!(error, MachoError::MalformedDyldPayload(_)));
+    let image = load(path).expect("a malformed stub-helper fixture loads");
+    assert!(
+        !skipped(&image).is_empty()
+            && skipped(&image)
+                .iter()
+                .all(|table| matches!(table, LoadTable::StubHelpers | LoadTable::IndirectSymbols)),
+        "{:?}",
+        image.diagnostics()
+    );
 }
 
 #[test]
-fn rejects_malformed_chained_starts_without_panicking() {
+fn skips_malformed_chained_starts_and_names_them() {
     let path = fixture("arm64-symbolized");
     let mut bytes = fs::read(&path).expect("read fixture");
     let Some((fixups_offset, fixups_size)) = find_chained_fixups_command(&bytes) else {
@@ -828,18 +845,18 @@ fn rejects_malformed_chained_starts_without_panicking() {
         bad_starts_offset
     ));
     let malformed = write_temp_fixture(&bytes);
-    let error = load(&malformed).expect_err("expected malformed chained starts to fail");
+    let image = load(&malformed).expect("malformed chained starts load");
     let _ = fs::remove_file(malformed);
-    match error {
-        MachoError::MalformedDyldPayload(message) => {
-            assert!(message.contains("chained starts offset"));
-        }
-        other => panic!("unexpected error kind: {other}"),
-    }
+    assert_eq!(skipped(&image), [LoadTable::ChainedFixups]);
+    assert!(
+        image.diagnostics()[0]
+            .message
+            .contains("chained starts offset")
+    );
 }
 
 #[test]
-fn rejects_malformed_chained_import_table_without_panicking() {
+fn skips_malformed_chained_import_table_and_names_it() {
     let path = fixture("arm64-symbolized");
     let mut bytes = fs::read(&path).expect("read fixture");
     let Some((fixups_offset, fixups_size)) = find_chained_fixups_command(&bytes) else {
@@ -862,18 +879,14 @@ fn rejects_malformed_chained_import_table_without_panicking() {
         1
     ));
     let malformed = write_temp_fixture(&bytes);
-    let error = load(&malformed).expect_err("expected malformed chained imports to fail");
+    let image = load(&malformed).expect("a malformed chained import table loads");
     let _ = fs::remove_file(malformed);
-    match error {
-        MachoError::MalformedDyldPayload(message) => {
-            assert!(message.contains("chained imports"));
-        }
-        other => panic!("unexpected error kind: {other}"),
-    }
+    assert_eq!(skipped(&image), [LoadTable::ChainedFixups]);
+    assert!(image.diagnostics()[0].message.contains("chained imports"));
 }
 
 #[test]
-fn rejects_malformed_stub_helper_opcode_without_panicking() {
+fn skips_malformed_stub_helper_opcode_and_names_it() {
     let path = fixture("import-lazy");
     if !path.exists() {
         eprintln!("import-lazy fixture not present; skipping");
@@ -897,18 +910,14 @@ fn rejects_malformed_stub_helper_opcode_without_panicking() {
     };
     helper_slice.fill(0);
     let malformed = write_temp_fixture(&bytes);
-    let error = load(&malformed).expect_err("expected malformed helper opcode to fail");
+    let image = load(&malformed).expect("a malformed helper opcode loads");
     let _ = fs::remove_file(malformed);
-    match error {
-        MachoError::MalformedDyldPayload(message) => {
-            assert!(message.contains("__stub_helper"));
-        }
-        other => panic!("unexpected error kind: {other}"),
-    }
+    assert_eq!(skipped(&image), [LoadTable::StubHelpers]);
+    assert!(image.diagnostics()[0].message.contains("__stub_helper"));
 }
 
 #[test]
-fn rejects_malformed_export_trie_without_panicking() {
+fn skips_malformed_export_trie_and_names_it() {
     let path = fixture("arm64-symbolized");
     let mut bytes = fs::read(&path).expect("read fixture");
     if !corrupt_export_offsets(&mut bytes) {
@@ -916,18 +925,14 @@ fn rejects_malformed_export_trie_without_panicking() {
         return;
     }
     let malformed = write_temp_fixture(&bytes);
-    let error = load(&malformed).expect_err("expected malformed export trie to fail");
+    let image = load(&malformed).expect("a malformed export trie loads");
     let _ = fs::remove_file(malformed);
-    match error {
-        MachoError::MalformedDyldPayload(message) => {
-            assert!(message.contains("export trie"));
-        }
-        other => panic!("unexpected error kind: {other}"),
-    }
+    assert_eq!(skipped(&image), [LoadTable::ExportTrie]);
+    assert!(image.diagnostics()[0].message.contains("export trie"));
 }
 
 #[test]
-fn rejects_malformed_bind_offsets_without_leaking_raw_parse_errors() {
+fn skips_malformed_bind_offsets_without_leaking_raw_parse_errors() {
     let path = fixture("import-lazy");
     if !path.exists() {
         eprintln!("import-lazy fixture not present; skipping");
@@ -939,12 +944,14 @@ fn rejects_malformed_bind_offsets_without_leaking_raw_parse_errors() {
         return;
     }
     let malformed = write_temp_fixture(&bytes);
-    let error = load(&malformed).expect_err("expected malformed bind offsets to fail");
+    let image = load(&malformed).expect("malformed bind offsets load");
     let _ = fs::remove_file(malformed);
-    match error {
-        MachoError::MalformedDyldPayload(message) => {
-            assert!(message.contains("bind range is outside the file"), "{message}");
-        }
-        other => panic!("unexpected error kind: {other}"),
-    }
+    assert!(
+        skipped(&image).contains(&LoadTable::Bind),
+        "{:?}",
+        image.diagnostics()
+    );
+    assert!(image.diagnostics().iter().all(|diagnostic| {
+        diagnostic.message.contains("outside the file") && !diagnostic.message.contains("object")
+    }));
 }

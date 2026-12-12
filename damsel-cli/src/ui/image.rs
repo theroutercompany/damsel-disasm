@@ -602,11 +602,11 @@ pub(super) fn check_uploaded_elf_header(prefix: &[u8]) -> Result<(), CliRunError
 }
 
 /// A part of an ELF image that the image routes treat as a section.
-struct Region<'a> {
-    name: Cow<'a, str>,
-    address: u64,
-    size: u64,
-    executable: bool,
+pub(super) struct Region<'a> {
+    pub(super) name: Cow<'a, str>,
+    pub(super) address: u64,
+    pub(super) size: u64,
+    pub(super) executable: bool,
 }
 
 impl Region<'_> {
@@ -632,7 +632,7 @@ fn is_tls_no_bits(name: &str) -> bool {
 /// listed. An image with no section headers gets one entry per `PT_LOAD`
 /// segment, named `load@0x<address>`, so that its code can still be
 /// listed. Where two entries hold an address, the first one answers.
-fn elf_regions(image: &ElfImage) -> Vec<Region<'_>> {
+pub(super) fn elf_regions(image: &ElfImage) -> Vec<Region<'_>> {
     let sections: Vec<Region<'_>> = image
         .sections
         .iter()
@@ -780,7 +780,7 @@ fn elf_symbol_size(image: &ElfImage, start: u64) -> u64 {
 /// file itself ends before them, and none where no segment maps the
 /// address. In an object file the sections the loader lays out map the
 /// addresses, and the bytes have the relocations it applies written in.
-fn elf_bytes(image: &ElfImage, address: u64, length: usize) -> &[u8] {
+pub(super) fn elf_bytes(image: &ElfImage, address: u64, length: usize) -> &[u8] {
     image.bytes_from_vaddr(address, length)
 }
 

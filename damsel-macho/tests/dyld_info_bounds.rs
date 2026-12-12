@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use damsel_core::LoadTable;
 use damsel_macho::load_bytes;
 
 const LC_DYLD_INFO: u32 = 0x22;
@@ -75,8 +76,12 @@ fn field(command: usize, index: usize) -> usize {
 
 #[derive(Debug)]
 enum Outcome {
-    /// The load returned. `Err` holds the error text.
+    /// The load returned. `Err` holds the error text. `Ok` holds the
+    /// number of imports of an image that has no load diagnostic.
     Returned(Result<usize, String>, Duration),
+    /// The load returned an image with load diagnostics: the tables that
+    /// were skipped, with the reason of each, and the number of imports.
+    Skipped(Vec<(LoadTable, String)>, usize, Duration),
     /// The load panicked.
     Panicked,
     /// The load did not return within the guard.
@@ -90,12 +95,23 @@ fn load_guarded(bytes: Vec<u8>) -> Outcome {
     let started = Instant::now();
     std::thread::spawn(move || {
         let result = load_bytes(None, bytes)
-            .map(|image| image.imports().len())
+            .map(|image| {
+                let diagnostics = image
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| (diagnostic.table, diagnostic.message.clone()))
+                    .collect::<Vec<_>>();
+                (image.imports().len(), diagnostics)
+            })
             .map_err(|error| error.to_string());
         let _ = sender.send(result);
     });
     match receiver.recv_timeout(GUARD) {
-        Ok(result) => Outcome::Returned(result, started.elapsed()),
+        Ok(Ok((count, diagnostics))) if diagnostics.is_empty() => {
+            Outcome::Returned(Ok(count), started.elapsed())
+        }
+        Ok(Ok((count, diagnostics))) => Outcome::Skipped(diagnostics, count, started.elapsed()),
+        Ok(Err(message)) => Outcome::Returned(Err(message), started.elapsed()),
         Err(mpsc::RecvTimeoutError::Disconnected) => Outcome::Panicked,
         Err(mpsc::RecvTimeoutError::Timeout) => Outcome::TimedOut,
     }
@@ -114,21 +130,25 @@ fn fixture_loads_before_any_change() {
 }
 
 #[test]
-fn bind_range_past_the_end_of_the_file_is_reported() {
+fn bind_range_past_the_end_of_the_file_is_skipped_and_named() {
     let mut bytes = read_fixture("lazy-got-sample");
     let command = dyld_info_command(&bytes).expect("dyld info command");
     put_u32(&mut bytes, field(command, 3), 4096);
     match load_guarded(bytes) {
-        Outcome::Returned(Err(message), _) => {
-            assert!(message.contains("LC_DYLD_INFO"), "{message}");
-            assert!(message.contains("bind range"), "{message}");
+        Outcome::Skipped(diagnostics, _, _) => {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(diagnostics[0].0, LoadTable::Bind);
+            assert!(
+                diagnostics[0].1.contains("outside the file"),
+                "{diagnostics:?}"
+            );
         }
-        other => panic!("a bind range past the end of the file must be an error: {other:?}"),
+        other => panic!("a bind range past the end of the file must be skipped: {other:?}"),
     }
 }
 
 #[test]
-fn a_range_whose_end_overflows_is_reported_for_bind_lazy_bind_and_export() {
+fn a_range_whose_end_overflows_is_skipped_and_named_for_bind_lazy_bind_and_export() {
     // The rebase and weak bind ranges are not read by anything, so a bad
     // one does not stop the load; see the next test.
     for (name, index) in RANGES {
@@ -144,15 +164,19 @@ fn a_range_whose_end_overflows_is_reported_for_bind_lazy_bind_and_export() {
             let command = dyld_info_command(&bytes).expect("dyld info command");
             put_u32(&mut bytes, field(command, index), offset);
             put_u32(&mut bytes, field(command, index + 1), size);
+            let table = match name {
+                "bind" => LoadTable::Bind,
+                "lazy bind" => LoadTable::LazyBind,
+                _ => LoadTable::ExportTrie,
+            };
             match load_guarded(bytes) {
-                Outcome::Returned(Err(message), _) => {
-                    assert!(message.contains("LC_DYLD_INFO"), "{name}: {message}");
+                Outcome::Skipped(diagnostics, _, _) => {
                     assert!(
-                        message.contains(&format!("{name} range")),
-                        "{name}: {message}"
+                        diagnostics.iter().any(|(skipped, _)| *skipped == table),
+                        "{name}: {diagnostics:?}"
                     );
                 }
-                other => panic!("{name} range {offset:#x}+{size:#x}: expected an error: {other:?}"),
+                other => panic!("{name} range {offset:#x}+{size:#x}: expected a skip: {other:?}"),
             }
         }
     }
@@ -186,6 +210,9 @@ fn summary(bytes: Vec<u8>) -> String {
     match load_guarded(bytes) {
         Outcome::Returned(Ok(count), _) => format!("ok, {count} imports"),
         Outcome::Returned(Err(message), _) => format!("error: {message}"),
+        Outcome::Skipped(diagnostics, count, _) => {
+            format!("skipped {diagnostics:?}, {count} imports")
+        }
         other => format!("{other:?}"),
     }
 }
@@ -255,6 +282,18 @@ fn imports_of(bytes: Vec<u8>) -> Result<Vec<(String, String, Option<u64>)>, Stri
     receiver.recv_timeout(GUARD).expect("the load returns")
 }
 
+/// Loads `bytes`, which must load, and returns the messages of its load
+/// diagnostics.
+fn diagnostics_of(bytes: Vec<u8>) -> Vec<String> {
+    match load_guarded(bytes) {
+        Outcome::Skipped(diagnostics, _, _) => diagnostics
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect(),
+        other => panic!("expected a load with diagnostics: {other:?}"),
+    }
+}
+
 #[test]
 fn threaded_binds_list_their_names_and_claim_no_slot() {
     // The first operand byte of the table size (0x90) is also the opcode
@@ -278,23 +317,23 @@ fn threaded_binds_list_their_names_and_claim_no_slot() {
 }
 
 #[test]
-fn a_threaded_table_size_over_the_cap_is_an_error() {
+fn a_threaded_table_size_over_the_cap_is_skipped_and_named() {
     let mut stream = vec![0xd0];
     stream.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]); // 2^35
-    let error = imports_of(with_stream(&stream)).expect_err("too large a table");
-    assert!(error.contains("bind stream"), "{error}");
+    let messages = diagnostics_of(with_stream(&stream));
+    assert!(messages[0].contains("bind stream"), "{messages:?}");
 }
 
 #[test]
 fn a_library_ordinal_keeps_its_full_value() {
-    // 256 is not library 0, and a library the file does not have is an
-    // error.
+    // 256 is not library 0, and a library the file does not have skips
+    // the stream.
     for ordinal in [&[0x80, 0x02][..], &[0x81, 0x02][..], &[0x05][..]] {
         let mut stream = vec![0x20];
         stream.extend_from_slice(ordinal);
         stream.extend_from_slice(&[0x40, b'_', b'a', 0, 0x72, 0x00, 0x90]);
-        let error = imports_of(with_stream(&stream)).expect_err("no such library");
-        assert!(error.contains("library"), "{error}");
+        let messages = diagnostics_of(with_stream(&stream));
+        assert!(messages[0].contains("library"), "{messages:?}");
     }
 }
 
@@ -332,13 +371,12 @@ fn special_library_ordinals_name_what_they_stand_for() {
 }
 
 #[test]
-fn a_bind_slot_outside_its_segment_is_an_error() {
+fn a_bind_slot_outside_its_segment_is_skipped_and_named() {
     // Segment 2 is a few pages. A slot at 1 GiB is outside it.
-    let error = imports_of(with_stream(&[
+    let messages = diagnostics_of(with_stream(&[
         0x11, 0x40, b'_', b'a', 0, 0x72, 0x80, 0x80, 0x80, 0x80, 0x04, 0x90,
-    ]))
-    .expect_err("slot outside the segment");
-    assert!(error.contains("segment"), "{error}");
+    ]));
+    assert!(messages[0].contains("segment"), "{messages:?}");
 }
 
 /// The bind stream of `lazy-got-sample`, replaced by one that sets a
@@ -377,14 +415,15 @@ fn with_repeating_bind(count: u64) -> Vec<u8> {
 }
 
 #[test]
-fn a_short_stream_that_describes_a_huge_number_of_binds_returns_an_error() {
-    // The work is bounded by what the stream describes, so the result is
-    // an error and not millions of imports.
+fn a_short_stream_that_describes_a_huge_number_of_binds_is_skipped_and_named() {
+    // The work is bounded by what the stream describes, so the stream is
+    // skipped and the image does not hold millions of imports.
     match load_guarded(with_repeating_bind(2_000_000)) {
-        Outcome::Returned(Err(message), _) => {
-            assert!(message.contains("bind"), "{message}");
+        Outcome::Skipped(diagnostics, count, _) => {
+            assert!(diagnostics[0].1.contains("bind"), "{diagnostics:?}");
+            assert!(count < 1000, "{count} imports");
         }
-        other => panic!("an over-describing bind stream must be an error: {other:?}"),
+        other => panic!("an over-describing bind stream must be skipped: {other:?}"),
     }
 }
 
@@ -515,6 +554,10 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
                 slowest = slowest.max(elapsed);
                 errors += result.is_err() as usize;
             }
+            Outcome::Skipped(_, _, elapsed) => {
+                slowest = slowest.max(elapsed);
+                errors += 1;
+            }
             other => {
                 failures.push(format!("round {round}, {name}, {description}: {other:?}"));
                 if matches!(other, Outcome::TimedOut) {
@@ -523,7 +566,9 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
             }
         }
     }
-    eprintln!("slowest load {slowest:?}, {errors} of {mutations} mutations were errors");
+    eprintln!(
+        "slowest load {slowest:?}, {errors} of {mutations} mutations were errors or skipped tables"
+    );
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
@@ -532,22 +577,22 @@ fn seeded_mutations_of_the_dyld_info_and_the_bind_streams_always_return() {
     );
     assert!(
         errors > 0,
-        "no mutation produced an error: the mutations do nothing"
+        "no mutation produced an error or a skipped table: the mutations do nothing"
     );
 }
 
 #[test]
-fn a_bind_stream_that_starts_at_the_top_of_the_file_returns() {
+fn a_bind_stream_that_starts_at_the_top_of_the_file_is_skipped() {
     // The stream is then the Mach-O header read as opcodes, which describe
     // tens of millions of binds.
     let mut bytes = read_fixture("lazy-got-sample");
     let command = dyld_info_command(&bytes).expect("dyld info command");
     put_u32(&mut bytes, field(command, 2), 0);
     match load_guarded(bytes) {
-        Outcome::Returned(Err(message), elapsed) => {
-            assert!(message.contains("bind"), "{message}");
+        Outcome::Skipped(diagnostics, _, elapsed) => {
+            assert!(diagnostics[0].1.contains("bind"), "{diagnostics:?}");
             assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         }
-        other => panic!("a stream that over-describes must be an error: {other:?}"),
+        other => panic!("a stream that over-describes must be skipped: {other:?}"),
     }
 }
