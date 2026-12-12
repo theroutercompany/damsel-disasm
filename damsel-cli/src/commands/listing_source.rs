@@ -78,6 +78,27 @@ fn busy_error(reason: nav::NotReady) -> CliRunError {
     }
 }
 
+/// The index `mode` asks for: none for `off`, and for `auto` also where
+/// the index cannot be opened or built (any error, locked or not, leaves
+/// the facts as the source); for `require` a failure is an error. A missing
+/// or stale index is built first, and another process that holds it is
+/// waited for no longer than [`INDEX_WAIT`].
+pub(crate) fn open_index(store: &StoreHandle, mode: IndexMode) -> Result<Option<Nav>, CliRunError> {
+    Ok(match mode {
+        IndexMode::Off => None,
+        IndexMode::Auto => match super::demangle::open_index_within(store, INDEX_WAIT) {
+            Ok(Ok(index)) => Some(index),
+            Ok(Err(_)) | Err(_) => None,
+        },
+        IndexMode::Require => {
+            match super::demangle::open_index_within(store, INDEX_WAIT).map_err(map_store_error)? {
+                Ok(index) => Some(index),
+                Err(reason) => return Err(busy_error(reason)),
+            }
+        }
+    })
+}
+
 /// A page of rows and the number of all matching rows.
 pub(crate) struct Page<T> {
     pub(crate) rows: Vec<T>,
@@ -96,22 +117,7 @@ impl<'a> ListingSource<'a> {
     /// stale index is built first (`nav::open`); in `auto` an index that
     /// cannot be opened or built leaves the facts as the source.
     pub(crate) fn open(store: &'a StoreHandle, mode: IndexMode) -> Result<Self, CliRunError> {
-        let index = match mode {
-            IndexMode::Off => None,
-            // Any error, locked or not, leaves the facts as the source.
-            IndexMode::Auto => match super::demangle::open_index_within(store, INDEX_WAIT) {
-                Ok(Ok(index)) => Some(index),
-                Ok(Err(_)) | Err(_) => None,
-            },
-            IndexMode::Require => {
-                match super::demangle::open_index_within(store, INDEX_WAIT)
-                    .map_err(map_store_error)?
-                {
-                    Ok(index) => Some(index),
-                    Err(reason) => return Err(busy_error(reason)),
-                }
-            }
-        };
+        let index = open_index(store, mode)?;
         Ok(Self { store, index, mode })
     }
 

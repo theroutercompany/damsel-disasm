@@ -5,11 +5,11 @@
 //! decoder does not know something, the output says nothing about it.
 
 use super::common::{CliRunError, map_store_error, project_json};
-use super::disasm::project::{
-    FunctionNames, Target, apply_names, check_code, load_target, open, place_error,
-};
+use super::disasm::project::{FunctionNames, Target, apply_names, check_code, load_target};
 use super::disasm::{DisasmFlagArgs, execute_disassembly};
 use super::hexdump::hex_string;
+use super::listing_source::{IndexMode, open_index};
+use super::resolve::{open, resolve_error};
 use crate::output::{self, line_safe};
 use clap::Args;
 use damsel_core::{
@@ -485,15 +485,39 @@ fn recordings(
     })
 }
 
+/// The resolver on the source `mode` picks, as the listings pick theirs:
+/// the navigation index, built first when it is missing or stale (`auto`
+/// reads the facts where that fails, `require` reports the failure), or the
+/// facts alone (`off`).
+fn open_resolver(store: &StoreHandle, mode: IndexMode) -> Result<Resolver<'_>, CliRunError> {
+    // The resolver opens the index for itself; this call makes it ready and
+    // applies the wait and the failure rule of the mode.
+    let ready = open_index(store, mode)?;
+    if ready.is_none() {
+        return Resolver::open_on_facts(store).map_err(map_store_error);
+    }
+    drop(ready);
+    let resolver = Resolver::open(store).map_err(map_store_error)?;
+    if mode == IndexMode::Require && resolver.index().is_none() {
+        return Err(CliRunError {
+            code: "store_error",
+            message: "the navigation index could not be read".to_string(),
+            details: None,
+        });
+    }
+    Ok(resolver)
+}
+
 pub(crate) fn handle_explain(
     args: ExplainArgs,
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
+    let mode = IndexMode::from_env()?;
     let (project_dir, store) = open(&args.project)?;
-    let resolver = Resolver::open(&store).map_err(map_store_error)?;
+    let resolver = open_resolver(&store, mode)?;
     let resolved = resolver
         .resolve(&args.place, NameSpace::All)
-        .map_err(|error| place_error(error, false))?;
+        .map_err(|error| resolve_error(error, false))?;
     let Some(address) = resolved.address else {
         return Err(CliRunError::invalid_args(
             "an import has no address; `damsel resolve` describes it",

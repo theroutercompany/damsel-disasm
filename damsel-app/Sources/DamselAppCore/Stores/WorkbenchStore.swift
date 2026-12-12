@@ -41,6 +41,7 @@ public final class WorkbenchStore: ObservableObject {
             scheduleFollowSelection()
             scheduleCallsSync()
             scheduleFunctionSummarySync()
+            scheduleDataInspectorSync()
         }
     }
     @Published public private(set) var pseudocode: PseudocodeResponse?
@@ -156,6 +157,7 @@ public final class WorkbenchStore: ObservableObject {
                 scheduleFollowSelection()
                 scheduleCallsSync()
                 scheduleFunctionSummarySync()
+                scheduleDataInspectorSync()
             }
         }
     }
@@ -274,6 +276,12 @@ public final class WorkbenchStore: ObservableObject {
     /// What the Function section of the inspector shows (issue 518): the
     /// summary of the function that holds the selected instruction.
     @Published public private(set) var functionSummary = ProjectFunctionSummaryState()
+    /// What the Data section of the inspector shows (issue 543): the bytes
+    /// at the selected address.
+    @Published public private(set) var dataInspector = DataInspectorState()
+    /// The byte order of the Data section. It stays while the selection
+    /// moves and while another binary opens.
+    @Published public var dataEndianness: DataEndianness = .little
     /// The renames and the comments of the open project, by the start
     /// address of their function (MAC-F14). They are read with the
     /// project and again after each edit.
@@ -375,6 +383,20 @@ public final class WorkbenchStore: ObservableObject {
     /// itself.
     var functionSummarySyncDelay: @MainActor @Sendable () async -> Void = {
         _ = try? await Task.sleep(nanoseconds: FunctionSummaryList.syncDelayNanoseconds)
+    }
+    /// True while the Data section shows in the inspector. Nothing is asked
+    /// for the section while it does not.
+    public private(set) var dataInspectorVisible = false
+    /// Counts the requests for the bytes of the Data section, and the
+    /// images that were shown. An answer for an older count is dropped.
+    private var dataInspectorRequestID = 0
+    /// The check of the Data section against the selection, after the
+    /// newest change of the selection.
+    private(set) var dataInspectorSyncTask: Task<Void, Never>?
+    /// Waits for the selection to rest before the scheduled check of the
+    /// Data section. A test puts a wait in its place that it ends itself.
+    var dataInspectorSyncDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: DataInspector.syncDelayNanoseconds)
     }
     /// Counts the project opens. A newer open ends an older one that
     /// still waits for its server.
@@ -4644,6 +4666,8 @@ public final class WorkbenchStore: ObservableObject {
         resetImports()
         // So does the summary of the function.
         resetFunctionSummary()
+        // So do the bytes of the Data section.
+        resetDataInspector()
         // So does the search.
         resetProjectSearch()
         targetKind = .section
@@ -6181,6 +6205,155 @@ extension WorkbenchStore {
         importsTask = nil
         importsRequestID += 1
         importsState = ImportsState()
+    }
+}
+
+// MARK: - Data section (issue 543)
+
+@MainActor
+extension WorkbenchStore {
+    /// Starts the check of the section against the selection, after a
+    /// short wait. A newer call ends a check that still waits, so a burst
+    /// of changes asks once. A check that loads is not ended: it runs on,
+    /// and an answer for an address that the selection has left is
+    /// dropped. Nothing runs while the section is not shown.
+    fileprivate func scheduleDataInspectorSync() {
+        guard dataInspectorVisible else {
+            return
+        }
+        dataInspectorSyncTask?.cancel()
+        let delay = dataInspectorSyncDelay
+        dataInspectorSyncTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            let check = Task { @MainActor in
+                await self.syncDataInspector()
+            }
+            await check.value
+        }
+    }
+
+    /// The Data section tells the store when it shows and when it goes. A
+    /// section that goes ends the check that waits and empties the state.
+    public func setDataInspectorVisible(_ visible: Bool) {
+        guard visible != dataInspectorVisible else {
+            return
+        }
+        dataInspectorVisible = visible
+        if visible {
+            scheduleDataInspectorSync()
+        } else {
+            dataInspectorSyncTask?.cancel()
+            dataInspectorSyncTask = nil
+            resetDataInspector()
+        }
+    }
+
+    /// Makes the section belong to the selected address. Another address
+    /// empties it and asks for the bytes there. The same address is asked
+    /// for once: a refusal stays until Try Again. Nothing is asked
+    /// without a shown section, an image or a selection.
+    public func syncDataInspector() async {
+        guard dataInspectorVisible,
+              loadedImage != nil,
+              let address = selectedInstructionAddress
+        else {
+            if dataInspector != DataInspectorState() {
+                resetDataInspector()
+            }
+            return
+        }
+        guard dataInspector.address != address || dataInspector.load == .idle else {
+            return
+        }
+        await loadDataInspector(at: address)
+    }
+
+    /// Asks again for the bytes of the section after a refusal.
+    public func retryDataInspector() async {
+        guard dataInspectorVisible, let address = dataInspector.address else {
+            return
+        }
+        await loadDataInspector(at: address)
+    }
+
+    /// The 64-bit value of the section as an address, in the byte order
+    /// that is chosen. Nil until the bytes are there.
+    public var dataPointer: DataPointer? {
+        guard dataInspector.load == .loaded else {
+            return nil
+        }
+        return DataInspector.pointer(
+            in: dataInspector.bytes,
+            endianness: dataEndianness,
+            sections: loadedImage?.sections ?? []
+        )
+    }
+
+    /// Jumps to the pointer of the section on the jump path, so Back
+    /// returns. Nothing happens when no section of the image holds it.
+    public func jumpToDataPointer() async {
+        guard let pointer = dataPointer, pointer.section != nil else {
+            return
+        }
+        await jump(to: pointer.value)
+    }
+
+    /// True while an answer of `requestID` for `address` of the image
+    /// `imageID` still belongs to the section.
+    private func dataInspectorAnswerIsCurrent(requestID: Int, image imageID: String, address: UInt64) -> Bool {
+        dataInspectorRequestID == requestID
+            && loadedImage?.imageId == imageID
+            && dataInspector.address == address
+    }
+
+    /// Asks the server for the bytes at `address`. An answer that arrives
+    /// after a newer request, or after another address or image was
+    /// shown, is dropped. A refusal shows the message of the server in
+    /// the section.
+    private func loadDataInspector(at address: UInt64) async {
+        guard let imageID = loadedImage?.imageId else {
+            return
+        }
+        dataInspectorRequestID += 1
+        let requestID = dataInspectorRequestID
+        var fresh = DataInspectorState()
+        fresh.address = address
+        fresh.load = .loading
+        dataInspector = fresh
+        guard let client else {
+            dataInspector.load = .failed(DataInspector.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.hex(
+                imageId: imageID,
+                address: "0x" + String(address, radix: 16),
+                length: DataInspector.requestLength
+            )
+            guard dataInspectorAnswerIsCurrent(requestID: requestID, image: imageID, address: address) else {
+                return
+            }
+            dataInspector.bytes = DataInspector.bytes(of: answer)
+            dataInspector.load = .loaded
+        } catch {
+            guard dataInspectorAnswerIsCurrent(requestID: requestID, image: imageID, address: address) else {
+                return
+            }
+            dataInspector.load = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Empties the section for another address, image or no selection. An
+    /// answer that is still on its way is dropped.
+    fileprivate func resetDataInspector() {
+        dataInspectorRequestID += 1
+        dataInspector = DataInspectorState()
     }
 }
 
