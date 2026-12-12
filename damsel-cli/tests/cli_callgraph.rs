@@ -1690,7 +1690,7 @@ fn a_held_index_is_a_store_error_unless_off() {
 /// the index like every reader's: a missing index is built, and a held one
 /// is a `store_error`.
 #[test]
-fn summary_markdown_builds_the_index_and_does_not_look_at_the_mode() {
+fn summary_builds_the_index_and_reads_the_facts_only_when_off() {
     let project = loops();
     project.remove_index();
     let markdown = project.text(
@@ -1701,16 +1701,11 @@ fn summary_markdown_builds_the_index_and_does_not_look_at_the_mode() {
     assert!(!markdown.ok().is_empty(), "{markdown:?}");
     assert!(project.dir.join("nav.db").exists(), "the index was built");
 
-    let bogus = project.text(
-        Mode::Bogus,
-        "summary",
-        &["--function", "_leaf", "--markdown"],
-    );
-    assert_eq!(bogus, markdown);
-
-    // The listing of callers does look at the mode.
-    let plain = project.json(Mode::Bogus, "summary", &["--function", "_leaf"]);
-    assert_eq!(plain.error()["code"], "invalid_args", "{plain:?}");
+    // An unknown mode is an error for every form of the summary.
+    for args in [&["--function", "_leaf", "--markdown"][..], &["--function", "_leaf"][..]] {
+        let bogus = project.json(Mode::Bogus, "summary", args);
+        assert_eq!(bogus.error()["code"], "invalid_args", "{bogus:?}");
+    }
 
     // A held index is an error, not a read of the facts.
     let _held = hold_index(&project.dir);
@@ -1720,4 +1715,9 @@ fn summary_markdown_builds_the_index_and_does_not_look_at_the_mode() {
         &["--function", "_leaf", "--markdown"],
     );
     assert_eq!(held.error()["code"], "store_error", "{held:?}");
+
+    // `off` is the explicit way to read the facts: the held index is not
+    // touched and the answer is the same.
+    let off = project.text(Mode::Off, "summary", &["--function", "_leaf", "--markdown"]);
+    assert_eq!(off, markdown);
 }
