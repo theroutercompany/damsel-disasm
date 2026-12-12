@@ -33,6 +33,30 @@ Fixture inventory (checked in under `fixtures/bin`):
   uses classic bind opcodes, the second chained fixups.
 - `bundle-loader-plugin`: arm64 bundle linked with `-bundle_loader`, so its
   undefined symbol carries ordinal 0xff (`EXECUTABLE_ORDINAL`).
+- `dual-slot-lookup`, `dual-slot-plugin`: arm64 images with classic bind
+  opcodes in which each imported symbol has two bind slots (a call and its
+  address stored in data). `dual-slot-lookup` is linked with
+  `-undefined dynamic_lookup` (ordinal 0xfe); `dual-slot-plugin` is a
+  bundle linked with `-bundle_loader` (ordinal 0xff for the host symbols,
+  0xfe for `dyld_stub_binder`).
+- `dual-slot-flat`: the `dual-slot-lookup` source linked with
+  `-flat_namespace -undefined suppress`: a flat-namespace image (no
+  `MH_TWOLEVEL`), so its symbols carry no library ordinal.
+- `chained-many-libs`: arm64 executable with chained fixups linked against
+  200 dylibs (`-undefined dynamic_lookup`), importing from libraries 1,
+  130 and 200 and one symbol by flat lookup: the library ordinals of its
+  chained imports pass 127.
+- `classic-many-libs`: arm64 executable with classic bind opcodes linked
+  against 254 dylibs (`-undefined dynamic_lookup`): `_ml_f254` is bound
+  from library 254 and `_ml_missing` by dynamic lookup, and both carry
+  ordinal 0xfe in the symbol table, so the byte alone is ambiguous.
+- `chained-many-libs-254`: the same source and 254 dylibs linked with
+  `-fixup_chains`, so there are no bind opcodes. ld64.lld writes the chained
+  ordinal -2 (flat lookup) for both `_ml_missing` and `_ml_f254` (254
+  truncated to 8 bits); the symbol table carries 0xfe for both.
+- `classic-many-libs-fold`: arm64 executable with classic bind opcodes linked
+  against the same 254 dylibs: `_ml_F7` is looked up dynamically (0xfe) and
+  `_ml_f7` is bound from library 7. The names differ only in case.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -55,6 +79,19 @@ Sources:
   the plugin `-bundle -bundle_loader <host> -fixup_chains`, where `<host>`
   is `bundle-host.c` linked with `-undefined dynamic_lookup
   -export_dynamic -no_fixup_chains -e _main` (not checked in).
+  `src/dual-slot-lookup.c`, `src/dual-slot-host.c` and
+  `src/dual-slot-plugin.c` build the two dual-slot fixtures the same way:
+  `-undefined dynamic_lookup -no_fixup_chains -e _main`, and for the
+  plugin `-bundle -bundle_loader <host> -undefined dynamic_lookup
+  -no_fixup_chains`, where `<host>` is `dual-slot-host.c` linked like the
+  executable with `-export_dynamic` (not checked in).
+  `src/many-libs.c` and `src/many-libs-lib.c` build `chained-many-libs`:
+  200 dylibs `libmlN.dylib` (`-dylib -install_name @rpath/libmlN.dylib`,
+  compiled with `-DNAME=ml_fN`, not checked in), then `-fixup_chains
+  -undefined dynamic_lookup -e _main` against them. `src/many-libs-254.c`
+  builds `classic-many-libs` against all 254 dylibs with
+  `-no_fixup_chains`, and `chained-many-libs-254` with `-fixup_chains`.
+  `src/many-libs-fold.c` builds `classic-many-libs-fold` the same way.
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
