@@ -5,6 +5,7 @@ This project is still private. Public release notes are not published yet.
 GitHub prerelease conventions:
 - `nightly` is a mutable private prerelease lane used for continuous internal validation.
 - `beta` releases are semver-tagged private prereleases such as `v0.1.0-beta.1`.
+- stable releases are tagged `vX.Y.Z`; the `## [X.Y.Z]` section below is their release notes.
 - This changelog tracks user-visible changes that should survive beyond a single nightly.
 
 ## [Unreleased]
