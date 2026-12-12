@@ -570,7 +570,7 @@ fn refresh_replaces_an_orphan_index_with_its_side_files() {
 
 /// The size SQLite gives its shared-memory file: one page of 32 KiB, here
 /// with nothing in it.
-const SHM_PAGE: [u8; 32768] = [0; 32768];
+static SHM_PAGE: [u8; 32768] = [0; 32768];
 
 /// An index file that a build created and never wrote to holds nothing.
 /// Beside it only side files without data of their own are taken: the
@@ -726,7 +726,9 @@ fn refresh_beside_a_real_store_deletes_a_damaged_index() {
         std::fs::read(project_of(&target).join("project.db")).unwrap()
     };
     let garbage = [0xAAu8; 8192];
-    let damaged: [(&str, &[u8], Option<&[u8]>); 4] = [
+    // What the file holds, and the log beside it, if any.
+    type Damaged<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
+    let damaged: [Damaged; 4] = [
         ("a few other bytes", b"index", None),
         ("two pages of other bytes", &garbage, None),
         ("another database", &store_bytes, None),
