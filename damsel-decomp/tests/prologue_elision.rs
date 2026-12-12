@@ -558,3 +558,172 @@ fn m3_indexed_read_through_a_copy_of_sp_is_not_folded() {
     not_folded(&rendered, &[0x1004, 0x1010]);
     assert_coverage(&rendered);
 }
+
+// ---------------------------------------------------------------------------
+// Delta review (N1, N2, N3): operands the lifter keeps as opaque text
+// ---------------------------------------------------------------------------
+
+/// The x86 lifter keeps the memory operand of `cmp`, `add`, `call [mem]`
+/// and the like as text (`[sp, #0x10]`), which names the stack or frame
+/// pointer without the pass seeing it. A function with such a line folds
+/// nothing, and the line stays in the body.
+fn assert_opaque_stack_operand_keeps_everything(rendered: &Rendered, needle: &str) {
+    assert_eq!(
+        elided_addresses(&rendered.pseudocode),
+        Vec::<u64>::new(),
+        "{:#?}",
+        rendered.pseudocode
+    );
+    assert!(fold_line(&rendered.pseudocode).is_none());
+    let lines = body(&rendered.pseudocode);
+    assert!(
+        lines.iter().any(|line| line.contains(needle)),
+        "{needle}: {lines:#?}"
+    );
+    assert_coverage(rendered);
+}
+
+#[test]
+fn n1_x86_cmp_of_a_stack_slot_between_the_adjustments_keeps_everything() {
+    // push rbx; cmp dword ptr [rsp+16], 0; sub rsp, 16;
+    // mov eax, dword ptr [rsp+32]; add rsp, 16; pop rbx; ret
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x83, 0x7c, 0x24, 0x10, 0x00, // cmp dword ptr [rsp+16], 0
+        0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+        0x8b, 0x44, 0x24, 0x20, // mov eax, dword ptr [rsp+32]
+        0x48, 0x83, 0xc4, 0x10, // add rsp, 16
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_opaque_stack_operand_keeps_everything(&rendered, "[sp, #0x10]");
+}
+
+#[test]
+fn n1_x86_add_of_a_stack_slot_after_the_adjustment_keeps_everything() {
+    // push rbx; sub rsp, 16; mov [rsp+12], edi; add rsp, 16;
+    // add eax, dword ptr [rsp-4]; pop rbx; ret
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+        0x89, 0x7c, 0x24, 0x0c, // mov dword ptr [rsp+12], edi
+        0x48, 0x83, 0xc4, 0x10, // add rsp, 16
+        0x03, 0x44, 0x24, 0xfc, // add eax, dword ptr [rsp-4]
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_opaque_stack_operand_keeps_everything(&rendered, "sp, #0xfffffffffffffffc");
+}
+
+#[test]
+fn n1_x86_cmp_of_a_stack_slot_on_the_exit_side_keeps_everything() {
+    // push rbx; sub rsp, 16; mov eax, [rsp+32]; add rsp, 16;
+    // cmp dword ptr [rsp-4], 0; pop rbx; ret
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+        0x8b, 0x44, 0x24, 0x20, // mov eax, dword ptr [rsp+32]
+        0x48, 0x83, 0xc4, 0x10, // add rsp, 16
+        0x83, 0x7c, 0x24, 0xfc, 0x00, // cmp dword ptr [rsp-4], 0
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_opaque_stack_operand_keeps_everything(&rendered, "sp, #0xfffffffffffffffc");
+}
+
+#[test]
+fn n1_x86_cmp_through_the_frame_pointer_keeps_the_frame_pointer_setup() {
+    // push rbp; mov rbp, rsp; cmp qword ptr [rbp+16], 0; pop rbp; ret
+    let rendered = x86(&[
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x48, 0x83, 0x7d, 0x10, 0x00, // cmp qword ptr [rbp+16], 0
+        0x5d, // pop rbp
+        0xc3, // ret
+    ]);
+    assert_opaque_stack_operand_keeps_everything(&rendered, "[fp, #0x10]");
+}
+
+#[test]
+fn n1_x86_add_through_the_frame_pointer_keeps_the_frame_pointer_setup() {
+    // push rbp; mov rbp, rsp; add rax, qword ptr [rbp+16]; pop rbp; ret
+    let rendered = x86(&[
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x48, 0x03, 0x45, 0x10, // add rax, qword ptr [rbp+16]
+        0x5d, // pop rbp
+        0xc3, // ret
+    ]);
+    assert_opaque_stack_operand_keeps_everything(&rendered, "[fp, #0x10]");
+}
+
+#[test]
+fn n1_x86_cmp_of_the_saved_slot_keeps_the_save() {
+    // push rbx; sub rsp, 32; cmp qword ptr [rsp+32], 0; add rsp, 32;
+    // pop rbx; ret
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0x48, 0x83, 0x7c, 0x24, 0x20, 0x00, // cmp qword ptr [rsp+32], 0
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_opaque_stack_operand_keeps_everything(&rendered, "[sp, #0x20]");
+}
+
+#[test]
+fn n1_x86_call_through_a_stack_slot_keeps_everything() {
+    // push rbx; sub rsp, 32; call qword ptr [rsp+32]; add rsp, 32;
+    // pop rbx; ret
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0xff, 0x54, 0x24, 0x20, // call qword ptr [rsp+32]
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_eq!(
+        elided_addresses(&rendered.pseudocode),
+        Vec::<u64>::new(),
+        "{:#?}",
+        rendered.pseudocode
+    );
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn n2_x86_lea_of_sp_is_a_copy_of_sp() {
+    // push rbx; sub rsp, 32; lea rax, [rsp+8]; mov rcx, [rax+24];
+    // add rsp, 32; pop rbx; ret   ([rax+24] is the saved rbx)
+    let rendered = x86(&[
+        0x53, // push rbx           0x1000
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32        0x1001
+        0x48, 0x8d, 0x44, 0x24, 0x08, // lea rax, [rsp+8]   0x1005
+        0x48, 0x8b, 0x48, 0x18, // mov rcx, [rax+24]  0x100a
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32        0x100e
+        0x5b, // pop rbx            0x1012
+        0xc3, // ret
+    ]);
+    not_folded(&rendered, &[0x1000, 0x1012]);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn n3_arm64_branch_on_the_frame_pointer_keeps_the_frame_pointer_setup() {
+    let rendered = arm64(&[
+        [0xfd, 0x7b, 0xbf, 0xa9], // stp x29, x30, [sp, #-16]!
+        [0xfd, 0x03, 0x00, 0x91], // mov x29, sp
+        [0x9d, 0x00, 0x00, 0xb4], // cbz x29, .+16
+        [0xe0, 0x03, 0x01, 0xaa], // mov x0, x1
+        [0xfd, 0x7b, 0xc1, 0xa8], // ldp x29, x30, [sp], #16
+        RET,
+        [0xfd, 0x7b, 0xc1, 0xa8], // ldp x29, x30, [sp], #16
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1004]);
+    let lines = body(&rendered.pseudocode);
+    assert!(lines.contains(&"fp = sp;"), "{lines:#?}");
+    assert_coverage(&rendered);
+}
