@@ -297,7 +297,7 @@ final class FindBytesTests: XCTestCase {
     func testNavigatorHasABytesChoiceAfterCoverage() {
         XCTAssertEqual(
             ProjectNavigator.allCases.map(\.title),
-            ["Functions", "Strings", "Search", "Coverage", "Bytes"]
+            ["Functions", "Strings", "Search", "Coverage", "Bytes", "Imports"]
         )
         XCTAssertEqual(ProjectNavigator.bytes.rawValue, "bytes")
         XCTAssertEqual(ProjectNavigator.bytes.title, "Bytes")

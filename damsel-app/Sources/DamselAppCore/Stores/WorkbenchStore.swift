@@ -247,6 +247,18 @@ public final class WorkbenchStore: ObservableObject {
     @Published public var findBytesSection = ""
     /// The answer of the last search, with the pages that Load More added.
     @Published public private(set) var findBytes = FindBytesState()
+    // MARK: Imports navigator state (issue 542)
+    /// The text of the filter field of the Imports navigator. A pause after
+    /// the last key, the server is asked for the text, see `ImportsList`.
+    @Published public var importsFilterText = "" {
+        didSet {
+            if importsFilterText != oldValue {
+                scheduleImports()
+            }
+        }
+    }
+    /// The rows of the last answer, with the pages that Load More added.
+    @Published public private(set) var importsState = ImportsState()
     // MARK: Calls panel state (issue 402)
     /// True while the Calls panel shows in the inspector.
     @Published public private(set) var showsCallsPanel = false
@@ -292,6 +304,10 @@ public final class WorkbenchStore: ObservableObject {
     /// the server or for the jump it asked for (MAC-F30). A step asked
     /// for in that time is dropped.
     private var isSteppingFunction = false
+    /// True while a step to the next or the previous unexplored range waits
+    /// for the server or for the jump it asked for (issue 538). A step
+    /// asked for in that time is dropped.
+    private var isSteppingUnexploredRange = false
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
@@ -306,6 +322,18 @@ public final class WorkbenchStore: ObservableObject {
     /// images and projects that were shown. An answer for an older count is
     /// dropped (issue 537).
     private var findBytesRequestID = 0
+    /// Counts the filters and the pages of the Imports navigator, and the
+    /// images and projects that were shown. An answer for an older count is
+    /// dropped (issue 542).
+    private var importsRequestID = 0
+    /// The pause and the request of the newest filter of the Imports
+    /// navigator.
+    private(set) var importsTask: Task<Void, Never>?
+    /// Waits for the typing to rest before the filter is asked for. A test
+    /// puts a wait in its place that it ends itself.
+    var importsDelay: @MainActor @Sendable () async -> Void = {
+        _ = try? await Task.sleep(nanoseconds: ImportsList.delayNanoseconds)
+    }
     /// Counts the texts of the Search list, and the images and projects
     /// that were shown. An answer for an older count is dropped
     /// (issue 489).
@@ -1088,6 +1116,14 @@ public final class WorkbenchStore: ObservableObject {
         case .nextFunction, .previousFunction:
             guard project != nil else {
                 return .disabled(FunctionStep.needsProjectReason)
+            }
+            guard functionStepOrigin != nil else {
+                return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
+        case .nextUnexploredRange, .previousUnexploredRange:
+            guard project != nil else {
+                return .disabled(CoverageStep.needsProjectReason)
             }
             guard functionStepOrigin != nil else {
                 return .disabled(FunctionStep.noListingReason)
@@ -4604,6 +4640,8 @@ public final class WorkbenchStore: ObservableObject {
         resetProjectCoverage()
         // So does the byte search.
         resetFindBytes()
+        // So do the imports.
+        resetImports()
         // So does the summary of the function.
         resetFunctionSummary()
         // So does the search.
@@ -5751,6 +5789,83 @@ extension WorkbenchStore {
         }
     }
 
+    /// Goes to the start of the next or the previous unexplored range of
+    /// the section that holds the selected instruction (the first row of
+    /// the listing without a selection). On arm64 the start is rounded up
+    /// to a multiple of 4 inside the range, and a range with none is
+    /// skipped. Forward goes to the first range whose address is after
+    /// the selected one. Backward goes to the last range whose address is
+    /// before it, which from inside a range is the address of that
+    /// range. The sections are asked when they are not loaded, and
+    /// the ranges of the section are asked when the navigator does not
+    /// show them; the section is then opened in the navigator. The jump
+    /// is on the jump path, so Back returns. Returns false when there is
+    /// no such range, no section holds the address, the server refused,
+    /// the selection moved while it waited, or the jump did not happen.
+    /// The banner says why, except when the selection moved.
+    @discardableResult
+    public func stepUnexploredRange(forward: Bool) async -> Bool {
+        guard !isSteppingUnexploredRange, let opened = project, let origin = functionStepOrigin else {
+            return false
+        }
+        isSteppingUnexploredRange = true
+        defer { isSteppingUnexploredRange = false }
+        if projectCoverageLoad != .loaded {
+            await loadProjectCoverage()
+        }
+        guard project?.id == opened.id, functionStepOrigin == origin else {
+            return false
+        }
+        switch projectCoverageLoad {
+        case .loaded:
+            break
+        case .failed(let message):
+            bannerMessage = message
+            return false
+        case .idle, .loading:
+            return false
+        }
+        guard let section = CoverageStep.section(holding: origin, in: projectCoverageSections) else {
+            bannerMessage = CoverageStep.noSectionMessage
+            return false
+        }
+        if !isShowingCoverageDetail(of: section) {
+            await loadCoverageDetail(of: section)
+        }
+        guard project?.id == opened.id, functionStepOrigin == origin else {
+            return false
+        }
+        guard isShowingCoverageDetail(of: section), let detail = coverageDetail else {
+            if expandedCoverageSectionID == section.id, case .failed(let message) = coverageDetailLoad {
+                bannerMessage = message
+            }
+            return false
+        }
+        // An arm64 instruction starts at a multiple of 4, so the step goes
+        // to the first such address of the range.
+        let alignment = CoverageStep.alignment(architecture: loadedImage?.architecture)
+        let target = forward
+            ? CoverageStep.nextStart(after: origin, in: detail.gaps, alignment: alignment)
+            : CoverageStep.previousStart(before: origin, in: detail.gaps, alignment: alignment)
+        guard let target else {
+            bannerMessage = forward ? CoverageStep.noNextMessage : CoverageStep.noPreviousMessage
+            return false
+        }
+        // A jump to a row of the listing does not clear the banner of an
+        // earlier step that found no range.
+        if bannerMessage == CoverageStep.noNextMessage || bannerMessage == CoverageStep.noPreviousMessage {
+            bannerMessage = nil
+        }
+        return await jumpReportingResult(to: target)
+    }
+
+    /// Whether the ranges of `section` are loaded in the navigator state.
+    private func isShowingCoverageDetail(of section: ProjectCoverageSection) -> Bool {
+        expandedCoverageSectionID == section.id
+            && coverageDetailLoad == .loaded
+            && coverageDetail?.sectionID == section.id
+    }
+
     /// Closes the opened section. An answer that is still on its way is
     /// dropped.
     private func closeCoverageSection() {
@@ -5761,10 +5876,13 @@ extension WorkbenchStore {
     }
 
     /// A click on a range: goes to its first address on the jump path, so
-    /// Back returns. Returns false when the jump did not happen.
+    /// Back returns. On arm64 that is rounded up to an instruction boundary
+    /// inside the range, as the step commands do. Returns false when the
+    /// jump did not happen.
     @discardableResult
     public func openCoverageGap(_ gap: ProjectCoverageGap) async -> Bool {
-        await jumpReportingResult(to: gap.start)
+        let alignment = CoverageStep.alignment(architecture: loadedImage?.architecture)
+        return await jumpReportingResult(to: CoverageStep.targetStart(of: gap, alignment: alignment) ?? gap.start)
     }
 
     /// Empties the Coverage navigator for another image or project. An
@@ -5898,6 +6016,171 @@ extension WorkbenchStore {
         findBytes = FindBytesState()
         findBytesPattern = ""
         findBytesSection = ""
+    }
+}
+
+// MARK: - Imports (issue 542)
+
+@MainActor
+extension WorkbenchStore {
+    /// Asks for the first page when the list shows and nothing was asked
+    /// for since the image was shown.
+    public func loadImportsIfNeeded() async {
+        guard loadedImage != nil, importsState.load == .idle else {
+            return
+        }
+        await loadImports()
+    }
+
+    /// Asks for the first page of the filter of the field, in place of the
+    /// rows that were listed. The rows stay until the answer. An answer
+    /// that arrives after a newer request, or after another image was
+    /// shown, is dropped. A refusal shows the message of the server.
+    public func loadImports() async {
+        importsTask?.cancel()
+        importsTask = nil
+        importsRequestID += 1
+        await askImports(requestID: importsRequestID)
+    }
+
+    /// Asks for the next page of the last filter and adds its rows to the
+    /// list. Nothing happens while a request runs or when every import is
+    /// listed.
+    public func loadMoreImports() async {
+        guard ImportsList.hasMore(importsState),
+              let imageId = loadedImage?.imageId
+        else {
+            return
+        }
+        importsRequestID += 1
+        let requestID = importsRequestID
+        let kept = importsState.imports
+        importsState.load = .loading
+        await requestImports(
+            imageId: imageId,
+            filter: importsState.filter,
+            offset: kept.count,
+            requestID: requestID,
+            keeping: kept
+        )
+    }
+
+    /// A click on a row: goes to the address of the import on the jump
+    /// path, so Back returns. An import with no address is not opened, with
+    /// no request and no banner. Returns false when the jump did not
+    /// happen.
+    @discardableResult
+    public func openImport(_ entry: ImportEntry) async -> Bool {
+        guard let address = entry.address else {
+            return false
+        }
+        return await jumpReportingResult(to: address)
+    }
+
+    /// Starts the request for the typed filter, after a short wait. A newer
+    /// text ends the wait and drops the answer of an older one. With no
+    /// image the list is emptied and nothing is asked.
+    fileprivate func scheduleImports() {
+        importsTask?.cancel()
+        importsTask = nil
+        importsRequestID += 1
+        let requestID = importsRequestID
+        guard loadedImage != nil else {
+            importsState = ImportsState()
+            return
+        }
+        importsState.load = .loading
+        let delay = importsDelay
+        importsTask = Task { [weak self] in
+            guard !Task.isCancelled else {
+                return
+            }
+            await delay()
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            await self.askImports(requestID: requestID)
+        }
+    }
+
+    private func askImports(requestID: Int) async {
+        guard requestID == importsRequestID else {
+            return
+        }
+        guard let imageId = loadedImage?.imageId else {
+            importsState = ImportsState()
+            importsState.load = .failed(ImportsList.noImageMessage)
+            return
+        }
+        importsState.load = .loading
+        await requestImports(
+            imageId: imageId,
+            filter: ImportsList.queryText(importsFilterText) ?? "",
+            offset: 0,
+            requestID: requestID,
+            keeping: []
+        )
+    }
+
+    private func requestImports(
+        imageId: String,
+        filter: String,
+        offset: Int,
+        requestID: Int,
+        keeping kept: [ImportEntry]
+    ) async {
+        await bootstrap()
+        guard requestID == importsRequestID, loadedImage?.imageId == imageId else {
+            return
+        }
+        guard let client else {
+            failImports(ImportsList.noServerMessage, filter: filter, keeping: kept)
+            return
+        }
+        do {
+            let answer = try await client.imageImports(
+                imageId: imageId,
+                query: filter.isEmpty ? nil : filter,
+                offset: offset,
+                limit: ImportsList.pageSize
+            )
+            guard requestID == importsRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            importsState.filter = filter
+            importsState.imports = kept + answer.imports
+            importsState.total = answer.total
+            importsState.load = .loaded
+        } catch {
+            guard requestID == importsRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            failImports(error.localizedDescription, filter: filter, keeping: kept)
+        }
+    }
+
+    /// Says why the request failed. The rows of an earlier page stay, and
+    /// so does Load More; the rows of another filter go.
+    private func failImports(_ message: String, filter: String, keeping kept: [ImportEntry]) {
+        if kept.isEmpty {
+            importsState.filter = filter
+            importsState.imports = []
+            importsState.total = nil
+        }
+        importsState.load = .failed(message)
+    }
+
+    /// Empties the Imports navigator for another image or project. A
+    /// request that is still on its way is dropped. The navigator that was
+    /// chosen stays.
+    fileprivate func resetImports() {
+        // Clearing the field schedules a request when it held a text. The
+        // lines below end that request, so the field is cleared first.
+        importsFilterText = ""
+        importsTask?.cancel()
+        importsTask = nil
+        importsRequestID += 1
+        importsState = ImportsState()
     }
 }
 

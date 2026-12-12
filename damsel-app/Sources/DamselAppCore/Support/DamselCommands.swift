@@ -27,6 +27,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case previousReference = "navigation.previous_reference"
     case nextFunction = "navigation.next_function"
     case previousFunction = "navigation.previous_function"
+    case nextUnexploredRange = "navigation.next_unexplored_range"
+    case previousUnexploredRange = "navigation.previous_unexplored_range"
     case graphSuccessorBlock = "graph.successor_block"
     case graphPredecessorBlock = "graph.predecessor_block"
     case graphNextBlockInLayer = "graph.next_block_in_layer"
@@ -373,6 +375,19 @@ public enum DamselCommandRegistry {
             title: "Previous Function",
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("\u{F700}", modifiers: [.command, .control])
+        ),
+        // Go to the next or the previous unexplored range of the section
+        // that holds the selected instruction (issue 538). The menu has
+        // no shortcut for them yet.
+        DamselCommandDescriptor(
+            id: .nextUnexploredRange,
+            title: "Next Unexplored Range",
+            menuPath: ["Navigate"]
+        ),
+        DamselCommandDescriptor(
+            id: .previousUnexploredRange,
+            title: "Previous Unexplored Range",
+            menuPath: ["Navigate"]
         ),
         // Move the selected block of the graph and go to it (MAC-F09).
         // The arrow keys and Return do the same while the graph has the
