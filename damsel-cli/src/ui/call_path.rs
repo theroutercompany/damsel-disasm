@@ -1681,14 +1681,15 @@ mod tests {
         assert!(!init(0x1120));
     }
 
+    const BASE: u64 = 0x40_0000;
+    const TEXT: usize = 0x100;
+    const FRAME: usize = 0x200;
+
     /// A static x86_64 ELF with no symbols whose `.eh_frame` is one CIE of
     /// `cie` bytes (its augmentation string never ends) followed by 16-byte
     /// FDEs up to `total` bytes. The code: a function at the entry that
     /// calls a second one.
     fn crafted_unwind_image(cie: usize, total: usize) -> ServedImage {
-        const BASE: u64 = 0x40_0000;
-        const TEXT: usize = 0x100;
-        const FRAME: usize = 0x200;
         let mut frame = vec![0u8; total];
         frame[0..4].copy_from_slice(&((cie - 4) as u32).to_le_bytes());
         frame[8] = 1;
@@ -1704,6 +1705,12 @@ mod tests {
             frame[at + 12..at + 16].copy_from_slice(&0x10u32.to_le_bytes());
             at += 16;
         }
+        image_with_frame(frame)
+    }
+
+    /// The same static ELF with `frame` as its `.eh_frame`.
+    fn image_with_frame(frame: Vec<u8>) -> ServedImage {
+        let total = frame.len();
         let names = b"\0.text\0.eh_frame\0.shstrtab\0";
         let names_at = FRAME + total;
         let headers_at = (names_at + names.len()).next_multiple_of(8);
@@ -1783,6 +1790,178 @@ mod tests {
         let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
         assert_eq!(index.unwind, Unwind::Read);
         assert!(index.nodes.contains(&0x40_0100));
+    }
+
+    /// A real 24-byte CIE: `zR`, code alignment 1, data alignment -8,
+    /// return register 16, `R` = `pcrel | sdata4`.
+    fn real_cie() -> Vec<u8> {
+        let mut cie = vec![0u8; 24];
+        cie[0..4].copy_from_slice(&20u32.to_le_bytes());
+        cie[8] = 1;
+        cie[9..12].copy_from_slice(b"zR\0");
+        cie[12] = 1;
+        cie[13] = 0x78;
+        cie[14] = 16;
+        cie[15] = 1;
+        cie[16] = 0x1b;
+        cie
+    }
+
+    /// A 16-byte FDE at `at` for the CIE at `cie`, of the function at TEXT.
+    fn small_fde(at: usize, cie: usize) -> [u8; 16] {
+        let mut fde = [0u8; 16];
+        fde[0..4].copy_from_slice(&12u32.to_le_bytes());
+        fde[4..8].copy_from_slice(&((at + 4 - cie) as u32).to_le_bytes());
+        let field = BASE as i64 + FRAME as i64 + at as i64 + 8;
+        let begin = (BASE as i64 + TEXT as i64 - field) as i32;
+        fde[8..12].copy_from_slice(&begin.to_le_bytes());
+        fde[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+        fde
+    }
+
+    #[test]
+    fn a_fake_cie_inside_an_fde_is_not_read_for_the_fdes_that_point_at_it() {
+        // A real CIE, one 512 KB FDE whose body holds a fake CIE (id 0, `z`
+        // and an augmentation that never ends), then 16-byte FDEs that
+        // point into the fake one: a walk of the record headers never sees
+        // the fake CIE, so the parser must not be asked to read it for each.
+        let total = 1usize << 20;
+        let big = 512 * 1024;
+        let fake = 24 + 64;
+        let mut frame = vec![0u8; total];
+        frame[..24].copy_from_slice(&real_cie());
+        frame[24..28].copy_from_slice(&((big - 4) as u32).to_le_bytes());
+        frame[28..32].copy_from_slice(&28u32.to_le_bytes());
+        frame[fake..fake + 4].copy_from_slice(&((24 + big - fake - 4) as u32).to_le_bytes());
+        frame[fake + 8] = 1;
+        frame[fake + 9] = b'z';
+        frame[fake + 10..24 + big].fill(b'A');
+        let mut at = 24 + big;
+        while at + 16 <= total {
+            frame[at..at + 16].copy_from_slice(&small_fde(at, fake));
+            at += 16;
+        }
+        let image = image_with_frame(frame);
+        let mut builder = IndexBuilder::new(&image, MAX_INDEX_INSTRUCTIONS);
+        while !builder.advance(&image, STEP_INSTRUCTIONS, None) {}
+        let started = std::time::Instant::now();
+        let index = builder.finish(&image);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(300),
+            "the resolve step took {took:?}"
+        );
+        // The FDEs of a CIE that is no record of the table are skipped.
+        assert_eq!(index.unwind, Unwind::Skipped);
+        assert_eq!(index.edges(), 1);
+    }
+
+    #[test]
+    fn more_fdes_than_the_cap_with_a_long_cie_give_no_starts() {
+        // A 1020-byte CIE whose augmentation never ends and 2^21 + 1 FDEs:
+        // the cut at the FDE cap used to come before any other check.
+        let image = crafted_unwind_image(1020, 1020 + 16 * ((1 << 21) + 1));
+        let started = std::time::Instant::now();
+        let (starts, unwind) = unwind_starts(&image);
+        let took = started.elapsed();
+        assert_eq!(unwind, Unwind::Partial);
+        assert_eq!(starts.len(), 0, "the CIE has no readable encoding");
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+    }
+
+    #[test]
+    fn the_fde_cap_cuts_a_table_of_real_fdes_and_says_so() {
+        let total = 24 + 16 * ((1 << 21) + 5);
+        let mut frame = vec![0u8; total];
+        frame[..24].copy_from_slice(&real_cie());
+        let mut at = 24;
+        while at + 16 <= total {
+            frame[at..at + 16].copy_from_slice(&small_fde(at, 0));
+            at += 16;
+        }
+        let image = image_with_frame(frame);
+        let (starts, unwind) = unwind_starts(&image);
+        assert_eq!(unwind, Unwind::Partial);
+        assert_eq!(starts.len(), 1 << 21);
+        assert!(starts.iter().all(|start| *start == BASE + TEXT as u64));
+    }
+
+    /// The FDE starts of the image as `damsel_elf::parse_eh_frame` gives
+    /// them, for the whole of its `.eh_frame`.
+    fn parser_starts(image: &ServedImage) -> Option<Vec<u64>> {
+        let ServedImage::Elf(elf) = image else {
+            return None;
+        };
+        let section = elf
+            .sections
+            .iter()
+            .find(|section| section.allocated && section.name == ".eh_frame")?;
+        let data = image.bytes_at(section.address, usize::try_from(section.size).ok()?);
+        Some(
+            damsel_elf::parse_eh_frame(data, section.address)
+                .into_iter()
+                .map(|fde| fde.start)
+                .collect(),
+        )
+    }
+
+    fn assert_same_starts_as_the_parser(image: &ServedImage, name: &str) -> usize {
+        let Some(expected) = parser_starts(image) else {
+            return 0;
+        };
+        let (starts, unwind) = unwind_starts(image);
+        assert_eq!(starts, expected, "{name}");
+        assert_eq!(unwind, Unwind::Read, "{name}");
+        starts.len()
+    }
+
+    #[test]
+    fn the_fde_starts_are_those_of_the_parser_on_the_fixtures() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("fixtures/bin");
+        let mut with_starts = 0;
+        for entry in std::fs::read_dir(dir).expect("fixtures").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            if let Ok(image) = ServedImage::from_bytes(name.clone(), bytes) {
+                with_starts += assert_same_starts_as_the_parser(&image, &name);
+            }
+        }
+        assert!(with_starts > 0, "no fixture has an unwind table");
+    }
+
+    #[test]
+    fn the_fde_starts_are_those_of_the_parser_on_real_binaries() {
+        let mut candidates = vec![std::path::PathBuf::from("/bin/bash")];
+        if let Ok(exe) = std::env::current_exe() {
+            candidates.push(exe);
+        }
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .expect("workspace root")
+                    .join("target")
+            },
+            std::path::PathBuf::from,
+        );
+        candidates.push(target.join("release/damsel-cli"));
+        let mut checked = 0;
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let name = path.display().to_string();
+            if let Ok(image) = ServedImage::from_bytes(name.clone(), bytes) {
+                assert_same_starts_as_the_parser(&image, &name);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no binary to compare");
     }
 
     #[test]
