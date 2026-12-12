@@ -390,3 +390,57 @@ fn an_aarch64_entry_across_a_step_boundary_carries_the_name() {
     // The linked entry still has its name.
     assert_eq!(image.target_names().name_at(0x104d0), Some("printf"));
 }
+
+/// `elf-plt-x86_64-ibt` reduced to one import (`exit`, relocation count 1,
+/// so the scan budget is (1 + 4) * 32 = 160 bytes) whose `.plt.sec` entry
+/// (`endbr64; jmp [rip+disp]`) sits in the last 16 bytes of a 160-byte
+/// `.plt.sec` that crosses the 4 KiB boundary at 0x2000. The section has
+/// no spare bytes: its own bytes (160) are the whole budget, so the 32
+/// bytes that the first step reads past its end must not be charged.
+fn ibt_plt_sec_across_a_step() -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture_path("elf-plt-x86_64-ibt")).unwrap();
+    // Text segment (vaddr 0x14b0, offset 0x4b0): extend to vaddr 0x2080.
+    let phoff = u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[0x38..0x3a].try_into().unwrap()) as usize;
+    let text = (0..phnum)
+        .map(|i| phoff + i * 56)
+        .find(|p| {
+            bytes[*p..*p + 4] == 1u32.to_le_bytes()
+                && u64::from_le_bytes(bytes[p + 16..p + 24].try_into().unwrap()) == 0x14b0
+        })
+        .expect("text segment");
+    let span = (0x2080u64 - 0x14b0).to_le_bytes();
+    bytes[text + 32..text + 40].copy_from_slice(&span);
+    bytes[text + 40..text + 48].copy_from_slice(&span);
+    bytes.resize(0x4b0 + 0xbd0, 0);
+    // The exit entry at 0x2070 (file offset 0x1070), GOT slot 0x36a0.
+    let entry = 0x1070;
+    bytes[entry..entry + 4].copy_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa]);
+    bytes[entry + 4..entry + 6].copy_from_slice(&[0xff, 0x25]);
+    let disp = (0x36a0u64 - 0x207a) as u32;
+    bytes[entry + 6..entry + 10].copy_from_slice(&disp.to_le_bytes());
+    // Relocations of printf, puts and abort become R_X86_64_NONE.
+    for record in 0..3 {
+        let at = 0x3d8 + record * 24;
+        bytes[at + 8..at + 16].copy_from_slice(&0u64.to_le_bytes());
+    }
+    // `.plt` (header 11) is empty; `.plt.sec` (header 12) is [0x1fe0, 0x2080).
+    let shoff = u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()) as usize;
+    bytes[shoff + 11 * 64 + 32..shoff + 11 * 64 + 40].copy_from_slice(&0u64.to_le_bytes());
+    let sec = shoff + 12 * 64;
+    bytes[sec + 16..sec + 24].copy_from_slice(&0x1fe0u64.to_le_bytes());
+    bytes[sec + 24..sec + 32].copy_from_slice(&0x9e0u64.to_le_bytes());
+    bytes[sec + 32..sec + 40].copy_from_slice(&0xa0u64.to_le_bytes());
+    bytes
+}
+
+/// The step overlap (bytes read past a 4 KiB boundary so that a split
+/// entry is whole) is not charged to the budget: an image whose sections
+/// use up the budget with their own bytes keeps the names of its last
+/// entries.
+#[test]
+fn the_step_overlap_does_not_use_up_the_budget() {
+    let image = load_bytes(Some("ibt-tight".to_string()), ibt_plt_sec_across_a_step()).unwrap();
+    assert_eq!(image.relocations.iter().filter(|r| r.kind == "jump_slot").count(), 1);
+    assert_eq!(image.target_names().name_at(0x2070), Some("exit"));
+}
