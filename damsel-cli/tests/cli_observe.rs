@@ -32,8 +32,42 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 /// A new directory, by its real path: the kernel reports mapped files by
-/// real path.
-fn work_dir(name: &str) -> PathBuf {
+/// real path. It is removed with everything in it when the value is
+/// dropped, so a test leaves nothing in the temporary directory (a
+/// failed test keeps its directory, to be looked at, with
+/// `DAMSEL_KEEP_TEST_DIRS` set).
+struct WorkDir(PathBuf);
+
+impl std::ops::Deref for WorkDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for WorkDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for WorkDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        if std::env::var_os("DAMSEL_KEEP_TEST_DIRS").is_some() || std::thread::panicking() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn work_dir(name: &str) -> WorkDir {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -47,7 +81,7 @@ fn work_dir(name: &str) -> PathBuf {
     // Whatever the umask: a project is taken only from a directory no
     // one else can write.
     set_mode(&dir, 0o755);
-    dir.canonicalize().expect("real path of the work dir")
+    WorkDir(dir.canonicalize().expect("real path of the work dir"))
 }
 
 fn set_mode(path: &Path, mode: u32) {

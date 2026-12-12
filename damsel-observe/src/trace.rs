@@ -1727,8 +1727,12 @@ impl Replay {
         let mut kinds = Vec::new();
         let (first, end, protection, backing, mapped_by) = match call.name.as_str() {
             "mmap" | "mmap2" => {
+                // A call that was followed keeps the length of the huge
+                // page its flags name; one that was not (a size no
+                // kernel has) has the length the call gave.
                 let Some((first, end, protection, backing)) =
-                    mapping_sized(call, &arguments, self.page, false)
+                    mapping(call, &arguments, self.page)
+                        .or_else(|| mapping_sized(call, &arguments, self.page, false))
                 else {
                     return;
                 };
