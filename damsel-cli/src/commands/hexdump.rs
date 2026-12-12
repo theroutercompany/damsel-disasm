@@ -3,7 +3,8 @@
 //! ELF file).
 
 use super::common::{CliRunError, map_store_error, project_json};
-use super::disasm::project::{Target, load_target, open, place_error};
+use super::disasm::project::{Target, load_target};
+use super::resolve::{open, resolve_error};
 use crate::output;
 use clap::Args;
 use damsel_project::nav::resolve::{NameSpace, Resolver};
@@ -178,7 +179,7 @@ pub(crate) fn handle_hexdump(
     let resolver = Resolver::open(&store).map_err(map_store_error)?;
     let resolved = resolver
         .resolve(&args.place, NameSpace::All)
-        .map_err(|error| place_error(error, false))?;
+        .map_err(|error| resolve_error(error, false, &args.place))?;
     let Some(address) = resolved.address else {
         return Err(CliRunError::invalid_args(
             "an import has no address; `damsel resolve` describes it",

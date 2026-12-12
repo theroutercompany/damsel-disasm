@@ -7,9 +7,16 @@
 //! one object 0.39 made, so the lists, and every annotation built from them,
 //! stay the same.
 
+use crate::dyld::{FLAT_LOOKUP_DYLIB, MAIN_EXECUTABLE_DYLIB, SELF_DYLIB};
 use object::macho;
 use object::read::macho::{MachHeader, MachOFile, Nlist};
 use object::{ReadRef, SymbolIndex};
+
+// The special two-level library ordinals of an undefined symbol (the
+// reserved constants of `macho::SymbolLibrary`).
+const SELF_LIBRARY_ORDINAL: u8 = 0x00;
+const DYNAMIC_LOOKUP_ORDINAL: u8 = 0xfe;
+const EXECUTABLE_ORDINAL: u8 = 0xff;
 
 /// An import read from the symbol table.
 pub(crate) struct SymbolImport<'data> {
@@ -114,10 +121,17 @@ where
                 .name(endian, strings)
                 .map_err(|error| error.to_string())?;
             let library = if twolevel {
-                libraries
-                    .get(usize::from(symbol.library_ordinal(endian).0))
-                    .copied()
-                    .ok_or_else(|| "Invalid Mach-O symbol library ordinal".to_string())?
+                // The special ordinals name no entry of `libraries`; they
+                // get the names the bind readers give them.
+                match symbol.library_ordinal(endian).0 {
+                    SELF_LIBRARY_ORDINAL => SELF_DYLIB.as_bytes(),
+                    DYNAMIC_LOOKUP_ORDINAL => FLAT_LOOKUP_DYLIB.as_bytes(),
+                    EXECUTABLE_ORDINAL => MAIN_EXECUTABLE_DYLIB.as_bytes(),
+                    ordinal => libraries
+                        .get(usize::from(ordinal))
+                        .copied()
+                        .ok_or_else(|| "Invalid Mach-O symbol library ordinal".to_string())?,
+                }
             } else {
                 &[]
             };

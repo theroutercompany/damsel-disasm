@@ -399,6 +399,58 @@ impl DoctorReport {
     }
 }
 
+/// Load diagnostics of a run in `--format json`. Plain `warning:` lines
+/// would break a reader that parses the whole of stderr as JSON, so the run
+/// collects them: a failure carries them in its error envelope, and a
+/// success writes them as one `load_diagnostics` envelope when it ends.
+static JSON_LOAD_DIAGNOSTICS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+static JSON_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_json_stderr(on: bool) {
+    JSON_STDERR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the user which optional tables of a loaded file were skipped: a
+/// `warning:` line at once in text mode, collected for the end of the run in
+/// JSON mode.
+pub(crate) fn report_load_diagnostics(diagnostics: &[damsel_core::LoadDiagnostic]) {
+    if JSON_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut pending = JSON_LOAD_DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.extend(
+            diagnostics
+                .iter()
+                .map(|d| (d.table.as_str().to_string(), d.message.clone())),
+        );
+    } else {
+        for diagnostic in diagnostics {
+            eprintln!("warning: {}: {}", diagnostic.table, diagnostic.message);
+        }
+    }
+}
+
+fn take_json_load_diagnostics() -> Vec<(String, String)> {
+    std::mem::take(
+        &mut *JSON_LOAD_DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// At the end of a successful run: the collected load diagnostics, as one
+/// JSON envelope on stderr. Nothing is written when there are none.
+pub(crate) fn flush_load_diagnostics(output: &OutputSettings) {
+    let pending = take_json_load_diagnostics();
+    if output.format == OutputFormat::Json && !pending.is_empty() {
+        let dto = LoadDiagnosticsJsonDto {
+            diagnostics: &pending,
+        };
+        emit_json_response_to_stderr("load_diagnostics", &dto, output);
+    }
+}
+
 pub(crate) fn print_error(error: ErrorResponse, output: &OutputSettings) {
     match output.format {
         OutputFormat::Text => {
@@ -409,7 +461,11 @@ pub(crate) fn print_error(error: ErrorResponse, output: &OutputSettings) {
             }
         }
         OutputFormat::Json => {
-            let dto = ErrorJsonDto { error: &error };
+            let pending = take_json_load_diagnostics();
+            let dto = ErrorJsonDto {
+                error: &error,
+                diagnostics: &pending,
+            };
             emit_json_response_to_stderr("error", &dto, output);
         }
     }
@@ -518,7 +574,12 @@ impl Drop for ExactIntegers {
 }
 
 pub(crate) fn render_error_json(error: &ErrorResponse, pretty: bool) -> String {
-    ErrorJsonDto { error }.to_json_value().render(pretty)
+    ErrorJsonDto {
+        error,
+        diagnostics: &[],
+    }
+    .to_json_value()
+    .render(pretty)
 }
 
 pub(crate) fn print_doctor(
@@ -1742,103 +1803,216 @@ pub(crate) struct ProjectStop {
     pub text: String,
 }
 
-/// A listing of a project. Text: the header line, then per row the label
-/// line (`name:`), a `; comment` line per comment, and the instruction
-/// line; every name and comment passes through [`line_safe`]. JSON: the
-/// answer of `write_disassembly` with `label` and `comment` added to each
-/// row, raw. `notes` has one entry per instruction.
-pub(crate) fn write_project_disassembly(
-    out: &mut impl io::Write,
-    view: &DisassemblyView<'_>,
-    notes: &[ProjectRowNote],
-    stopped: Option<&ProjectStop>,
+/// A listing of a project, written in parts: the header, the rows in as
+/// many steps as the caller likes (`notes` has one entry per instruction),
+/// the footer. Text: the header line, then per row the label line
+/// (`name:`), a `; comment` line per comment, and the instruction line,
+/// and the stop line as the footer; every name and comment passes through
+/// [`line_safe`]. JSON: the answer of `write_disassembly` with `label` and
+/// `comment` added to each row, raw, and `stopped` after the rows.
+///
+/// The header holds the count and the extent of the rows, so the caller
+/// knows them before it writes the first row. The bytes do not depend on
+/// how the rows are divided between calls of `write_rows`.
+pub(crate) struct ProjectDisassemblyFrame {
     render_options: DisassemblyRenderOptions,
-    output: &OutputSettings,
-) -> io::Result<()> {
-    match output.format {
-        OutputFormat::Text => {
-            let mut safe_view = view.clone();
-            let target = line_safe(view.target);
-            safe_view.target = &target;
-            out.write_all(disassembly_header_text(&safe_view).as_bytes())?;
-            for (instruction, note) in view.instructions.iter().zip(notes) {
-                if let Some(label) = &note.label {
-                    writeln!(out, "{}:", line_safe(label))?;
+    parts: ProjectFrameParts,
+}
+
+enum ProjectFrameParts {
+    Text {
+        header: String,
+        /// The text of the last line, without its `; `.
+        stop: Option<String>,
+    },
+    Json {
+        pretty: bool,
+        /// The answer up to the first row.
+        head: String,
+        /// The answer after the last row.
+        tail: String,
+        /// The nesting depth of a row, for the pretty form.
+        row_indent: usize,
+    },
+}
+
+impl ProjectDisassemblyFrame {
+    /// `view.instructions` is not read. `has_rows` says whether there will
+    /// be any rows; a JSON array without rows is printed differently from
+    /// one with rows.
+    pub(crate) fn new(
+        view: &DisassemblyView<'_>,
+        has_rows: bool,
+        stopped: Option<&ProjectStop>,
+        render_options: DisassemblyRenderOptions,
+        output: &OutputSettings,
+    ) -> Self {
+        let parts = match output.format {
+            OutputFormat::Text => {
+                let mut safe_view = view.clone();
+                let target = line_safe(view.target);
+                safe_view.target = &target;
+                ProjectFrameParts::Text {
+                    header: disassembly_header_text(&safe_view),
+                    stop: stopped.map(|stop| line_safe(&stop.text)),
                 }
-                for comment in &note.comments {
-                    writeln!(out, "; {}", line_safe(comment))?;
+            }
+            OutputFormat::Json => {
+                // As in `DisassemblyFrame`: the answer rendered by the
+                // renderer of every other answer, with one mark where the
+                // rows go.
+                let rows = if has_rows {
+                    vec![JsonValue::Number(DISASSEMBLY_ROWS_MARK.to_string())]
+                } else {
+                    Vec::new()
+                };
+                let answer = JsonEnvelope {
+                    command: "disasm",
+                    data: &ProjectDisasmJsonDto {
+                        view,
+                        rows: JsonValue::Array(rows),
+                        stopped: stopped.map(|stop| stop.key),
+                    },
                 }
-                let mut line = Vec::new();
-                write_disassembly_lines_text(
-                    &mut line,
-                    std::slice::from_ref(instruction),
-                    render_options,
-                )?;
-                let mut line = String::from_utf8_lossy(&line)
-                    .trim_end_matches('\n')
-                    .to_string();
-                if let Some(bytes) = &note.bytes
-                    && line.len() >= 28
-                {
-                    // `{:>#18x}  {:08x}  ...`: the opcode word is bytes 20..28.
-                    let spaced: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                    line = format!("{}{:<23}{}", &line[..20], spaced.join(" "), &line[28..]);
+                .to_json_value()
+                .render(output.pretty);
+                let (head, tail) = answer
+                    .split_once(DISASSEMBLY_ROWS_MARK)
+                    .unwrap_or((answer.as_str(), ""));
+                let row_indent = head.rsplit('\n').next().map_or(0, str::len) / 2;
+                ProjectFrameParts::Json {
+                    pretty: output.pretty,
+                    head: head.to_string(),
+                    tail: tail.to_string(),
+                    row_indent,
                 }
-                out.write_all(line_safe(&line).as_bytes())?;
-                out.write_all(b"\n")?;
             }
-            if let Some(stop) = stopped {
-                writeln!(out, "; {}", line_safe(&stop.text))?;
-            }
-            Ok(())
-        }
-        OutputFormat::Json => {
-            let rows = view
-                .instructions
-                .iter()
-                .zip(notes)
-                .map(|(instruction, note)| {
-                    let JsonValue::Object(mut fields) =
-                        disassembly_instruction_json(instruction, render_options)
-                    else {
-                        unreachable!("a row is an object")
-                    };
-                    if let Some(bytes) = &note.bytes {
-                        fields.retain(|(key, _)| key != "opcode");
-                        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                        fields.push(("bytes".to_string(), JsonValue::String(hex)));
-                    }
-                    fields.push((
-                        "label".to_string(),
-                        note.label
-                            .clone()
-                            .map_or(JsonValue::Null, JsonValue::String),
-                    ));
-                    fields.push((
-                        "comment".to_string(),
-                        if note.comments.is_empty() {
-                            JsonValue::Null
-                        } else {
-                            JsonValue::String(note.comments.join("\n"))
-                        },
-                    ));
-                    JsonValue::Object(fields)
-                })
-                .collect();
-            let answer = JsonEnvelope {
-                command: "disasm",
-                data: &ProjectDisasmJsonDto {
-                    view,
-                    rows: JsonValue::Array(rows),
-                    stopped: stopped.map(|stop| stop.key),
-                },
-            }
-            .to_json_value()
-            .render(output.pretty);
-            out.write_all(answer.as_bytes())?;
-            out.write_all(b"\n")
+        };
+        Self {
+            render_options,
+            parts,
         }
     }
+
+    pub(crate) fn write_header(&self, out: &mut impl io::Write) -> io::Result<()> {
+        match &self.parts {
+            ProjectFrameParts::Text { header, .. } => out.write_all(header.as_bytes()),
+            ProjectFrameParts::Json { head, .. } => out.write_all(head.as_bytes()),
+        }
+    }
+
+    /// Writes `rows` with their `notes`. `first` says whether `rows` starts
+    /// with the first row of the answer; a JSON row after the first is
+    /// preceded by a separator.
+    pub(crate) fn write_rows(
+        &self,
+        out: &mut impl io::Write,
+        rows: &[DecodedInstruction],
+        notes: &[ProjectRowNote],
+        first: bool,
+    ) -> io::Result<()> {
+        match &self.parts {
+            ProjectFrameParts::Text { .. } => {
+                for (instruction, note) in rows.iter().zip(notes) {
+                    if let Some(label) = &note.label {
+                        writeln!(out, "{}:", line_safe(label))?;
+                    }
+                    for comment in &note.comments {
+                        writeln!(out, "; {}", line_safe(comment))?;
+                    }
+                    let mut line = Vec::new();
+                    write_disassembly_lines_text(
+                        &mut line,
+                        std::slice::from_ref(instruction),
+                        self.render_options,
+                    )?;
+                    let mut line = String::from_utf8_lossy(&line)
+                        .trim_end_matches('\n')
+                        .to_string();
+                    if let Some(bytes) = &note.bytes
+                        && line.len() >= 28
+                    {
+                        // `{:>#18x}  {:08x}  ...`: the opcode word is bytes 20..28.
+                        let spaced: Vec<String> =
+                            bytes.iter().map(|b| format!("{b:02x}")).collect();
+                        line = format!("{}{:<23}{}", &line[..20], spaced.join(" "), &line[28..]);
+                    }
+                    out.write_all(line_safe(&line).as_bytes())?;
+                    out.write_all(b"\n")?;
+                }
+                Ok(())
+            }
+            ProjectFrameParts::Json {
+                pretty, row_indent, ..
+            } => {
+                let mut text = String::new();
+                for (index, (instruction, note)) in rows.iter().zip(notes).enumerate() {
+                    text.clear();
+                    if !(first && index == 0) {
+                        text.push(',');
+                        if *pretty {
+                            text.push('\n');
+                            push_indent(&mut text, *row_indent);
+                        }
+                    }
+                    project_row_json(instruction, note, self.render_options).write_to(
+                        &mut text,
+                        *pretty,
+                        *row_indent,
+                    );
+                    out.write_all(text.as_bytes())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn write_footer(&self, out: &mut impl io::Write) -> io::Result<()> {
+        match &self.parts {
+            ProjectFrameParts::Text { stop, .. } => match stop {
+                Some(text) => writeln!(out, "; {text}"),
+                None => Ok(()),
+            },
+            ProjectFrameParts::Json { tail, .. } => {
+                out.write_all(tail.as_bytes())?;
+                out.write_all(b"\n")
+            }
+        }
+    }
+}
+
+/// One row of the JSON listing of a project: the row of the plain listing,
+/// the encoding in place of the opcode where there is one, and the label
+/// and the comment.
+fn project_row_json(
+    instruction: &DecodedInstruction,
+    note: &ProjectRowNote,
+    render_options: DisassemblyRenderOptions,
+) -> JsonValue {
+    let JsonValue::Object(mut fields) = disassembly_instruction_json(instruction, render_options)
+    else {
+        unreachable!("a row is an object")
+    };
+    if let Some(bytes) = &note.bytes {
+        fields.retain(|(key, _)| key != "opcode");
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        fields.push(("bytes".to_string(), JsonValue::String(hex)));
+    }
+    fields.push((
+        "label".to_string(),
+        note.label
+            .clone()
+            .map_or(JsonValue::Null, JsonValue::String),
+    ));
+    fields.push((
+        "comment".to_string(),
+        if note.comments.is_empty() {
+            JsonValue::Null
+        } else {
+            JsonValue::String(note.comments.join("\n"))
+        },
+    ));
+    JsonValue::Object(fields)
 }
 
 struct ProjectDisasmJsonDto<'a> {
@@ -2417,6 +2591,13 @@ fn print_info_text(image: &BinaryImage) {
         println!("dylibs:");
         for dylib in &dyld.imported_dylibs {
             println!("  {dylib}");
+        }
+    }
+    // Only when the loader skipped a table, so a good file prints as before.
+    if !image.diagnostics().is_empty() {
+        println!("diagnostics:");
+        for diagnostic in image.diagnostics() {
+            println!("  {}: {}", diagnostic.table, diagnostic.message);
         }
     }
 }
@@ -3249,6 +3430,27 @@ impl JsonDto for InfoJsonDto<'_> {
                         JsonValue::Bool(dyld.has_chained_fixups),
                     ),
                 ]),
+            ),
+            (
+                "diagnostics".to_string(),
+                JsonValue::Array(
+                    image
+                        .diagnostics()
+                        .iter()
+                        .map(|diagnostic| {
+                            JsonValue::Object(vec![
+                                (
+                                    "table".to_string(),
+                                    JsonValue::String(diagnostic.table.as_str().to_string()),
+                                ),
+                                (
+                                    "message".to_string(),
+                                    JsonValue::String(diagnostic.message.clone()),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
         ])
     }
@@ -6493,12 +6695,42 @@ fn target_use_json(entry: &damsel_core::DisassemblyTargetUse) -> JsonValue {
 
 struct ErrorJsonDto<'a> {
     error: &'a ErrorResponse,
+    /// Load diagnostics of the run, `(table, message)`; the key is left out
+    /// when there are none.
+    diagnostics: &'a [(String, String)],
+}
+
+fn load_diagnostics_json(diagnostics: &[(String, String)]) -> JsonValue {
+    JsonValue::Array(
+        diagnostics
+            .iter()
+            .map(|(table, message)| {
+                JsonValue::Object(vec![
+                    ("table".to_string(), JsonValue::String(table.clone())),
+                    ("message".to_string(), JsonValue::String(message.clone())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+struct LoadDiagnosticsJsonDto<'a> {
+    diagnostics: &'a [(String, String)],
+}
+
+impl JsonDto for LoadDiagnosticsJsonDto<'_> {
+    fn to_json_value(&self) -> JsonValue {
+        JsonValue::Object(vec![(
+            "diagnostics".to_string(),
+            load_diagnostics_json(self.diagnostics),
+        )])
+    }
 }
 
 impl JsonDto for ErrorJsonDto<'_> {
     fn to_json_value(&self) -> JsonValue {
         let error = self.error;
-        JsonValue::Object(vec![
+        let mut fields = vec![
             (
                 "code".to_string(),
                 JsonValue::String(error.code.to_string()),
@@ -6515,7 +6747,14 @@ impl JsonDto for ErrorJsonDto<'_> {
                     .map(|value| JsonValue::String(value.to_string()))
                     .unwrap_or(JsonValue::Null),
             ),
-        ])
+        ];
+        if !self.diagnostics.is_empty() {
+            fields.push((
+                "diagnostics".to_string(),
+                load_diagnostics_json(self.diagnostics),
+            ));
+        }
+        JsonValue::Object(fields)
     }
 }
 

@@ -2,7 +2,7 @@ use crate::errors::{MachoError, Result};
 use crate::export_trie;
 use damsel_core::{
     DyldMetadata, ExportFlags, ExportKind, ExportRecord, ImportBindingKind, ImportBindingRecord,
-    ImportBindingSource, Segment, StubEntry, StubHelperEntry, StubKind,
+    ImportBindingSource, LoadDiagnostic, LoadTable, Segment, StubEntry, StubHelperEntry, StubKind,
 };
 use goblin::mach::exports::{
     EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE, EXPORT_SYMBOL_FLAGS_KIND_MASK,
@@ -63,6 +63,7 @@ pub(crate) fn collect_dyld_metadata(
     macho: &goblin::mach::MachO<'_>,
     bytes: &[u8],
     segments: &[Segment],
+    diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<DyldAnalysis> {
     let image_base = segments
         .iter()
@@ -76,11 +77,21 @@ pub(crate) fn collect_dyld_metadata(
         .map(|segment| segment.address)
         .unwrap_or_default();
     let function_starts = parse_function_starts(bytes, text_base, &macho.load_commands);
-    validate_export_payload_ranges(bytes, &macho.load_commands)?;
-    let exported_symbols = export_trie::exports(bytes, &macho.load_commands, &macho.libs)?
-        .into_iter()
-        .map(|export| build_export_record(export.name, export.offset, &export.info, image_base))
-        .collect::<Vec<_>>();
+    let exported_symbols = match validate_export_payload_ranges(bytes, &macho.load_commands)
+        .and_then(|()| export_trie::exports(bytes, &macho.load_commands, &macho.libs))
+    {
+        Ok(exports) => exports
+            .into_iter()
+            .map(|export| build_export_record(export.name, export.offset, &export.info, image_base))
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            diagnostics.push(LoadDiagnostic {
+                table: LoadTable::ExportTrie,
+                message: format!("export trie skipped: {error}"),
+            });
+            Vec::new()
+        }
+    };
 
     let mut has_rebases = false;
     let mut has_binds = false;
@@ -106,12 +117,18 @@ pub(crate) fn collect_dyld_metadata(
     }
 
     if let Some(linkedit) = chained_fixups {
-        let summary =
-            parse_chained_fixups(bytes, &linkedit, macho.libs.as_slice(), &macho.segments)?;
-        has_binds |= summary.has_binds;
-        has_rebases |= summary.has_rebases;
-        import_hints = summary.import_hints;
-        import_bindings = summary.import_bindings;
+        match parse_chained_fixups(bytes, &linkedit, macho.libs.as_slice(), &macho.segments) {
+            Ok(summary) => {
+                has_binds |= summary.has_binds;
+                has_rebases |= summary.has_rebases;
+                import_hints = summary.import_hints;
+                import_bindings = summary.import_bindings;
+            }
+            Err(error) => diagnostics.push(LoadDiagnostic {
+                table: LoadTable::ChainedFixups,
+                message: format!("chained fixups skipped: {error}"),
+            }),
+        }
     }
 
     import_hints.sort_by_key(|hint| {

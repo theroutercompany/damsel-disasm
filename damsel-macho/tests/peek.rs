@@ -419,6 +419,24 @@ fn header_refusals() -> Vec<(String, Vec<u8>)> {
     add("symtab-stroff-before-symoff", main.clone(), &|b| {
         put_u32(b, symtab + 16, symoff - 1)
     });
+    cases
+}
+
+/// Variants of two thin files whose optional dyld tables (indirect
+/// symbols, chained fixups, export trie, bind streams) are malformed in a
+/// way the headers show. The loader takes each and names the table in a
+/// load diagnostic, so none is refused: each is served from its headers.
+fn table_variants() -> Vec<(String, Vec<u8>)> {
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, bytes: Vec<u8>, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = bytes;
+        edit(&mut bytes);
+        cases.push((name.to_string(), bytes));
+    };
+    let main = fixture_bytes("arm64e-sample");
+    let len = main.len() as u32;
+    let past = len + 4096;
+    let at = |cmd: u32, index: usize| commands_of(&main, cmd)[index];
     let dysymtab = at(LC_DYSYMTAB, 0);
     let indirect = u32_in(&main, dysymtab + 56);
     add("dysymtab-indirect-offset-past-eof", main.clone(), &|b| {
@@ -471,21 +489,26 @@ fn header_refusals() -> Vec<(String, Vec<u8>)> {
     add("dyld-info-export-size-max", info_file.clone(), &|b| {
         put_u32(b, info + 44, u32::MAX)
     });
-    cases.extend(indirect_symbol_refusals());
+    // The chained fixups walk leaves the data segment. This was a refused
+    // file; the loader now skips the table and names it.
+    let data_const = commands_of(&main, LC_SEGMENT_64)
+        .into_iter()
+        .find(|at| &main[at + 8..at + 20] == b"__DATA_CONST")
+        .expect("a data segment");
+    add(
+        "chained-fixups-walk-leaves-the-segment",
+        main.clone(),
+        &|b| put_u64(b, data_const + 48, 0),
+    );
+    cases.extend(indirect_symbol_variants());
     cases
 }
-
-/// What the loader says when a symbol stubs section has a stub size that is
-/// not a positive multiple of 4, and when a section's `reserved1` and size
-/// name indirect symbols past the dysymtab's table.
-const STUB_SIZE_MESSAGE: &str = "invalid symbol stub size";
-const INDIRECT_RANGE_MESSAGE: &str = "Invalid Mach-O indirect symbol index or count";
 
 /// Variants of a file with `__stubs` (36 bytes, stubs of 12), `__got` (2
 /// pointers from indirect symbol 3) and `__la_symbol_ptr` (3 pointers from
 /// indirect symbol 5) over a table of 8 indirect symbols, by (name,
 /// bytes). A name starts with the message the loader gives.
-fn indirect_symbol_refusals() -> Vec<(String, Vec<u8>)> {
+fn indirect_symbol_variants() -> Vec<(String, Vec<u8>)> {
     let base = fixture_bytes("lazy-got-sample");
     let stubs = section_header(&base, "__stubs");
     let got = section_header(&base, "__got");
@@ -499,18 +522,15 @@ fn indirect_symbol_refusals() -> Vec<(String, Vec<u8>)> {
         cases.push((name.to_string(), bytes));
     };
     for size in [1u32, 2, 3, 6, 10, 0xffff_fffe] {
-        add(&format!("{STUB_SIZE_MESSAGE}: stub-size-{size}"), &|b| {
+        add(&format!("stub-size-{size}"), &|b| {
             put_u32(b, stubs + 72, size)
         });
     }
     // The stub size is judged before the range.
-    add(
-        &format!("{STUB_SIZE_MESSAGE}: stub-size-2-and-range-past"),
-        &|b| {
-            put_u32(b, stubs + 72, 2);
-            put_u32(b, stubs + 68, 100);
-        },
-    );
+    add("stub-size-2-and-range-past", &|b| {
+        put_u32(b, stubs + 72, 2);
+        put_u32(b, stubs + 68, 100);
+    });
     for (what, at, reserved1) in [
         ("stubs", stubs, 6u32),
         ("stubs", stubs, 9),
@@ -520,10 +540,9 @@ fn indirect_symbol_refusals() -> Vec<(String, Vec<u8>)> {
         ("la", la, 6),
         ("la", la, u32::MAX),
     ] {
-        add(
-            &format!("{INDIRECT_RANGE_MESSAGE}: {what}-reserved1-{reserved1}"),
-            &|b| put_u32(b, at + 68, reserved1),
-        );
+        add(&format!("{what}-reserved1-{reserved1}"), &|b| {
+            put_u32(b, at + 68, reserved1)
+        });
     }
     for (what, at, size) in [
         ("stubs", stubs, 108u64),
@@ -533,20 +552,14 @@ fn indirect_symbol_refusals() -> Vec<(String, Vec<u8>)> {
         ("la", la, 32),
         ("la", la, u64::MAX),
     ] {
-        add(
-            &format!("{INDIRECT_RANGE_MESSAGE}: {what}-size-{size}"),
-            &|b| put_u64(b, at + 40, size),
-        );
+        add(&format!("{what}-size-{size}"), &|b| {
+            put_u64(b, at + 40, size)
+        });
     }
     // Stubs of 4 bytes: 36 / 4 = 9 entries from 0.
-    add(&format!("{INDIRECT_RANGE_MESSAGE}: stub-size-4"), &|b| {
-        put_u32(b, stubs + 72, 4)
-    });
+    add("stub-size-4", &|b| put_u32(b, stubs + 72, 4));
     // Fewer indirect symbols than the sections use.
-    add(
-        &format!("{INDIRECT_RANGE_MESSAGE}: nindirectsyms-7"),
-        &|b| put_u32(b, dysymtab + 60, 7),
-    );
+    add("nindirectsyms-7", &|b| put_u32(b, dysymtab + 60, 7));
     cases
 }
 
@@ -652,7 +665,7 @@ fn header_oddities() -> Vec<(String, Vec<u8>)> {
         put_u32(b, info + 20, 0);
     });
     // Indirect symbols: sections of `lazy-got-sample` (see
-    // `indirect_symbol_refusals`) that fit the table of 8 to the last
+    // `indirect_symbol_variants`) that fit the table of 8 to the last
     // entry, a stub size of 0 (no stubs), one that is no entry, and
     // sections the indirect symbol rules do not look at.
     let stubs = section_header(&info_file, "__stubs");
@@ -719,6 +732,7 @@ fn header_oddities() -> Vec<(String, Vec<u8>)> {
             put_u32(b, stubs + 72, 2);
         },
     );
+    cases.extend(table_variants());
     cases
 }
 
@@ -729,7 +743,10 @@ fn header_oddities() -> Vec<(String, Vec<u8>)> {
 #[test]
 fn files_refused_for_a_reason_the_headers_show_are_refused_with_the_loaders_error() {
     let cases = header_refusals();
-    assert!(cases.len() > 30, "{} cases", cases.len());
+    // 21 cases remain refusals; the table cases that were refused here
+    // before the loader degraded for them are in `table_variants`, served
+    // by `files_the_loader_takes_are_still_served_from_their_headers`.
+    assert!(cases.len() > 20, "{} cases", cases.len());
     let mut wrong = Vec::new();
     for (name, bytes) in &cases {
         let file = temp_file(bytes);
@@ -737,12 +754,6 @@ fn files_refused_for_a_reason_the_headers_show_are_refused_with_the_loaders_erro
         if by_loader.is_none() {
             wrong.push(format!("{name}: the loader took it"));
             continue;
-        }
-        // A case named for a message is refused with that message.
-        for message in [STUB_SIZE_MESSAGE, INDIRECT_RANGE_MESSAGE] {
-            if name.starts_with(message) && !by_loader.as_deref().unwrap().contains(message) {
-                wrong.push(format!("{name}: the loader said {by_loader:?}"));
-            }
         }
         match MachoStringReader::open(&file.path) {
             Ok(reader) => wrong.push(format!(
@@ -822,26 +833,10 @@ fn files_the_loader_takes_are_still_served_from_their_headers() {
 fn what_the_headers_do_not_show_opens_and_fails_in_the_loader() {
     let main = fixture_bytes("arm64e-sample");
     let symtab = commands_of(&main, LC_SYMTAB)[0];
-    let data_const = commands_of(&main, LC_SEGMENT_64)
-        .into_iter()
-        .find(|at| &main[at + 8..at + 20] == b"__DATA_CONST")
-        .expect("a data segment");
     let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut bad_strings = main.clone();
     put_u32(&mut bad_strings, symtab + 20, u32::MAX);
     cases.push(("string-table-size", bad_strings));
-    let mut no_data = main.clone();
-    put_u64(&mut no_data, data_const + 48, 0);
-    cases.push(("chained-fixups-walk-leaves-the-segment", no_data));
-    // Symbol indexes of the dynamic symbol table and of the stubs, and
-    // the stub helper, are in the payload.
-    for name in [
-        "malformed-dysymtab-indirect",
-        "malformed-stub-helper-size",
-        "malformed-stub-reserved2",
-    ] {
-        cases.push((name, fixture_bytes(name)));
-    }
     for (name, bytes) in &cases {
         let file = temp_file(bytes);
         assert!(load(&file.path).is_err(), "{name}: the loader took it");

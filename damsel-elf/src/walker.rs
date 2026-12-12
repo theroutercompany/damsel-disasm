@@ -459,6 +459,10 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                     object::elf::STT_FUNC | object::elf::STT_GNU_IFUNC
                 );
                 symbols.push(ElfSymbol {
+                    binding: crate::image::ElfBinding::from_raw(st_info >> 4),
+                    visibility: crate::image::ElfVisibility::from_raw(bytes[base + 5]),
+                    kind: crate::image::ElfSymbolType::from_raw(st_info & 0xf),
+                    absolute: shndx == 0xfff1, // SHN_ABS
                     name,
                     address: value,
                     size,

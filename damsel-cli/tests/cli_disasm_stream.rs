@@ -92,9 +92,10 @@ fn disassemblable_fixtures() -> Vec<String> {
         .into_iter()
         .map(|path| path.to_str().expect("utf8 fixture path").to_string())
         .filter(|path| {
-            run(&strings(&["disasm", path, "--section", SECTION]))
-                .status
-                .success()
+            // A file that loads with a diagnostic says so on stderr, which
+            // this test holds empty; it is not one of the well-formed files.
+            let output = run(&strings(&["disasm", path, "--section", SECTION]));
+            output.status.success() && output.stderr.is_empty()
         })
         .collect();
     assert!(

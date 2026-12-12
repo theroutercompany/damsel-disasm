@@ -66,6 +66,14 @@ protocol WorkbenchAPIClient: AnyObject {
         after: UInt64?,
         limit: Int
     ) async throws -> FindBytesResponse
+    /// One page of the imports of an image whose name contains `query`
+    /// (issue 542), by name; `offset` and `limit` cut the page.
+    func imageImports(
+        imageId: String,
+        query: String?,
+        offset: Int,
+        limit: Int
+    ) async throws -> ImportsResponse
 }
 
 extension WorkbenchAPIClient {
@@ -847,6 +855,54 @@ extension DamselAPIClient {
         if let after {
             items.append("after=\(AddressValue(after).requestString)")
         }
+        items.append("limit=\(limit)")
+        return items.joined(separator: "&")
+    }
+}
+
+// MARK: - Imports navigator (issue 542)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no imports route refuses, as for the find-bytes
+    /// route above.
+    func imageImports(
+        imageId: String,
+        query: String?,
+        offset: Int,
+        limit: Int
+    ) async throws -> ImportsResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func imageImports(
+        imageId: String,
+        query: String?,
+        offset: Int,
+        limit: Int
+    ) async throws -> ImportsResponse {
+        guard var components = URLComponents(
+            url: try imageURL(imageId: imageId, suffix: "imports"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            throw DamselClientError.invalidURL("imports")
+        }
+        components.percentEncodedQuery = Self.importsQuery(query: query, offset: offset, limit: limit)
+        guard let url = components.url else {
+            throw DamselClientError.invalidURL("imports")
+        }
+        return try await send(URLRequest(url: url), as: ImportsResponse.self)
+    }
+
+    /// The query of the imports route, percent-encoded. An empty `query`
+    /// is left out, as it names no filter.
+    static func importsQuery(query: String?, offset: Int, limit: Int) -> String {
+        var items: [String] = []
+        if let query, !query.isEmpty {
+            items.append("q=\(uriComponent(query))")
+        }
+        items.append("offset=\(offset)")
         items.append("limit=\(limit)")
         return items.joined(separator: "&")
     }
