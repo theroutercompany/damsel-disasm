@@ -5,14 +5,17 @@ mod codesign;
 mod disasm;
 mod dwarf;
 mod dyld;
+mod dysymtab_symbols;
 mod errors;
 mod export_trie;
 mod kernelcache;
 mod loader;
 mod objc;
+mod object_compat;
 mod peek;
 mod shared_cache;
 mod shared_cache_query;
+mod symbol_strings;
 
 pub use analysis::{
     CodePassError, FunctionBound, IngestError, IngestOptions, IngestOutcome, RecoveryError,

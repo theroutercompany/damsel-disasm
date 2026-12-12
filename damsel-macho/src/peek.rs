@@ -300,7 +300,7 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
     }
     let header = MachHeader64::<Endianness>::parse(prefix, 0).ok()?;
     let endian = header.endian().ok()?;
-    crate::loader::map_selected_architecture(header.cputype(endian), header.cpusubtype(endian))
+    crate::loader::map_selected_architecture(header.cputype(endian).0, header.cpusubtype(endian).0)
         .ok()?;
     // The loader's own check of the entry point arithmetic, which refuses
     // the file before it parses it.
@@ -356,7 +356,9 @@ fn section_table(prefix: &[u8], slice_len: u64) -> Option<Vec<Section>> {
             let address = section.addr(endian);
             let in_empty_segment =
                 crate::loader::segment_without_file_bytes(&segment_name, address, &segments);
-            let file_range = section.file_range(endian).filter(|_| !in_empty_segment);
+            let file_range = section
+                .file_range(endian, u64::from(section.offset(endian)))
+                .filter(|_| !in_empty_segment);
             let (raw_file_offset, raw_file_size) = file_range.unwrap_or((0, 0));
             let file_size =
                 crate::loader::clamped_file_size(raw_file_offset, raw_file_size, slice_len);

@@ -24,6 +24,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case showReferences = "navigation.references_to"
     case nextReference = "navigation.next_reference"
     case previousReference = "navigation.previous_reference"
+    case nextFunction = "navigation.next_function"
+    case previousFunction = "navigation.previous_function"
     case graphSuccessorBlock = "graph.successor_block"
     case graphPredecessorBlock = "graph.predecessor_block"
     case graphNextBlockInLayer = "graph.next_block_in_layer"
@@ -53,6 +55,8 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     // MARK: - Calls panel (issue 402)
     case showCallers = "navigation.show_callers"
     case showCallees = "navigation.show_callees"
+    // MARK: - Search the names of a project (issue 489)
+    case searchNames = "view.search_names"
 }
 
 public struct DamselCommandShortcut: Equatable, Sendable {
@@ -346,6 +350,21 @@ public enum DamselCommandRegistry {
             menuPath: ["Navigate"],
             shortcut: DamselCommandShortcut("g", modifiers: [.command, .control, .shift])
         ),
+        // Go to the next or the previous function of the open project
+        // (MAC-F30). Control with an arrow alone is Mission Control and
+        // the windows of the app, so the keys have Command too.
+        DamselCommandDescriptor(
+            id: .nextFunction,
+            title: "Next Function",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("\u{F701}", modifiers: [.command, .control])
+        ),
+        DamselCommandDescriptor(
+            id: .previousFunction,
+            title: "Previous Function",
+            menuPath: ["Navigate"],
+            shortcut: DamselCommandShortcut("\u{F700}", modifiers: [.command, .control])
+        ),
         // Move the selected block of the graph and go to it (MAC-F09).
         // The arrow keys and Return do the same while the graph has the
         // keyboard. A menu item with a plain arrow or Return shortcut
@@ -515,6 +534,14 @@ public enum DamselCommandRegistry {
             title: "Show Callees",
             menuPath: ["Navigate"]
         ),
+        // Shows the Search list beside the Functions and Strings lists.
+        // It has no shortcut: a free one is not worth the risk of a clash
+        // with the keymap rules.
+        DamselCommandDescriptor(
+            id: .searchNames,
+            title: "Search Names",
+            menuPath: ["View"]
+        ),
     ]
 
     public static func descriptor(for id: DamselCommandID) -> DamselCommandDescriptor {
@@ -563,5 +590,6 @@ public extension Notification.Name {
     static let damselShowCommandPaletteCommand = Notification.Name("DamselShowCommandPaletteCommand")
     static let damselRunDisassemblyCommand = Notification.Name("DamselRunDisassemblyCommand")
     static let damselFocusInstructionFilterCommand = Notification.Name("DamselFocusInstructionFilterCommand")
+    static let damselFocusProjectSearchCommand = Notification.Name("DamselFocusProjectSearchCommand")
     static let damselClearInstructionFilterCommand = Notification.Name("DamselClearInstructionFilterCommand")
 }
