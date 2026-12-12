@@ -135,6 +135,8 @@ pub enum CaptureError {
     ProgramNotFound(String),
     #[error("{0}")]
     ProgramNotElf64(String),
+    #[error("the program {0} has no execute permission for this user")]
+    ProgramNotExecutable(String),
     #[error("{0}")]
     Unwritable(String),
     #[error("{0}")]
@@ -264,6 +266,11 @@ pub struct CaptureReport {
     /// The exit code of the program; `None` when a signal ended it or
     /// it did not end.
     pub exit_status: Option<i32>,
+    /// The signal that ended the program, when one did.
+    pub exit_signal: Option<i32>,
+    /// The signal (SIGINT, SIGTERM or SIGHUP) that `damsel` got and that
+    /// ended the run, when `ended` is `interrupted`.
+    pub interrupted_by_signal: Option<i32>,
     pub ended: Ended,
     pub captures: Vec<CapturedRegion>,
     pub notes: Vec<CaptureNote>,
@@ -306,6 +313,8 @@ enum Event {
         reason: String,
         started: bool,
         exit_code: Option<i32>,
+        #[serde(default)]
+        exit_signal: Option<i32>,
         stops: u64,
     },
 }
@@ -444,12 +453,15 @@ pub fn region_image(arch: &str, address: u64, bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The end of the log: reason, started, exit code, exit signal, stops.
+type LogEnd = (String, bool, Option<i32>, Option<i32>, u64);
+
 /// What the script's log says, before the files are looked at.
 struct Log {
     start: Option<(u32, Option<String>, String)>,
     fatal: Option<(String, Option<String>)>,
     pid: Option<u32>,
-    end: Option<(String, bool, Option<i32>, u64)>,
+    end: Option<LogEnd>,
     captures: Vec<CaptureWire>,
     notes: Vec<CaptureNote>,
     left_out: u64,
@@ -545,8 +557,9 @@ fn read_log(bytes: &[u8], limits: &CaptureLimits) -> Log {
                 reason,
                 started,
                 exit_code,
+                exit_signal,
                 stops,
-            } => log.end = Some((reason, started, exit_code, stops)),
+            } => log.end = Some((reason, started, exit_code, exit_signal, stops)),
         }
     }
     log
@@ -656,6 +669,19 @@ fn resolve_program(name: &OsString) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Whether this user may execute `path` (the answer of the kernel's
+/// `access`; only used to give a specific message, since gdb's own error
+/// for it is hidden).
+#[cfg(target_os = "linux")]
+fn can_execute(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `text` is a NUL-terminated path that lives through the call.
+    unsafe { libc::access(text.as_ptr(), libc::X_OK) == 0 }
+}
+
 /// Check, before gdb starts, that the program exists and is an ELF64 of
 /// a kind this reads. A failure here is a typed error, and nothing is
 /// created.
@@ -680,7 +706,12 @@ fn check_program(program: &[OsString]) -> Result<(), CaptureError> {
             file.take(20)
                 .read_to_end(&mut header)
                 .map_err(|error| CaptureError::ProgramNotElf64(format!("{shown_name}: {error}")))?;
-            check_header(&shown_name, &header)
+            check_header(&shown_name, &header)?;
+            if can_execute(&path) {
+                Ok(())
+            } else {
+                Err(CaptureError::ProgramNotExecutable(shown_name))
+            }
         }
         Ok(crate::linux::Opened::Other(_)) => Err(CaptureError::ProgramNotElf64(format!(
             "{shown_name} is not a regular file"
@@ -826,6 +857,8 @@ fn finish(
     limits: &CaptureLimits,
     forced: Option<Ended>,
     gdb_exit: Option<i32>,
+    interrupted_by: Option<i32>,
+    run_notes: Vec<CaptureNote>,
 ) -> Result<CaptureReport, CaptureError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -856,8 +889,9 @@ fn finish(
                 .to_string(),
         ));
     }
-    let timeout_stops = log.end.as_ref().map_or(0, |end| end.3);
+    let timeout_stops = log.end.as_ref().map_or(0, |end| end.4);
     let mut notes = log.notes;
+    notes.extend(run_notes);
     if log.cut {
         notes.push(CaptureNote {
             kind: "log_cut".to_string(),
@@ -937,24 +971,27 @@ fn finish(
             ..CaptureNote::default()
         });
     }
-    let (ended, exit_status, stops) = match log.end {
-        _ if forced.is_some() => (forced.unwrap_or(Ended::Timeout), None, timeout_stops),
-        Some((reason, true, exit_code, stops)) => (
+    let (ended, exit_status, exit_signal, stops) = match log.end {
+        _ if forced.is_some() => (forced.unwrap_or(Ended::Timeout), None, None, timeout_stops),
+        Some((reason, true, exit_code, exit_signal, stops)) => (
             if reason == "limit" {
                 Ended::Limit
             } else {
                 Ended::Exited
             },
             exit_code,
+            exit_signal,
             stops,
         ),
-        _ => (Ended::GdbStopped, None, 0),
+        _ => (Ended::GdbStopped, None, None, 0),
     };
     Ok(CaptureReport {
         script_version,
         gdb_version,
         arch,
         exit_status,
+        exit_signal,
+        interrupted_by_signal: interrupted_by,
         ended,
         captures,
         notes,
@@ -968,7 +1005,7 @@ fn finish(
 mod linux_run {
     use super::*;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::Instant;
 
     fn signal(pid: u32, signal: i32) {
@@ -979,11 +1016,12 @@ mod linux_run {
         }
     }
 
-    /// Set by the handler of SIGINT, SIGTERM and SIGHUP: the run is to end.
-    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    /// Set by the handler of SIGINT, SIGTERM and SIGHUP to the number of
+    /// the signal: the run is to end. 0 while none came.
+    static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-    extern "C" fn on_signal(_: libc::c_int) {
-        INTERRUPTED.store(true, Ordering::Relaxed);
+    extern "C" fn on_signal(number: libc::c_int) {
+        INTERRUPTED.store(number, Ordering::Relaxed);
     }
 
     /// The handlers of the three signals while a run is going, and the
@@ -994,12 +1032,20 @@ mod linux_run {
 
     impl Handlers {
         fn install() -> Self {
-            INTERRUPTED.store(false, Ordering::Relaxed);
+            INTERRUPTED.store(0, Ordering::Relaxed);
             let mut old = Vec::new();
             for number in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 // SAFETY: the action is zeroed and then given a handler that
                 // only stores to an atomic; `previous` is written by the call.
                 unsafe {
+                    // A signal the caller ignores (as `nohup` does) stays
+                    // ignored.
+                    let mut current: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(number, std::ptr::null(), &mut current) == 0
+                        && current.sa_sigaction == libc::SIG_IGN
+                    {
+                        continue;
+                    }
                     let mut action: libc::sigaction = std::mem::zeroed();
                     action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
                     libc::sigemptyset(&mut action.sa_mask);
@@ -1024,28 +1070,50 @@ mod linux_run {
         }
     }
 
-    /// `(parent, start time)` of process `pid`, from its stat line. The
-    /// start time tells a process from a later one with the same number.
-    fn stat_of(pid: u32) -> Option<(u32, u64)> {
+    /// `(state, parent, start time)` of process `pid`, from its stat
+    /// line. The start time tells a process from a later one with the
+    /// same number.
+    fn stat_full(pid: u32) -> Option<(u8, u32, u64)> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The name can hold anything, up to the last closing bracket.
         let after = stat.get(stat.rfind(')')? + 1..)?;
         let mut fields = after.split_whitespace();
-        let parent = fields.nth(1)?.parse().ok()?;
+        let state = *fields.next()?.as_bytes().first()?;
+        let parent = fields.next()?.parse().ok()?;
         let start = fields.nth(17)?.parse().ok()?;
-        Some((parent, start))
+        Some((state, parent, start))
+    }
+
+    /// `(parent, start time)` of process `pid`.
+    fn stat_of(pid: u32) -> Option<(u32, u64)> {
+        stat_full(pid).map(|(_, parent, start)| (parent, start))
+    }
+
+    /// Whether `pid` is still the process that started at `start` and has
+    /// not ended (a zombie has).
+    fn running_since(pid: u32, start: u64) -> bool {
+        stat_full(pid).is_some_and(|(state, _, now)| now == start && !matches!(state, b'Z' | b'X'))
     }
 
     /// Most processes that are looked at when ending a run.
-    const MAX_PROCESSES: usize = 4096;
+    pub(super) const MAX_PROCESSES: usize = 4096;
+    /// Most rounds of looking for processes that were made meanwhile.
+    const MAX_ROUNDS: usize = 50;
 
-    /// The processes below `root`, with their start times.
-    fn descendants(root: u32) -> Vec<(u32, u64)> {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
+    /// The parents of the processes that have not ended, as
+    /// `parent -> [(pid, start time)]`, from one look at `/proc`, and
+    /// whether the look stopped at its bound.
+    fn family() -> (std::collections::HashMap<u32, Vec<(u32, u64)>>, bool) {
         let mut family = std::collections::HashMap::<u32, Vec<(u32, u64)>>::new();
-        for entry in entries.flatten().take(10 * MAX_PROCESSES) {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return (family, false);
+        };
+        let mut cut = false;
+        for (at, entry) in entries.flatten().enumerate() {
+            if at >= 10 * MAX_PROCESSES {
+                cut = true;
+                break;
+            }
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -1053,21 +1121,78 @@ mod linux_run {
             else {
                 continue;
             };
-            if let Some((parent, start)) = stat_of(pid) {
+            if let Some((state, parent, start)) = stat_full(pid)
+                && !matches!(state, b'Z' | b'X')
+            {
                 family.entry(parent).or_default().push((pid, start));
             }
         }
-        let mut found = Vec::new();
-        let mut queue = vec![root];
+        (family, cut)
+    }
+
+    /// The processes below `roots` in `family` (at most `MAX_PROCESSES`),
+    /// and whether the bound cut the walk.
+    pub(super) fn below(
+        family: &std::collections::HashMap<u32, Vec<(u32, u64)>>,
+        roots: &[u32],
+    ) -> (Vec<(u32, u64)>, bool) {
+        let mut found: Vec<(u32, u64)> = Vec::new();
+        let mut queue = roots.to_vec();
+        let mut cut = false;
         while let Some(parent) = queue.pop() {
-            for (pid, start) in family.get(&parent).into_iter().flatten() {
-                if found.len() < MAX_PROCESSES {
-                    found.push((*pid, *start));
-                    queue.push(*pid);
+            for entry in family.get(&parent).into_iter().flatten() {
+                if found.len() >= MAX_PROCESSES {
+                    cut = true;
+                } else if !found.contains(entry) {
+                    found.push(*entry);
+                    queue.push(entry.0);
                 }
             }
         }
-        found
+        (found, cut)
+    }
+
+    /// The processes below `root`, with their start times, and whether
+    /// the bounds cut the look.
+    #[cfg(test)]
+    pub(super) fn descendants(root: u32) -> (Vec<(u32, u64)>, bool) {
+        let (family, cut_look) = family();
+        let (found, cut_walk) = below(&family, &[root]);
+        (found, cut_look || cut_walk)
+    }
+    /// Stop every process below gdb (and below the ones already known),
+    /// again and again until a look finds none that is new: a process
+    /// that is stopped cannot fork, so what it forked before is found by
+    /// the next look. The processes are added to `known`.
+    fn stop_family(gdb: Option<u32>, known: &mut Vec<(u32, u64)>, cut: &mut bool) {
+        for _ in 0..MAX_ROUNDS {
+            let (family, cut_look) = family();
+            let mut roots: Vec<u32> = gdb.into_iter().collect();
+            roots.extend(
+                known
+                    .iter()
+                    .filter(|(pid, start)| running_since(*pid, *start))
+                    .map(|(pid, _)| *pid),
+            );
+            let (found, cut_walk) = below(&family, &roots);
+            *cut |= cut_look || cut_walk;
+            let fresh: Vec<(u32, u64)> = found
+                .into_iter()
+                .filter(|entry| !known.contains(entry))
+                .collect();
+            if fresh.is_empty() {
+                return;
+            }
+            for entry in fresh {
+                signal(entry.0, libc::SIGSTOP);
+                if known.len() < MAX_PROCESSES {
+                    known.push(entry);
+                } else {
+                    *cut = true;
+                }
+            }
+        }
+        *cut = true;
     }
 
     /// Whether this gdb can run Python scripts.
@@ -1120,7 +1245,8 @@ mod linux_run {
         let (script, driver) = prepare_dir(out)?;
         let mut command = Command::new(&gdb);
         // gdb ends with `damsel`, even when `damsel` is killed: it gets
-        // SIGTERM, which makes it kill the program it started.
+        // SIGTERM, which makes it kill the program it started and what is
+        // below it.
         {
             use std::os::unix::process::CommandExt;
             let parent = std::process::id() as libc::pid_t;
@@ -1129,6 +1255,13 @@ mod linux_run {
             unsafe {
                 command.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // A process whose parent exits is handed to gdb and not
+                    // to init, so that it stays below gdb and is ended with
+                    // it. The setting survives `execve` and is not passed to
+                    // the children.
+                    if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     if libc::getppid() != parent {
@@ -1158,10 +1291,11 @@ mod linux_run {
         let deadline = Instant::now() + Duration::from_secs(limits.timeout_seconds);
         let events = out.join(EVENTS_FILE);
         let mut forced = None;
+        let mut run_notes = Vec::new();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if INTERRUPTED.load(Ordering::Relaxed) => {
+                Ok(None) if INTERRUPTED.load(Ordering::Relaxed) != 0 => {
                     forced = Some(Ended::Interrupted);
                     break None;
                 }
@@ -1173,30 +1307,46 @@ mod linux_run {
                     break None;
                 }
                 Err(error) => {
-                    end_run(&mut child, &events);
+                    end_run(&mut child, &events, &mut run_notes);
                     return Err(CaptureError::ToolUnusable(error.to_string()));
                 }
             }
         };
         if forced.is_some() {
-            end_run(&mut child, &events);
+            end_run(&mut child, &events, &mut run_notes);
         }
+        let interrupted_by = match (forced, INTERRUPTED.load(Ordering::Relaxed)) {
+            (Some(Ended::Interrupted), number) if number != 0 => Some(number),
+            _ => None,
+        };
         drop(handlers);
         let (bytes, cut) = read_prefix(&events, MAX_EVENTS_BYTES).unwrap_or_default();
         let mut log = read_log(&bytes, limits);
         log.cut = cut;
         let gdb_exit = status.and_then(|status| status.code());
-        finish(log, out, limits, forced, gdb_exit)
+        finish(
+            log,
+            out,
+            limits,
+            forced,
+            gdb_exit,
+            interrupted_by,
+            run_notes,
+        )
     }
 
-    /// End gdb, and with it the program and its children: first by
-    /// asking (gdb kills what it started when it is asked to end), then,
-    /// after a few seconds, by killing gdb. The processes below gdb are
-    /// looked up first and any that is left afterwards is killed, so that
-    /// nothing is left running, whichever way gdb ended.
-    fn end_run(child: &mut std::process::Child, events: &Path) {
+    /// End gdb, and with it the program and what it started: every
+    /// process below gdb is stopped first (again until a look finds no new
+    /// one, so that nothing forks meanwhile), gdb is asked to end (it kills
+    /// what it started when it is asked to end), and after a few seconds
+    /// it is killed. Then everything that was found is killed, and the
+    /// look is repeated until none is left. A process whose parent
+    /// exited is below gdb, which is its subreaper.
+    fn end_run(child: &mut std::process::Child, events: &Path, notes: &mut Vec<CaptureNote>) {
         let gdb = child.id();
-        let below = descendants(gdb);
+        let mut known = Vec::new();
+        let mut cut = false;
+        stop_family(Some(gdb), &mut known, &mut cut);
         signal(gdb, libc::SIGTERM);
         let until = Instant::now() + Duration::from_secs(3);
         let mut ended = false;
@@ -1220,11 +1370,29 @@ mod linux_run {
             let _ = child.wait();
         }
         // gdb ends what it follows when it quits; this is for what it
-        // did not reach.
-        for (pid, start) in below {
-            if stat_of(pid).is_some_and(|(_, now)| now == start) {
-                signal(pid, libc::SIGKILL);
+        // did not reach. The pid of gdb is not looked at once it is
+        // reaped: the number can be used again.
+        for _ in 0..MAX_ROUNDS {
+            stop_family(None, &mut known, &mut cut);
+            for (pid, start) in &known {
+                if running_since(*pid, *start) {
+                    signal(*pid, libc::SIGKILL);
+                }
             }
+            if !known.iter().any(|(pid, start)| running_since(*pid, *start)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if cut {
+            notes.push(CaptureNote {
+                kind: "process_walk_bounded".to_string(),
+                why: Some(format!(
+                    "more than {MAX_PROCESSES} processes below gdb, or a look at /proc that took more than {MAX_ROUNDS} rounds or {} entries: a process may have been left running",
+                    10 * MAX_PROCESSES
+                )),
+                ..CaptureNote::default()
+            });
         }
     }
 }
@@ -1364,6 +1532,32 @@ mod tests {
         let log = read_log(line.as_bytes(), &CaptureLimits::default());
         assert!(log.captures.is_empty());
         assert_eq!(log.left_out, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_walk_below_gdb_follows_orphans_and_stops_at_its_bound() {
+        use super::linux_run::{MAX_PROCESSES, below, descendants};
+        // A chain longer than the bound: the walk stops, and says so.
+        let mut family = std::collections::HashMap::new();
+        for pid in 1..=(MAX_PROCESSES as u32 + 10) {
+            family.insert(pid, vec![(pid + 1, u64::from(pid))]);
+        }
+        let (found, cut) = below(&family, &[1]);
+        assert_eq!(found.len(), MAX_PROCESSES);
+        assert!(cut);
+        let (found, cut) = below(&family, &[MAX_PROCESSES as u32 + 5]);
+        assert_eq!(found.len(), 6);
+        assert!(!cut);
+        // The real /proc: a child of this process is found, below it.
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("sleep");
+        let (found, _) = descendants(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found.iter().any(|(pid, _)| *pid == child.id()), "{found:?}");
     }
 
     #[test]

@@ -9,6 +9,7 @@
 #   mmap                     map memory that is writable and executable
 #   mremap                   move memory that is writable and executable
 #   personality              READ_IMPLIES_EXEC (noted, not captured)
+#   munmap                   only to forget that the memory was writable
 #
 # The calls are caught by number, from the table below: the name table
 # of a gdb differs by architecture (gdb 15.1 on arm64 has no
@@ -24,7 +25,9 @@
 # system calls in a child that it keeps (detach-on-fork off), and the
 # program that waits for such a child would not go on. The fork is
 # noted. When gdb ends (the time limit, a signal to damsel, damsel
-# killed) every process below it is ended too.
+# killed, the program exits) every process below it is ended too: damsel
+# makes gdb the subreaper of its processes, so one whose parent has exited
+# is still below gdb.
 #
 # The program controls how many calls it makes, which memory they name
 # and every string gdb knows about it, so everything here is bounded:
@@ -40,6 +43,8 @@ import hashlib
 import json
 import os
 import re
+import signal as signals
+import time
 
 SCRIPT_VERSION = 1
 
@@ -68,15 +73,19 @@ MAX_MAPS_BYTES = 8 * 1024 * 1024
 MAX_NOTES = 200
 MAX_EVER_RANGES = 2048
 MAX_PENDING = 4096
+MAX_PROC_ENTRIES = 50000
+MAX_ROUNDS = 50
 PAGE = os.sysconf("SC_PAGE_SIZE")
 
 PROT_WRITE = 2
 PROT_EXEC = 4
 MAP_SHARED = 1
 MAP_ANONYMOUS = 0x20
+MAP_FIXED = 0x10
+MREMAP_DONTUNMAP = 4
 READ_IMPLIES_EXEC = 0x0400000
 
-SYSCALLS = ["mprotect", "pkey_mprotect", "mmap", "mremap", "personality"]
+SYSCALLS = ["mprotect", "pkey_mprotect", "mmap", "mremap", "personality", "munmap"]
 # System call numbers of the calls, by architecture. A program that calls
 # the 32-bit interface of an x86-64 kernel (`int 0x80`) or the x32
 # interface uses other numbers, and is not caught.
@@ -87,6 +96,7 @@ SYSCALL_NUMBERS = {
         25: "mremap",
         329: "pkey_mprotect",
         135: "personality",
+        11: "munmap",
     },
     "aarch64": {
         222: "mmap",
@@ -94,6 +104,7 @@ SYSCALL_NUMBERS = {
         216: "mremap",
         288: "pkey_mprotect",
         92: "personality",
+        215: "munmap",
     },
 }
 ARGUMENT_REGISTERS = {
@@ -115,7 +126,13 @@ state = {
     "ever_full": False,
     "forks": 0,
 }
-last_stop = {"catchpoint": False, "fork": False, "exited": False, "code": None}
+last_stop = {
+    "catchpoint": False,
+    "fork": False,
+    "exited": False,
+    "code": None,
+    "signal": None,
+}
 # Ranges of memory that were writable at some point, by process: sorted
 # (start, end) pairs, kept to MAX_EVER_RANGES.
 ever_writable = {}
@@ -150,6 +167,14 @@ def on_stop(event):
 def on_exit(event):
     last_stop["exited"] = True
     last_stop["code"] = getattr(event, "exit_code", None)
+    if last_stop["code"] is None:
+        # A program that a signal ended has no exit code; gdb keeps the
+        # signal in $_exitsignal.
+        try:
+            number = gdb.convenience_variable("_exitsignal")
+            last_stop["signal"] = None if number is None else int(number)
+        except (gdb.error, ValueError, TypeError):
+            pass
 
 
 gdb.events.stop.connect(on_stop)
@@ -321,6 +346,32 @@ def remember_writable(pid, address, length):
             )
 
 
+def forget_writable(pid, address, length):
+    """Note that [address, address+length) holds nothing that was
+    writable any more (it was unmapped or replaced)."""
+    if length <= 0:
+        return
+    low, high = span(address, length)
+    ranges = ever_writable.get(pid)
+    if not ranges:
+        return
+    at = bisect.bisect_left(ranges, (low,))
+    if at > 0:
+        at -= 1
+    kept = []
+    while at < len(ranges) and ranges[at][0] < high:
+        start, end = ranges.pop(at)
+        if end <= low:
+            kept.append((start, end))
+            continue
+        if start < low:
+            kept.append((start, low))
+        if end > high:
+            kept.append((high, end))
+    for piece in kept:
+        bisect.insort(ranges, piece)
+
+
 def was_writable(pid, low, high):
     """The parts of [low, high) that were writable at some point."""
     out = []
@@ -362,20 +413,23 @@ def flip_runs(maps, pid, address, length):
 
 def read_runs(inferior, start, want):
     """The bytes of [start, start+want) as (address, bytes) runs, and the
-    number of unreadable bytes. A page that cannot be read (past the end
-    of a file, say) ends a run and does not drop the others."""
+    unreadable runs as (address, size). A page that cannot be read (past
+    the end of a file, say) ends a run and does not drop the others."""
     try:
-        return [(start, bytes(inferior.read_memory(start, want)))], 0
+        return [(start, bytes(inferior.read_memory(start, want)))], []
     except gdb.MemoryError:
         pass
     runs = []
     current = None
-    missing = 0
+    missing = []
     for address in range(start, start + want, PAGE):
         try:
             page = bytes(inferior.read_memory(address, PAGE))
         except gdb.MemoryError:
-            missing += PAGE
+            if missing and missing[-1][0] + missing[-1][1] == address:
+                missing[-1] = (missing[-1][0], missing[-1][1] + PAGE)
+            else:
+                missing.append((address, PAGE))
             current = None
             continue
         if current is None:
@@ -403,11 +457,11 @@ def capture(syscall, kind, runs, new_prot, thread, maps):
             note("capture_left_out", address=start, size=size, why="limit_bytes")
             return "bytes", made
         pieces, missing = read_runs(inferior, start, want)
-        if missing:
+        for address, size_left in missing:
             note(
                 "capture_left_out",
-                address=start,
-                size=missing,
+                address=address,
+                size=size_left,
                 why="unreadable",
                 syscall=syscall,
             )
@@ -529,19 +583,41 @@ def memory_file_note(inferior, thread, fd):
         )
 
 
+def follow_move(pid, pending, new_address):
+    """A mremap that moved memory: what was writable there is writable
+    history at the new address, and gone from the old one (unless the
+    old mapping stays, MREMAP_DONTUNMAP)."""
+    low, high = pending["old"]
+    if new_address == low:
+        return
+    for start, end in pending["pieces"]:
+        offset = start - low
+        length = min(end - start, pending["new_size"] - offset)
+        if length > 0:
+            remember_writable(pid, new_address + offset, length)
+    if not pending["flags"] & MREMAP_DONTUNMAP:
+        forget_writable(pid, low, high - low)
+
+
 def finish_call(key, pending, frame, inferior, thread):
     """The stop where a call that was seen to begin has returned."""
     result = signed(register(frame, "rax" if arch == "i386:x86-64" else "x0"))
     failed = -4096 < result < 0
     syscall = pending["syscall"]
+    if syscall == "munmap":
+        if not failed:
+            forget_writable(inferior.pid, *pending["forget"])
+        return None
     if syscall == "mmap":
         if failed:
             return None
+        address = result & 0xFFFFFFFFFFFFFFFF
+        if pending["fixed"]:
+            forget_writable(inferior.pid, address, pending["size"])
         if pending["prot"] & PROT_WRITE:
-            remember_writable(inferior.pid, result & 0xFFFFFFFFFFFFFFFF, pending["size"])
+            remember_writable(inferior.pid, address, pending["size"])
         if not (pending["prot"] & PROT_WRITE and pending["prot"] & PROT_EXEC):
             return None
-        address = result & 0xFFFFFFFFFFFFFFFF
         if pending["anonymous"]:
             note(
                 "writable_and_executable_mapping",
@@ -564,7 +640,13 @@ def finish_call(key, pending, frame, inferior, thread):
             return None
         hit, _ = capture("mmap", "writable_and_executable", runs, pending["prot"], thread, maps)
         return hit
-    # mprotect, pkey_mprotect, mremap: judge the captures made at the entry.
+    # mprotect, pkey_mprotect, mremap: the history, then judge the captures
+    # made at the entry.
+    if not failed:
+        if pending.get("remember"):
+            remember_writable(inferior.pid, *pending["remember"])
+        if syscall == "mremap":
+            follow_move(inferior.pid, pending, result & 0xFFFFFFFFFFFFFFFF)
     for made in pending["captures"]:
         outcome = {}
         if failed:
@@ -625,9 +707,9 @@ def handle():
         fd = args[4] & 0xFFFFFFFF
         if fd >= 1 << 31:
             fd -= 1 << 32
-        if prot & PROT_WRITE and args[1] > 0:
+        if args[1] > 0 and (prot & PROT_WRITE or flags & MAP_FIXED):
             anonymous = bool(flags & MAP_ANONYMOUS)
-            if flags & MAP_SHARED and not anonymous and fd >= 0:
+            if prot & PROT_WRITE and flags & MAP_SHARED and not anonymous and fd >= 0:
                 memory_file_note(inferior, thread, fd)
             keep_pending(
                 key,
@@ -636,13 +718,30 @@ def handle():
                     "size": args[1],
                     "prot": prot,
                     "anonymous": anonymous,
+                    "fixed": bool(flags & MAP_FIXED),
                 },
+            )
+        return
+    if syscall == "munmap":
+        if args[1] > 0 and not args[0] % PAGE:
+            keep_pending(
+                key, {"syscall": "munmap", "forget": (args[0], args[1])}
             )
         return
     maps = read_maps(inferior.pid)
     if maps is None:
         note("maps_unreadable", syscall=syscall, pid=inferior.pid)
         return
+    # Whatever of the range is writable now has been writable: this is
+    # what makes a flip in two steps (RW, R, RX) of the heap, .data, the
+    # stack or moved memory seen, with no call that made it writable.
+    pieces = []
+    if args[1] and not args[0] % PAGE:
+        for run in pages_of(maps, args[0], args[1], "w"):
+            remember_writable(inferior.pid, run[0], run[1] - run[0])
+        if syscall == "mremap":
+            low, high = span(args[0], args[1])
+            pieces = was_writable(inferior.pid, low, high)
     found = classify(syscall, args, maps, inferior.pid)
     hit = None
     made = []
@@ -650,17 +749,29 @@ def handle():
         kind_name, runs, prot = found
         hit, made = capture(syscall, kind_name, runs, prot, thread, maps)
     prot = args[2] & 0xFFFFFFFF if syscall != "mremap" else None
-    if syscall != "mremap" and prot & PROT_WRITE:
-        remember_writable(inferior.pid, args[0], args[1])
-    if made:
-        keep_pending(
-            key,
-            {
-                "syscall": syscall,
-                "captures": made,
-                "verify": syscall != "mremap" and not prot & PROT_WRITE,
-            },
-        )
+    # A call that asks for write makes the range writable only if it
+    # succeeds: it is remembered at its return.
+    remember = None
+    if (
+        syscall != "mremap"
+        and prot & PROT_WRITE
+        and args[1]
+        and not args[0] % PAGE
+    ):
+        remember = (args[0], args[1])
+    if made or remember or pieces:
+        entry = {
+            "syscall": syscall,
+            "captures": made,
+            "verify": syscall != "mremap" and not prot & PROT_WRITE,
+            "remember": remember,
+        }
+        if syscall == "mremap":
+            entry["pieces"] = pieces
+            entry["old"] = span(args[0], args[1])
+            entry["new_size"] = args[2]
+            entry["flags"] = args[3]
+        keep_pending(key, entry)
     return hit
 
 
@@ -672,13 +783,18 @@ def stop_catching(reason, **fields):
 
 
 def processes_below(root):
-    """The pids of the processes below `root`, by their parents in /proc."""
+    """The processes below `root` that have not ended, as (pid, start
+    time) pairs, by their parents in /proc, and whether a bound cut the
+    look."""
     children = {}
+    cut = False
     try:
         names = os.listdir("/proc")
     except OSError:
-        return []
-    for name in names[:50000]:
+        return [], False
+    if len(names) > MAX_PROC_ENTRIES:
+        cut = True
+    for name in names[:MAX_PROC_ENTRIES]:
         if not name.isdigit():
             continue
         try:
@@ -687,23 +803,87 @@ def processes_below(root):
         except OSError:
             continue
         fields = stat[stat.rfind(")") + 1 :].split()
-        if len(fields) > 1 and fields[1].isdigit():
-            children.setdefault(int(fields[1]), []).append(int(name))
+        if len(fields) > 19 and fields[1].isdigit() and fields[0] not in ("Z", "X"):
+            children.setdefault(int(fields[1]), []).append((int(name), fields[19]))
     found = []
     queue = [root]
-    while queue and len(found) < MAX_PENDING:
-        for pid in children.get(queue.pop(), []):
-            found.append(pid)
-            queue.append(pid)
-    return found
+    while queue:
+        for entry in children.get(queue.pop(), []):
+            if len(found) >= MAX_PENDING:
+                cut = True
+            elif entry not in found:
+                found.append(entry)
+                queue.append(entry[0])
+    return found, cut
+
+
+def start_time(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            stat = handle.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return None
+    fields = stat[stat.rfind(")") + 1 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def signal_process(entry, number):
+    """Send `number` to the process, if it is still the one that was
+    seen (a number can be used again)."""
+    if start_time(entry[0]) != entry[1]:
+        return
+    try:
+        os.kill(entry[0], number)
+    except OSError:
+        pass
 
 
 def on_gdb_exiting(event):
-    """gdb is ending (it was asked to, or damsel was): what the program
-    started goes with it."""
-    for pid in processes_below(os.getpid()):
+    """gdb is ending (it was asked to, or damsel was, or the program
+    exited): what the program started goes with it, including what its
+    children started and left. Everything below gdb is stopped, again
+    until a look finds nothing new (a stopped process cannot fork), then
+    killed, and the look is repeated until nothing is left."""
+    me = os.getpid()
+    known = []
+    cut = False
+    for _ in range(MAX_ROUNDS):
+        found, bounded = processes_below(me)
+        cut = cut or bounded
+        fresh = [entry for entry in found if entry not in known]
+        if not fresh:
+            break
+        for entry in fresh:
+            signal_process(entry, signals.SIGSTOP)
+            known.append(entry)
+    else:
+        cut = True
+    for _ in range(MAX_ROUNDS):
+        for entry in known:
+            signal_process(entry, signals.SIGKILL)
+        found, bounded = processes_below(me)
+        cut = cut or bounded
+        if not found:
+            break
+        for entry in found:
+            if entry not in known:
+                signal_process(entry, signals.SIGSTOP)
+                known.append(entry)
+        time.sleep(0.01)
+    if cut:
         try:
-            os.kill(pid, 9)
+            with open(os.path.join(OUT, "capture.jsonl"), "a") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "event": "note",
+                            "kind": "process_walk_bounded",
+                            "why": "more processes below gdb than are looked at, or too many rounds: a process may have been left running",
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
         except OSError:
             pass
 
@@ -757,6 +937,7 @@ def finish():
         reason=state["reason"],
         started=state["started"],
         exit_code=last_stop["code"],
+        exit_signal=last_stop["signal"],
         captures=state["captures"],
         bytes=state["bytes"],
         stops=state["stops"],

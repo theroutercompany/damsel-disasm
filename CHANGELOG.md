@@ -20,10 +20,14 @@ GitHub prerelease conventions:
   unpacked code. Limits for captures, bytes per region, bytes in all,
   stops and time. It is an unpacking and inspection aid; it changes
   nothing in the program. Calls are caught by number (so arm64 works),
-  flips in two steps (RW, R, RX) are caught, a failed call is marked,
-  unreadable pages do not drop the rest, and nothing is left running
-  when the time limit passes or `damsel` is stopped or killed. A forked
-  child is not followed (noted). Needs gdb with Python on Linux, tested
+  flips in two steps (RW, R, RX) are caught for any memory that was
+  writable at a call (mapped, heap, `.data`, stack, moved by `mremap`),
+  a failed call is marked, unreadable pages do not drop the rest, and
+  nothing is left running (double-forked processes included, as gdb is
+  their subreaper) when the program exits, the time limit passes, or
+  `damsel` is stopped or killed. A run that SIGINT, SIGTERM or SIGHUP
+  ended exits with 130, 143 or 129 after its report, and a program that
+  a signal ended says which. A forked child is not followed (noted). Needs gdb with Python on Linux, tested
   with gdb 15.1 on x86-64 and arm64.
 - Decompiler: a direct call to an imported function that never returns
   (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,

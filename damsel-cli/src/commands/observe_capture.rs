@@ -37,6 +37,9 @@ fn map_capture_error(error: CaptureError) -> CliRunError {
         }
         CaptureError::ProgramNotFound(_) => CliRunError::command("program_not_found", message),
         CaptureError::ProgramNotElf64(_) => CliRunError::command("program_not_elf64", message),
+        CaptureError::ProgramNotExecutable(_) => {
+            CliRunError::command("program_not_executable", message)
+        }
         CaptureError::Unwritable(_) => CliRunError::command("capture_unwritable", message),
         CaptureError::Events(_) => CliRunError::command("capture_unreadable", message),
     }
@@ -86,11 +89,39 @@ pub(crate) fn handle_capture(
         write_text(&whole, std::io::stdout().lock())
     };
     match written {
-        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(CliRunError::command(
-            "output_failed",
-            format!("cannot write the report: {error}"),
-        )),
-        _ => Ok(()),
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            return Err(CliRunError::command(
+                "output_failed",
+                format!("cannot write the report: {error}"),
+            ));
+        }
+        _ => {}
+    }
+    // A run that a signal cut short is not a full run: the exit status
+    // is the shell's (128 + the signal), after the report is written.
+    if let Some(number) = report.interrupted_by_signal {
+        std::process::exit(128 + number);
+    }
+    Ok(())
+}
+
+/// The name of a signal number, for the common ones.
+fn signal_name(number: i32) -> &'static str {
+    match number {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => "a signal with no common name",
     }
 }
 
@@ -103,22 +134,33 @@ fn write_json(whole: &Whole<'_>, out: impl std::io::Write) -> std::io::Result<()
 }
 
 fn ended_text(report: &CaptureReport, limits: &CaptureLimits) -> String {
-    let status = report.exit_status.map_or_else(
-        || "no exit status".to_string(),
-        |code| format!("exit status {code}"),
-    );
+    let status = match (report.exit_status, report.exit_signal) {
+        (Some(code), _) => format!("exit status {code}"),
+        (None, Some(number)) => format!("ended by signal {number} ({})", signal_name(number)),
+        (None, None) => "no exit status".to_string(),
+    };
     match report.ended {
+        Ended::Exited if report.exit_status.is_none() && report.exit_signal.is_some() => {
+            format!("the program was {status}")
+        }
         Ended::Exited => format!("the program exited ({status})"),
         Ended::Limit => {
-            format!("a limit ended the catching; the program ran on untraced and exited ({status})")
+            format!("a limit ended the catching; the program ran on untraced and ended ({status})")
         }
         Ended::Timeout => format!(
             "the time limit of {} s ended the run: gdb and the program were stopped",
             limits.timeout_seconds
         ),
-        Ended::Interrupted => {
-            "damsel was asked to stop (a signal): gdb and the program were stopped".to_string()
-        }
+        Ended::Interrupted => format!(
+            "damsel was asked to stop (signal {}): gdb and the program were stopped; the exit status is {}",
+            report.interrupted_by_signal.map_or_else(
+                || "unknown".to_string(),
+                |number| format!("{number}, {}", signal_name(number))
+            ),
+            report
+                .interrupted_by_signal
+                .map_or_else(|| "0".to_string(), |number| (128 + number).to_string())
+        ),
         Ended::GdbStopped => {
             "gdb ended before the program did and before the script said so".to_string()
         }
