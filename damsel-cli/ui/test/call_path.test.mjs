@@ -335,7 +335,7 @@ test("call_path_round_caps_the_asks_even_when_each_answer_moves", async () => {
 test("a_path_longer_than_the_cap_is_drawn_with_an_elision", async () => {
   const { callPathVisibleSteps } = await loadApp();
   assert.equal(typeof callPathVisibleSteps, "function");
-  const steps = (count) => Array.from({ length: count }, (_, at) => step(`0x${at + 1}`, "f", `0x${at + 1}`));
+  const steps = (count) => Array.from({ length: count }, (_, at) => step(`0x${(at + 1).toString(16)}`, "f", `0x${(at + 1).toString(16)}`));
   const few = callPathVisibleSteps(steps(200));
   assert.equal(few.hidden, 0);
   assert.equal(few.head.length + few.tail.length, 200);

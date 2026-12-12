@@ -657,7 +657,7 @@
                 <button class="tool-button" id="call-path-run" type="submit">Find paths</button>
                 <button class="tool-button" id="call-path-stop" type="button" hidden>Stop</button>
               </form>
-              <p class="find-hint" id="call-path-hint">Direct calls only (<code>bl</code>, <code>call</code>): indirect calls and tail jumps are not followed, and a linear sweep of the code may read data in code as calls. Up to five shortest paths; a click on a function or a call goes there. The first search of a file indexes its code in steps.</p>
+              <p class="find-hint" id="call-path-hint">Direct calls only (<code>bl</code>, <code>call</code>): indirect calls and tail jumps are not followed, and a linear sweep of the code may read data in code as calls, and where an image has neither symbols nor unwind tables the function bounds are guessed. Up to five shortest paths; a click on a function or a call goes there. The first search of a file indexes its code in steps.</p>
               <p class="find-status" id="call-path-status" role="status" aria-live="polite"></p>
               <p class="find-status" id="call-path-progress"></p>
               <p class="find-message" id="call-path-message" role="alert" hidden></p>

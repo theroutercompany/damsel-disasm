@@ -3371,3 +3371,8 @@ html.graph-open {
 .data-short {
   color: var(--text-muted);
 }
+
+.call-path-elision {
+  color: var(--text-muted);
+  font-style: italic;
+}

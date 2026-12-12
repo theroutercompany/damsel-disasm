@@ -11422,6 +11422,12 @@ const CALL_PATH_ORIGINS = ["from", "entry", "main", "init", "export", "root"];
 // the page asks again by itself; it gives up after this many answers that
 // moved no further (a server that does not progress).
 const CALL_PATH_MAX_STALLS = 3;
+// ...and after this many answers in all, however they move (a server that
+// creeps forward for ever).
+const CALL_PATH_MAX_ROUNDS = 200;
+// The most steps drawn for one path: the first and the last half of them,
+// with a line for the calls between.
+const CALL_PATH_MAX_STEPS = 200;
 
 // The URL of the route for the image `imageId`: the paths from `from` (an
 // address, or "entry" for any entry point) to `to`; with `reverse`, who reaches
@@ -11520,7 +11526,7 @@ const CALL_PATH_STOPS = ["budget", "index_budget", "index_building"];
 // call graph, and this request is still the current one (`ticket` against
 // `current`), for the file still shown (`image` against `shown`), and the
 // answers that moved no further (`stalls`) are few.
-function callPathContinues(answer, { ticket, current, image, shown, stalls = 0 } = {}) {
+function callPathContinues(answer, { ticket, current, image, shown, stalls = 0, rounds = 0 } = {}) {
   return (
     answer !== null &&
     typeof answer === "object" &&
@@ -11530,8 +11536,52 @@ function callPathContinues(answer, { ticket, current, image, shown, stalls = 0 }
     shown !== null &&
     shown !== undefined &&
     image === shown &&
-    stalls < CALL_PATH_MAX_STALLS
+    stalls < CALL_PATH_MAX_STALLS &&
+    rounds < CALL_PATH_MAX_ROUNDS
   );
+}
+
+// Weighs one answer of a build in progress. `tally` is what the answers
+// before it left (`undefined` for the first); the result is the new tally
+// `{ best, stalls, rounds, stop }`. An answer moves the build on only when
+// its `done` is a count that is above the highest `done` so far and does not
+// pass `total`: a `done` that falls back, repeats or runs past `total` is no
+// progress, so a server that alternates or lies cannot keep the page asking.
+// `stop` is `"stalled"` after `CALL_PATH_MAX_STALLS` answers in a row that
+// moved nothing, `"rounds"` after `CALL_PATH_MAX_ROUNDS` answers, else null.
+function callPathRound(tally, answer) {
+  const before = tally ?? { best: -1, stalls: 0, rounds: 0 };
+  const { done, total } = answer?.index ?? {};
+  const real =
+    Number.isSafeInteger(done) && done >= 0 && (total === null || total === undefined || done <= total);
+  const moved = real && done > before.best;
+  const stalls = moved ? 0 : before.stalls + 1;
+  const rounds = before.rounds + 1;
+  return {
+    best: moved ? done : before.best,
+    stalls,
+    rounds,
+    stop: stalls >= CALL_PATH_MAX_STALLS ? "stalled" : rounds >= CALL_PATH_MAX_ROUNDS ? "rounds" : null,
+  };
+}
+
+// The steps of a path as they are drawn: `{ head, hidden, tail }`. A path of
+// up to `CALL_PATH_MAX_STEPS` steps is all `head`; a longer one keeps half
+// the cap at each end and says how many it leaves out.
+function callPathVisibleSteps(steps) {
+  if (steps.length <= CALL_PATH_MAX_STEPS) {
+    return { head: steps, hidden: 0, tail: [] };
+  }
+  const half = CALL_PATH_MAX_STEPS / 2;
+  return {
+    head: steps.slice(0, half),
+    hidden: steps.length - CALL_PATH_MAX_STEPS,
+    tail: steps.slice(steps.length - half),
+  };
+}
+
+function callPathElisionText(hidden) {
+  return `\u2026 ${hidden} more ${hidden === 1 ? "call" : "calls"}`;
 }
 
 // The line under the status while the graph is built: how much of the code
@@ -11581,12 +11631,16 @@ function callPathStatusText(answer) {
   }
   const count = answer.paths.length;
   const calls = (length) => `${length} ${length === 1 ? "call" : "calls"}`;
+  const nearest = count === 0 ? null : Math.min(...answer.paths.map((path) => path.length));
   let cut = "";
   if (!answer.complete) {
+    // "Shorter" only where a path with calls was found: a path of no calls
+    // has none shorter, and with no path found nothing is shorter than it.
+    const more = nearest === null ? "a path may exist" : nearest === 0 ? "other paths may exist" : "shorter paths may exist";
     cut =
       answer.stopped === "index_budget"
-        ? " The code was decoded only in part, so shorter paths may exist."
-        : " The search was cut at the work bound of one request, so more paths may exist.";
+        ? ` The code was decoded only in part, so ${more}.`
+        : " The search was cut at the work bound of one request, so other paths may exist.";
   }
   const itself =
     answer.targetIs === "export"
@@ -11605,7 +11659,6 @@ function callPathStatusText(answer) {
       : "No path found.";
     return `${none}${cut} Indirect calls are not followed.`;
   }
-  const nearest = Math.min(...answer.paths.map((path) => path.length));
   const shown = answer.more ? `${count} of ${count}+` : `${count}`;
   const found = answer.reverse
     ? `${shown} ${count === 1 && !answer.more ? "origin reaches" : "origins reach"} the target, the nearest by ${calls(nearest)}.`
@@ -11738,7 +11791,19 @@ function callPathItem(path, at, answer) {
     .join(" · ");
   const steps = document.createElement("ol");
   steps.className = "call-path-steps";
-  for (const step of path.steps) {
+  const visible = callPathVisibleSteps(path.steps);
+  const drawn = [...visible.head];
+  if (visible.hidden > 0) {
+    drawn.push(null, ...visible.tail);
+  }
+  for (const step of drawn) {
+    if (step === null) {
+      const gap = document.createElement("li");
+      gap.className = "call-path-step call-path-elision";
+      gap.textContent = callPathElisionText(visible.hidden);
+      steps.append(gap);
+      continue;
+    }
     const row = document.createElement("li");
     row.className = "call-path-step";
     const label = callPathStepLabel(step);
@@ -11831,8 +11896,7 @@ async function runCallPath() {
       failure = target.error !== undefined ? `To: ${target.error}` : `From: ${source.error}`;
     } else {
       const url = callPathRequest(image, { from: source.address, to: target.address, reverse });
-      let stalls = 0;
-      let before = -1;
+      let tally;
       for (;;) {
         failure = "The server could not be reached.";
         const response = await apiFetch(url, controller ? { signal: controller.signal } : {});
@@ -11848,21 +11912,23 @@ async function runCallPath() {
         if (stale()) {
           return;
         }
-        const done = answer?.index?.done ?? -1;
-        stalls = done > before ? 0 : stalls + 1;
-        before = done;
+        tally = callPathRound(tally, answer);
         const goesOn = callPathContinues(answer, {
           ticket,
           current: callPathBox.ticket,
           image,
           shown: state.imageId,
-          stalls,
+          stalls: tally.stalls,
+          rounds: tally.rounds,
         });
         if (!goesOn) {
           if (answer?.stopped === "index_building") {
             // The server did not get on: say so, not "no path".
             answer = null;
-            failure = "The server did not finish building the call graph of this file.";
+            failure =
+              tally.stop === "rounds"
+                ? `The call graph of this file was still not built after ${CALL_PATH_MAX_ROUNDS} requests; the search was given up.`
+                : "The server did not finish building the call graph of this file.";
           }
           break;
         }
@@ -18719,6 +18785,9 @@ export {
   sectionBackingText,
   callPathAnswer,
   callPathContinues,
+  callPathElisionText,
+  callPathRound,
+  callPathVisibleSteps,
   callPathOriginText,
   callPathProgressText,
   callPathRequest,

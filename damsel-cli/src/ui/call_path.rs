@@ -14,16 +14,25 @@
 //!   (`indirect_calls: "not_followed"`). A stub or PLT entry is a step
 //!   named by its import (`puts@plt`, `_puts`);
 //! - the **functions** are the code symbols, the targets of the direct
-//!   calls, the entry points and the exported functions. A call site belongs
-//!   to the nearest function at or below it in its section; this is a
-//!   heuristic where the image has no symbols for a function that nothing
-//!   calls;
+//!   calls, the entry points, the exported functions and, in an ELF, the
+//!   starts of the `.eh_frame` FDEs (so that a stripped image has the
+//!   functions nothing calls). A call site belongs to the nearest function
+//!   at or below it in its section; this is a heuristic where the image has
+//!   neither a symbol nor an FDE for a function that nothing calls (a
+//!   Mach-O with no symbols, or an ELF with no `.eh_frame`), and a
+//!   constructor there may take in the unnamed functions after it;
 //! - the **entry points** are, nearest to the loader first: the entry point
 //!   of the image; `main` (`_main`) where the image has it and the
 //!   constructors of its `.init_array` (ELF); and, only where nothing from
 //!   those reaches the target, the dynamic exports (ELF `.dynsym`, and the
-//!   export trie of a Mach-O that has no entry point, a dylib or bundle).
-//!   A global symbol of `.symtab` is no export.
+//!   defined global code symbols of a Mach-O that has no entry point, a dylib
+//!   or bundle: the exports of the exports route, at their real addresses;
+//!   the dyld listing is not used, as it shifts a dylib's addresses by the
+//!   image base it guesses). A global symbol of an ELF `.symtab` is no
+//!   export. The constructors are the slots of `.preinit_array` and
+//!   `.init_array`, each as a `R_*_RELATIVE` relocation fills it (its addend:
+//!   `lld` and Rust PIEs leave the file's slot zero) or else as the file
+//!   holds it.
 //!
 //! The graph is built once per stored image and kept with it, in steps:
 //! each request decodes at most [`STEP_INSTRUCTIONS`] instructions (or runs
@@ -80,7 +89,7 @@ use super::{ApiError, AppState, StoredImageHandle, lookup_image};
 use crate::{CliRunError, parse_address};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use damsel_core::{Architecture, DecodedInstruction, ExportKind, Operand};
+use damsel_core::{Architecture, DecodedInstruction, Operand, SymbolKind};
 use damsel_elf::{ElfBinding, ElfVisibility};
 use serde_json::json;
 use std::collections::HashMap;
@@ -177,12 +186,18 @@ fn entry_of(image: &ServedImage) -> Option<u64> {
 /// not entry points.
 fn dynamic_exports(image: &ServedImage) -> Vec<u64> {
     match image {
+        // The defined global symbols that are code, as the exports route
+        // lists them. The dyld listing is not used: it shifts the addresses
+        // of a dylib whose `__TEXT` is at 0 by the base it guesses.
         ServedImage::MachO(image) if image.entry_point().is_none() => image
-            .dyld()
-            .exported_symbols
+            .symbols()
             .iter()
-            .filter(|record| record.kind == ExportKind::Regular && !record.flags.is_absolute)
-            .filter_map(|record| record.address)
+            .filter(|symbol| symbol.defined && symbol.global && !symbol.name.is_empty())
+            .filter(|symbol| match image.containing_section(symbol.address) {
+                Some(section) => section.executable,
+                None => symbol.kind == SymbolKind::Text,
+            })
+            .map(|symbol| symbol.address)
             .collect(),
         ServedImage::MachO(_) => Vec::new(),
         ServedImage::Elf(image) => image
@@ -207,13 +222,22 @@ fn dynamic_exports(image: &ServedImage) -> Vec<u64> {
     }
 }
 
-/// The constructors an ELF lists in `.preinit_array` and `.init_array`: the
-/// addresses the file holds there (a position-independent file holds the
-/// link-time ones too; a table the file does not fill gives none).
+/// The constructors an ELF lists in `.preinit_array` and `.init_array`. A
+/// slot that a `R_*_RELATIVE` relocation fills holds the relocation's addend
+/// (the address, in an image loaded at 0): `lld` and Rust position-independent
+/// executables leave the file's slot zero. A slot with no such relocation
+/// holds the file's own value (`ld` writes the link-time one as well). A
+/// table that neither fills gives none.
 fn constructors(image: &ServedImage) -> Vec<u64> {
     let ServedImage::Elf(elf) = image else {
         return Vec::new();
     };
+    let relative: HashMap<u64, u64> = elf
+        .relocations
+        .iter()
+        .filter(|relocation| relocation.kind == "relative")
+        .map(|relocation| (relocation.offset, relocation.addend as u64))
+        .collect();
     elf.sections
         .iter()
         .filter(|section| {
@@ -221,13 +245,40 @@ fn constructors(image: &ServedImage) -> Vec<u64> {
         })
         .flat_map(|section| {
             let size = usize::try_from(section.size).unwrap_or(0).min(1 << 20);
-            image
-                .bytes_at(section.address, size)
-                .chunks_exact(8)
-                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+            let bytes = image.bytes_at(section.address, size);
+            (0..size / 8)
+                .map(|slot| {
+                    let at = section.address.wrapping_add(slot as u64 * 8);
+                    relative.get(&at).copied().unwrap_or_else(|| {
+                        bytes
+                            .get(slot * 8..slot * 8 + 8)
+                            .map_or(0, |word| u64::from_le_bytes(word.try_into().expect("8 bytes")))
+                    })
+                })
                 .collect::<Vec<_>>()
         })
         .filter(|address| *address != 0)
+        .collect()
+}
+
+/// The function starts that an ELF's `.eh_frame` lists (one FDE for each
+/// function that unwinds): the starts of the functions a stripped image has
+/// no symbol for, which would else be read as part of the function below.
+fn unwind_starts(image: &ServedImage) -> Vec<u64> {
+    let ServedImage::Elf(elf) = image else {
+        return Vec::new();
+    };
+    let Some(section) = elf
+        .sections
+        .iter()
+        .find(|section| section.allocated && section.name == ".eh_frame")
+    else {
+        return Vec::new();
+    };
+    let size = usize::try_from(section.size).unwrap_or(0).min(1 << 28);
+    damsel_elf::parse_eh_frame(image.bytes_at(section.address, size), section.address)
+        .into_iter()
+        .map(|fde| fde.start)
         .collect()
 }
 
@@ -425,6 +476,7 @@ impl IndexBuilder {
         let main = main_of(image);
         let initializers = constructors(image);
         let exports = dynamic_exports(image);
+        let unwinds = unwind_starts(image);
         let mut nodes: Vec<u64> = image
             .function_starts()
             .into_iter()
@@ -434,6 +486,7 @@ impl IndexBuilder {
             .chain(main)
             .chain(initializers.iter().copied())
             .chain(exports.iter().copied())
+            .chain(unwinds)
             .filter(|address| index.in_code(*address).is_some())
             .collect();
         nodes.sort_unstable();
@@ -1487,9 +1540,9 @@ mod tests {
             .expect("workspace root")
             .join("fixtures/bin/elf-x86_64-dynamic-stripped");
         let mut bytes = std::fs::read(path).expect("fixture");
-        // `.init_array` is at file offset 0x2d90 and holds 0x1160, 0x1120.
+        // `.init_array` is at file offset 0x2d90 and holds 0x1160.
         assert_eq!(&bytes[0x2d90..0x2d94], &[0x60, 0x11, 0, 0]);
-        bytes[0x2d90..0x2da0].fill(0);
+        bytes[0x2d90..0x2d98].fill(0);
         ServedImage::from_bytes("zeroed".into(), bytes).expect("load")
     }
 
@@ -1504,7 +1557,8 @@ mod tests {
                 .is_some_and(|node| index.flags[node] & INIT != 0)
         };
         assert!(init(0x1160), "{:x?}", index.nodes);
-        assert!(init(0x1120));
+        // `.fini_array` (0x3d98) is not a constructor table.
+        assert!(!init(0x1120));
     }
 
     #[test]
