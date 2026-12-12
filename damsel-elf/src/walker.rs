@@ -104,6 +104,23 @@ fn parse_dynamic_entries(bytes: &[u8], segments: &[RawSegment]) -> Option<Vec<Ra
     Some(out)
 }
 
+/// The dynamic section asks for every slot to be bound at load:
+/// `DT_BIND_NOW`, `DF_BIND_NOW` in `DT_FLAGS` or `DF_1_NOW` in `DT_FLAGS_1`
+/// (what `-z now` sets).
+pub fn dynamic_binds_now(bytes: &[u8], segments: &[RawSegment]) -> bool {
+    const DF_BIND_NOW: u64 = 0x8;
+    const DF_1_NOW: u64 = 0x1;
+    parse_dynamic_entries(bytes, segments)
+        .unwrap_or_default()
+        .iter()
+        .any(|entry| match entry.tag {
+            t if t == object::elf::DT_BIND_NOW.0 as u64 => true,
+            t if t == object::elf::DT_FLAGS.0 as u64 => entry.value & DF_BIND_NOW != 0,
+            t if t == object::elf::DT_FLAGS_1.0 as u64 => entry.value & DF_1_NOW != 0,
+            _ => false,
+        })
+}
+
 fn read_strtab_bytes<'a>(bytes: &'a [u8], segments: &[RawSegment], strtab: u64, strsz: u64) -> Option<&'a [u8]> {
     let offset = vaddr_to_offset(segments, strtab)? as usize;
     let end = offset.checked_add(strsz as usize)?;

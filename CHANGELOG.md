@@ -17,7 +17,11 @@ GitHub prerelease conventions:
   import's name (no version), and the pseudocode shows `abort()` and
   `printf(...)` instead of `sub_10d0()`. An entry with no matching
   relocation stays unnamed. The undefined symbols of an object file are
-  reported as stub references the same way.
+  reported as stub references the same way. The scan decodes at most
+  `(bindings + 4) * 32` bytes of PLT code once per image, whatever the
+  section headers claim; pointer-authenticated aarch64 entries are named;
+  the stub kind is non-lazy when the image binds at load (`DT_BIND_NOW`,
+  `DF_BIND_NOW`, `DF_1_NOW`); one slot bound twice to one name keeps it.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts

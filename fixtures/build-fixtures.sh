@@ -317,6 +317,28 @@ build_elf_fixtures() {
       return 0
     fi
   done
+  # The PLT fixtures link against a throwaway libstub.so (not installed).
+  for elf_arch in x86_64 x86_64-ibt aarch64; do
+    elf_triple="${elf_arch%-ibt}-linux-gnu"
+    elf_extra=""
+    if [ "$elf_arch" = "x86_64-ibt" ]; then
+      elf_extra="-fcf-protection=full"
+    fi
+    if ! (cd "$SRC" && "$elf_clang" --target="$elf_triple" -O1 -fno-builtin \
+        -fno-stack-protector -fPIC -fno-ident -nostdlib -fuse-ld=lld -shared \
+        -Wl,--build-id=none -Wl,-soname,libstub.so elf-plt-stub.c \
+        -o "$elf_tmp/libstub-$elf_arch.so" \
+      && cd "$elf_tmp" && cp "libstub-$elf_arch.so" libstub.so \
+      && "$elf_clang" --target="$elf_triple" -O1 -fno-builtin \
+        -fno-stack-protector -fPIE -fno-ident -nostdlib -fuse-ld=lld \
+        -Wl,--build-id=none -pie $elf_extra "$SRC/elf-plt.c" libstub.so \
+        -o "$elf_tmp/elf-plt-$elf_arch")
+    then
+      echo "notice: ELF fixtures skipped ($elf_clang cannot link the PLT fixture for $elf_triple)" >&2
+      rm -rf "$elf_tmp"
+      return 0
+    fi
+  done
   elf_clang_version="$(elf_tool_version "$elf_clang")"
   elf_lld_version="$(elf_tool_version "$elf_lld")"
   if [ "$elf_clang_version" != "$ELF_PINNED_CLANG" ] || [ "$elf_lld_version" != "$ELF_PINNED_LLD" ]; then
@@ -324,12 +346,12 @@ build_elf_fixtures() {
     rm -rf "$elf_tmp"
     return 0
   fi
-  for elf_name in elf-aarch64-sample elf-x86_64-sample elf-x86_64-strings; do
+  for elf_name in elf-aarch64-sample elf-x86_64-sample elf-x86_64-strings elf-plt-x86_64 elf-plt-x86_64-ibt elf-plt-aarch64; do
     mv "$elf_tmp/$elf_name" "$BIN/$elf_name"
   done
   rm -rf "$elf_tmp"
   elf_status=0
-  for elf_name in elf-aarch64-sample elf-x86_64-sample elf-x86_64-strings; do
+  for elf_name in elf-aarch64-sample elf-x86_64-sample elf-x86_64-strings elf-plt-x86_64 elf-plt-x86_64-ibt elf-plt-aarch64; do
     expected_hash="$(print_manifest | awk -v n="$elf_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$elf_name")"
     if [ "$actual_hash" != "$expected_hash" ]; then

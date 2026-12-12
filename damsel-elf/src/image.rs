@@ -26,6 +26,10 @@ pub struct ElfImage {
     /// Object file: no relocation was applied at all (see
     /// `object_file`), so every instruction holds the file's fields.
     pub(crate) unrelocated: bool,
+    /// The dynamic section binds every slot at load (`-z now`).
+    pub(crate) bind_now: bool,
+    /// The named PLT entries, found on first use (`crate::plt`).
+    pub(crate) plt: std::sync::Arc<std::sync::OnceLock<Vec<crate::plt::PltEntry>>>,
     /// ELF class/machine identity summary.
     pub architecture: Architecture,
     /// `ET_EXEC` (static-position) or `ET_DYN` (PIE / shared object).
@@ -222,7 +226,7 @@ impl ElfImage {
                         })
                         .map(|s| s.name.clone()),
                 )),
-                kind: if entry.lazy {
+                kind: if entry.lazy && !self.bind_now {
                     StubKind::Lazy
                 } else {
                     StubKind::NonLazy

@@ -24,6 +24,9 @@ Fixture inventory (checked in under `fixtures/bin`):
 - `elf-object-x86_64.o`: x86_64 ELF relocatable object (ET_REL, `gcc -c`
   output, never linked) used for object-file layout and call relocations.
 - `elf-object-arm64.o`: the same source as an arm64 ELF relocatable object.
+- `elf-plt-x86_64`, `elf-plt-x86_64-ibt`, `elf-plt-aarch64`: dynamically
+  linked ELF64 PIE executables whose calls go through a PLT (lazy `.plt`;
+  `.plt` plus `.plt.sec` with IBT), used for PLT import names.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -52,8 +55,8 @@ Sources:
 - `src/elf-plt.c` and `src/elf-plt-stub.c` build the three dynamically linked
   ELF64 fixtures with a PLT (`elf-plt-x86_64`, `elf-plt-x86_64-ibt`,
   `elf-plt-aarch64`). They are built on a Linux host from `fixtures/src`
-  with clang 18.1.3 and LLD 18.1.3 (Ubuntu 1ubuntu1), and checked in as
-  built. `elf-plt-stub.c` is first linked into a throwaway shared object
+  with clang 18.1.3 and LLD 18.1.3 (Ubuntu 1ubuntu1), checked in as built,
+  and rebuilt by `fixtures/build-fixtures.sh --elf` with the commands below. `elf-plt-stub.c` is first linked into a throwaway shared object
   `libstub.so` (the linker needs one to bind the imports `printf`, `puts`,
   `abort` and `exit` to; it is not checked in), then, for each target:
   - `clang --target=<arch>-linux-gnu -O1 -fno-builtin -fno-stack-protector
