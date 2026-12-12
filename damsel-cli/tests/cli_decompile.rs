@@ -693,6 +693,49 @@ fn elf_symbol_name_with_pipe_selects_the_function() {
 
 const PIPE_FN_ADDRESS: u64 = 0x401010;
 
+// A symbol named `weird` and another named `weird|name`: each exact name
+// selects its own function, although the seed of `weird|name` is named
+// `weird` (the seed payload cuts names at `|`).
+#[test]
+fn elf_name_before_a_pipe_selects_its_own_symbol() {
+    let target = scratch_dir("pipe-prefix").file("pipe-prefix");
+    if !build_elf(&target, PIPE_AND_PREFIX_ASM) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    for (name, address) in [("weird", PREFIX_FN_ADDRESS), ("weird|name", PIPE_FN_ADDRESS)] {
+        let by_name = decompile_json(&target, &["--function", name]);
+        let by_address = decompile_json(&target, &["--function", &format!("{address:#x}")]);
+        assert!(!lines(&by_name).is_empty(), "{name}");
+        assert_eq!(body_lines(&by_name), body_lines(&by_address), "{name}");
+    }
+}
+
+const PREFIX_FN_ADDRESS: u64 = 0x401020;
+
+/// `_start` at 0x401000, `weird|name` at `PIPE_FN_ADDRESS` (returns 12)
+/// and `weird` at `PREFIX_FN_ADDRESS` (returns 1).
+const PIPE_AND_PREFIX_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+     .p2align 4\n.globl \"weird|name\"\n.type \"weird|name\",@function\n\"weird|name\":\n\
+     \tmov $7, %eax\n\tadd $5, %eax\n\tret\n\t.size \"weird|name\", .-\"weird|name\"\n\
+     .p2align 4\n.globl weird\n.type weird,@function\nweird:\n\
+     \tmov $1, %eax\n\tret\n\t.size weird, .-weird\n";
+
+/// Assemble and link `asm` into a static x86_64 ELF at `out` with its text
+/// at 0x401000; `false` without a C compiler.
+fn build_elf(out: &Path, asm: &str) -> bool {
+    let source = out.with_extension("s");
+    std::fs::write(&source, asm).expect("write asm");
+    std::process::Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x401000", "-o"])
+        .arg(out)
+        .arg(&source)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// A static x86_64 ELF with `_start` at 0x401000 and a function
 /// symbol `weird|name` at `PIPE_FN_ADDRESS`, written to `out` beside its
 /// assembly source; `false` without a C compiler.
