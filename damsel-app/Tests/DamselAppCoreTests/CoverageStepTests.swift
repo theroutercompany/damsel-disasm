@@ -9,8 +9,10 @@ import XCTest
 final class CoverageStepTests: XCTestCase {
     private static let helper: UInt64 = 0x100000460
     private static let firstGap: UInt64 = 0x10000047c
-    private static let secondGap: UInt64 = 0x1000004a6
-    private static let thirdGap: UInt64 = 0x1000004c2
+    // The second and the third range start at 0x1000004a6 and 0x1000004c2.
+    // On arm64 a step goes to the next multiple of 4 inside them.
+    private static let secondGap: UInt64 = 0x1000004a8
+    private static let thirdGap: UInt64 = 0x1000004c4
     private static let stringGap: UInt64 = 0x1000016ec
 
     private static let refusedSection =
@@ -26,44 +28,106 @@ final class CoverageStepTests: XCTestCase {
 
     func testNextIsTheFirstRangeThatStartsAfterTheAddress() {
         // Before every range.
-        XCTAssertEqual(CoverageStep.next(after: 0x00, in: gaps), gaps[0])
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x00, in: gaps), gaps[0].start)
         // At the start of a range, the following one.
-        XCTAssertEqual(CoverageStep.next(after: 0x10, in: gaps), gaps[1])
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x10, in: gaps), gaps[1].start)
         // Inside a range, the following one.
-        XCTAssertEqual(CoverageStep.next(after: 0x15, in: gaps), gaps[1])
-        XCTAssertEqual(CoverageStep.next(after: 0x1f, in: gaps), gaps[1])
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x15, in: gaps), gaps[1].start)
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x1f, in: gaps), gaps[1].start)
         // At the end of a range, which is explored, and between ranges.
-        XCTAssertEqual(CoverageStep.next(after: 0x20, in: gaps), gaps[1])
-        XCTAssertEqual(CoverageStep.next(after: 0x2f, in: gaps), gaps[1])
-        XCTAssertEqual(CoverageStep.next(after: 0x35, in: gaps), gaps[2])
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x20, in: gaps), gaps[1].start)
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x2f, in: gaps), gaps[1].start)
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x35, in: gaps), gaps[2].start)
         // None is left after the start of the last one.
-        XCTAssertNil(CoverageStep.next(after: 0x50, in: gaps))
-        XCTAssertNil(CoverageStep.next(after: 0x55, in: gaps))
-        XCTAssertNil(CoverageStep.next(after: 0x60, in: gaps))
-        XCTAssertNil(CoverageStep.next(after: 0x00, in: []))
+        XCTAssertNil(CoverageStep.nextStart(after: 0x50, in: gaps))
+        XCTAssertNil(CoverageStep.nextStart(after: 0x55, in: gaps))
+        XCTAssertNil(CoverageStep.nextStart(after: 0x60, in: gaps))
+        XCTAssertNil(CoverageStep.nextStart(after: 0x00, in: []))
         // The nearest one wins whatever the order of the ranges.
-        XCTAssertEqual(CoverageStep.next(after: 0x00, in: [gaps[2], gaps[0], gaps[1]]), gaps[0])
-        XCTAssertNil(CoverageStep.next(after: UInt64.max, in: gaps))
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x00, in: [gaps[2], gaps[0], gaps[1]]), gaps[0].start)
+        XCTAssertNil(CoverageStep.nextStart(after: UInt64.max, in: gaps))
     }
 
     func testPreviousIsTheLastRangeThatStartsBeforeTheAddress() {
         // After every range.
-        XCTAssertEqual(CoverageStep.previous(before: 0x70, in: gaps), gaps[2])
-        XCTAssertEqual(CoverageStep.previous(before: 0x60, in: gaps), gaps[2])
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x70, in: gaps), gaps[2].start)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x60, in: gaps), gaps[2].start)
         // Inside a range, the start of that range.
-        XCTAssertEqual(CoverageStep.previous(before: 0x55, in: gaps), gaps[2])
-        XCTAssertEqual(CoverageStep.previous(before: 0x51, in: gaps), gaps[2])
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x55, in: gaps), gaps[2].start)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x51, in: gaps), gaps[2].start)
         // At the start of a range, the one before it.
-        XCTAssertEqual(CoverageStep.previous(before: 0x50, in: gaps), gaps[1])
-        XCTAssertEqual(CoverageStep.previous(before: 0x35, in: gaps), gaps[1])
-        XCTAssertEqual(CoverageStep.previous(before: 0x30, in: gaps), gaps[0])
-        XCTAssertEqual(CoverageStep.previous(before: 0x15, in: gaps), gaps[0])
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x50, in: gaps), gaps[1].start)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x35, in: gaps), gaps[1].start)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x30, in: gaps), gaps[0].start)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x15, in: gaps), gaps[0].start)
         // None is left before the start of the first one.
-        XCTAssertNil(CoverageStep.previous(before: 0x10, in: gaps))
-        XCTAssertNil(CoverageStep.previous(before: 0x05, in: gaps))
-        XCTAssertNil(CoverageStep.previous(before: 0x00, in: gaps))
-        XCTAssertNil(CoverageStep.previous(before: 0x70, in: []))
-        XCTAssertEqual(CoverageStep.previous(before: 0x70, in: [gaps[0], gaps[2], gaps[1]]), gaps[2])
+        XCTAssertNil(CoverageStep.previousStart(before: 0x10, in: gaps))
+        XCTAssertNil(CoverageStep.previousStart(before: 0x05, in: gaps))
+        XCTAssertNil(CoverageStep.previousStart(before: 0x00, in: gaps))
+        XCTAssertNil(CoverageStep.previousStart(before: 0x70, in: []))
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x70, in: [gaps[0], gaps[2], gaps[1]]), gaps[2].start)
+    }
+
+    func testTheTargetOfARangeIsItsStartRoundedUpInsideIt() {
+        let range = ProjectCoverageGap(start: 0x4a6, end: 0x4b4)
+        XCTAssertEqual(CoverageStep.targetStart(of: range), 0x4a6)
+        XCTAssertEqual(CoverageStep.targetStart(of: range, alignment: 0), 0x4a6)
+        XCTAssertEqual(CoverageStep.targetStart(of: range, alignment: 4), 0x4a8)
+        XCTAssertEqual(CoverageStep.targetStart(of: ProjectCoverageGap(start: 0x4a8, end: 0x4b4), alignment: 4), 0x4a8)
+        XCTAssertEqual(CoverageStep.targetStart(of: ProjectCoverageGap(start: 0x4a9, end: 0x4b4), alignment: 4), 0x4ac)
+        // The last multiple of 4 is inside the range.
+        XCTAssertEqual(CoverageStep.targetStart(of: ProjectCoverageGap(start: 0x4a6, end: 0x4a9), alignment: 4), 0x4a8)
+        // The rounded address is not inside the range: it has no target.
+        XCTAssertNil(CoverageStep.targetStart(of: ProjectCoverageGap(start: 0x4a6, end: 0x4a8), alignment: 4))
+        XCTAssertNil(CoverageStep.targetStart(of: ProjectCoverageGap(start: 0x4a5, end: 0x4a7), alignment: 4))
+        // The rounding does not wrap around.
+        XCTAssertNil(CoverageStep.targetStart(of: ProjectCoverageGap(start: UInt64.max - 1, end: UInt64.max), alignment: 4))
+    }
+
+    func testTheAlignmentIsOfTheArchitecture() {
+        XCTAssertEqual(CoverageStep.alignment(architecture: "arm64"), 4)
+        XCTAssertEqual(CoverageStep.alignment(architecture: "arm64e"), 4)
+        XCTAssertEqual(CoverageStep.alignment(architecture: "x86_64"), 1)
+        XCTAssertEqual(CoverageStep.alignment(architecture: nil), 1)
+    }
+
+    /// Next always advances: the comparison is with the address a step
+    /// went to, which is the rounded start, not the start.
+    func testStepsOnArm64GoToRoundedStartsAndAlwaysAdvance() {
+        let ranges = [
+            ProjectCoverageGap(start: 0x47c, end: 0x498),
+            ProjectCoverageGap(start: 0x4a6, end: 0x4b4),
+            // Rounds to 0x4c0, which is its end: skipped.
+            ProjectCoverageGap(start: 0x4be, end: 0x4c0),
+            ProjectCoverageGap(start: 0x4c2, end: 0x4d0),
+        ]
+        var visited: [UInt64] = []
+        var address: UInt64 = 0x460
+        while let target = CoverageStep.nextStart(after: address, in: ranges, alignment: 4) {
+            XCTAssertGreaterThan(target, address)
+            XCTAssertEqual(target % 4, 0)
+            visited.append(target)
+            address = target
+        }
+        XCTAssertEqual(visited, [0x47c, 0x4a8, 0x4c4])
+
+        var back: [UInt64] = []
+        while let target = CoverageStep.previousStart(before: address, in: ranges, alignment: 4) {
+            XCTAssertLessThan(target, address)
+            back.append(target)
+            address = target
+        }
+        XCTAssertEqual(back, [0x4a8, 0x47c])
+
+        // At the unaligned start, Next goes to the rounded start, and
+        // from inside the range past it Previous goes back to it.
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x4a6, in: ranges, alignment: 4), 0x4a8)
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x4a7, in: ranges, alignment: 4), 0x4a8)
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x4a8, in: ranges, alignment: 4), 0x4c4)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x4ac, in: ranges, alignment: 4), 0x4a8)
+        XCTAssertEqual(CoverageStep.previousStart(before: 0x4a8, in: ranges, alignment: 4), 0x47c)
+        // Without alignment the start itself is the target.
+        XCTAssertEqual(CoverageStep.nextStart(after: 0x47c, in: ranges), 0x4a6)
     }
 
     func testTheSectionThatHoldsAnAddress() {
@@ -127,6 +191,8 @@ final class CoverageStepTests: XCTestCase {
         let backToSecond = await store.stepUnexploredRange(forward: false)
         XCTAssertTrue(backToSecond)
         XCTAssertEqual(store.selectedInstruction?.address, Self.secondGap)
+        // A step that went to a range takes the banner of the one before.
+        XCTAssertNil(store.bannerMessage)
         let backToFirst = await store.stepUnexploredRange(forward: false)
         XCTAssertTrue(backToFirst)
         XCTAssertEqual(store.selectedInstruction?.address, Self.firstGap)
@@ -251,7 +317,8 @@ final class CoverageStepTests: XCTestCase {
         XCTAssertEqual(store.bannerMessage, Self.refusedSection)
         XCTAssertEqual(store.selectedInstruction?.address, Self.helper)
 
-        // Both are asked again by the next step.
+        // The buckets are asked again by the next step; the sections were
+        // asked again by the step before.
         await client.refuseBuckets(nil)
         let worked = await store.stepUnexploredRange(forward: true)
         XCTAssertTrue(worked)
@@ -523,8 +590,9 @@ private func stepCoverageSections() -> [ProjectCoverageSection] {
 
 /// The eight buckets of 14 bytes of the code section. Functions cover
 /// the first, the second and the fifth, a string the seventh. The ranges
-/// start at 0x10000047c, 0x1000004a6 and 0x1000004c2. The C strings have
-/// one range, from 0x1000016ec.
+/// start at 0x10000047c, 0x1000004a6 and 0x1000004c2 and end at 0x100000498,
+/// 0x1000004b4 and 0x1000004d0. The C strings have one range, from
+/// 0x1000016ec.
 private func stepCoverageBuckets(of section: ProjectCoverageSection) -> ProjectCoverageSectionResponse {
     if section.name == "__TEXT:__cstring" {
         return ProjectCoverageSectionResponse(

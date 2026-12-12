@@ -1102,7 +1102,7 @@ public final class WorkbenchStore: ObservableObject {
                 return .disabled(CoverageStep.needsProjectReason)
             }
             guard functionStepOrigin != nil else {
-                return .disabled(CoverageStep.noListingReason)
+                return .disabled(FunctionStep.noListingReason)
             }
             return .enabled
         case .followSelection:
@@ -5765,10 +5765,12 @@ extension WorkbenchStore {
 
     /// Goes to the start of the next or the previous unexplored range of
     /// the section that holds the selected instruction (the first row of
-    /// the listing without a selection). Forward goes to the first range
-    /// that starts after the address. Backward goes to the last range
-    /// that starts before it, which from inside a range is the start of
-    /// that range. The sections are asked when they are not loaded, and
+    /// the listing without a selection). On arm64 the start is rounded up
+    /// to a multiple of 4 inside the range, and a range with none is
+    /// skipped. Forward goes to the first range whose address is after
+    /// the selected one. Backward goes to the last range whose address is
+    /// before it, which from inside a range is the address of that
+    /// range. The sections are asked when they are not loaded, and
     /// the ranges of the section are asked when the navigator does not
     /// show them; the section is then opened in the navigator. The jump
     /// is on the jump path, so Back returns. Returns false when there is
@@ -5813,14 +5815,22 @@ extension WorkbenchStore {
             }
             return false
         }
+        // An arm64 instruction starts at a multiple of 4, so the step goes
+        // to the first such address of the range.
+        let alignment = CoverageStep.alignment(architecture: loadedImage?.architecture)
         let target = forward
-            ? CoverageStep.next(after: origin, in: detail.gaps)
-            : CoverageStep.previous(before: origin, in: detail.gaps)
+            ? CoverageStep.nextStart(after: origin, in: detail.gaps, alignment: alignment)
+            : CoverageStep.previousStart(before: origin, in: detail.gaps, alignment: alignment)
         guard let target else {
             bannerMessage = forward ? CoverageStep.noNextMessage : CoverageStep.noPreviousMessage
             return false
         }
-        return await jumpReportingResult(to: target.start)
+        // A jump to a row of the listing does not clear the banner of an
+        // earlier step that found no range.
+        if bannerMessage == CoverageStep.noNextMessage || bannerMessage == CoverageStep.noPreviousMessage {
+            bannerMessage = nil
+        }
+        return await jumpReportingResult(to: target)
     }
 
     /// Whether the ranges of `section` are loaded in the navigator state.
