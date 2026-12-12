@@ -1053,6 +1053,14 @@ fn augment_dysymtab_bindings_and_stubs(
             acc
         },
     );
+    let imports_by_dylib_and_exact_name = imports.iter().fold(
+        BTreeMap::<(String, String), &Import>::new(),
+        |mut acc, import| {
+            acc.entry((import.name.clone(), import.dylib.clone()))
+                .or_insert(import);
+            acc
+        },
+    );
     let lazy_bindings_by_sequence = binds
         .iter()
         .filter(|import| import.is_lazy)
@@ -1113,6 +1121,7 @@ fn augment_dysymtab_bindings_and_stubs(
                 &indirect_symbol_metadata,
                 &imports_by_name,
                 &imports_by_dylib_and_name,
+                &imports_by_dylib_and_exact_name,
             )?
             else {
                 continue;
@@ -1190,6 +1199,7 @@ fn augment_dysymtab_bindings_and_stubs(
                 &indirect_symbol_metadata,
                 &imports_by_name,
                 &imports_by_dylib_and_name,
+                &imports_by_dylib_and_exact_name,
             )?
             else {
                 continue;
@@ -1426,6 +1436,8 @@ fn normalize_import_name(name: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct IndirectSymbolMetadata {
+    /// The symbol name as the symbol table spells it.
+    raw_name: String,
     normalized_name: String,
     ordinal: Option<u32>,
     dylib: Option<String>,
@@ -2068,6 +2080,7 @@ fn build_indirect_symbol_metadata(
         result.insert(
             symbol_index,
             IndirectSymbolMetadata {
+                raw_name: name.to_string(),
                 normalized_name: normalize_import_name(name),
                 ordinal: Some(ordinal),
                 dylib,
@@ -2117,10 +2130,12 @@ fn resolve_indirect_symbol<'a>(
     metadata: &BTreeMap<usize, IndirectSymbolMetadata>,
     imports_by_name: &BTreeMap<String, Vec<&'a Import>>,
     imports_by_dylib_and_name: &BTreeMap<(String, String), &'a Import>,
+    imports_by_dylib_and_exact_name: &BTreeMap<(String, String), &'a Import>,
 ) -> Result<Option<ResolvedIndirectSymbol<'a>>> {
     let metadata_entry = metadata.get(&symbol_index.0);
-    let (normalized_name, ordinal, dylib_name) = if let Some(entry) = metadata_entry {
+    let (raw_name, normalized_name, ordinal, dylib_name) = if let Some(entry) = metadata_entry {
         (
+            entry.raw_name.clone(),
             entry.normalized_name.clone(),
             entry.ordinal,
             entry.dylib.clone(),
@@ -2139,7 +2154,12 @@ fn resolve_indirect_symbol<'a>(
             ))
         })?;
         let raw_name = raw_name.to_string();
-        (normalize_import_name(&raw_name), None, None)
+        (
+            raw_name.clone(),
+            normalize_import_name(&raw_name),
+            None,
+            None,
+        )
     };
 
     let import = resolve_import_for_indirect_symbol(
@@ -2150,6 +2170,18 @@ fn resolve_indirect_symbol<'a>(
         imports_by_name,
         imports_by_dylib_and_name,
     )?;
+    // The folded name can match several imports of one library (`_foo`,
+    // `__foo`, `_Foo`); the row with the exact name of the symbol is the one
+    // that the symbol binds.
+    let import = import.map(|found| {
+        if found.name == raw_name {
+            return found;
+        }
+        imports_by_dylib_and_exact_name
+            .get(&(raw_name.clone(), found.dylib.clone()))
+            .copied()
+            .unwrap_or(found)
+    });
     Ok(import.map(|import| ResolvedIndirectSymbol { ordinal, import }))
 }
 
