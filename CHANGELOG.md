@@ -11,6 +11,25 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Added
+- Decompiler: a direct call prints its arguments. The integer argument
+  registers (arm64 `x0`-`x7`, System V x86_64 `rdi`, `rsi`, `rdx`, `rcx`,
+  `r8`, `r9`) written in the same block since the previous call give the
+  arguments, in order up to the first register not written, marked
+  `/* inferred: N args */`; a constant shows as the constant and any other
+  value as the register. An import with a prototype in the new table of
+  about 60 libc, libSystem and Objective-C runtime functions (`printf`,
+  `puts`, `malloc`, `memcpy`, `strlen`, `fopen`, `objc_retain`,
+  `pthread_create`, ...; matched by exact C name, imports only) shows
+  exactly its fixed arity. A variadic call shows its fixed arguments and the
+  extra registers it sets (`/* + N variadic inferred */`); on Apple arm64
+  variadic arguments are on the stack, so the call shows the fixed ones and
+  `/* variadic args on stack not shown */` (the stores are not tracked, so
+  it does not say whether there are any). Registers written in another
+  block, or above a point where the code can be entered, are not used.
+  Floating-point and stack arguments are not shown. `IrFunction` gains
+  `architecture` (recorded by the lifter; stored IR without it reads as
+  arm64) and `IrCallTarget::Named` gains `origin` (symbol, Mach-O import,
+  ELF import; stored IR without it reads as symbol).
 - `decompile` folds the exact prologue and epilogue boilerplate into one
   line under the signature, `// elided: <reasons> (<N> instructions)`: the
   save and restore of callee-saved registers (arm64 `x19` to `x30`; x86_64

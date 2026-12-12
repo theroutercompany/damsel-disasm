@@ -35,7 +35,9 @@
 //! flow renders in honest goto form until D4 structuring lands; `Unknown`
 //! statements render as visible comments, never fabricated arithmetic.
 
-use crate::ir::{IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, MemAccess};
+use crate::ir::{
+    CallOrigin, IrCallTarget, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue, MemAccess,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,11 +347,186 @@ fn stale_arguments_at_entry(function: &IrFunction) -> std::collections::BTreeMap
 
 /// `render_statement` with the argument registers in `stale` printed
 /// under their machine names.
-fn render_statement_at(statement: &IrStatement, stale: u16) -> (String, Vec<String>) {
+fn render_statement_at(
+    statement: &IrStatement,
+    stale: u16,
+    segment: &CallSegment,
+) -> (String, Vec<String>) {
     STALE_ARGUMENTS.with(|cell| cell.set(stale));
-    let rendered = render_statement(statement);
+    let arguments = call_arguments(statement, segment);
+    let rendered = render_statement(statement, &arguments);
     STALE_ARGUMENTS.with(|cell| cell.set(0));
     rendered
+}
+
+/// The integer argument registers, in order: AAPCS64 and System V.
+const ARM64_ARGUMENTS: [&str; 8] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
+const SYSV_ARGUMENTS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+
+/// What the call arguments of a statement are read from: the statements
+/// of its block (as shown, simplified) and where code can be entered.
+struct CallSegment<'a> {
+    statements: &'a [IrStatement],
+    /// Position of the statement in `statements`.
+    index: usize,
+    /// `IrFunction::branch_entries` of the function.
+    entries: Option<&'a std::collections::BTreeSet<u64>>,
+    /// Whether the function is arm64 (System V x86_64 otherwise).
+    arm64: bool,
+}
+
+/// The argument registers written between the start of the call's
+/// segment and the call: for each position in `registers`, `Some(value)`
+/// when the write left a known constant in it, `None` when the register
+/// holds something else. A segment starts after the previous call (or
+/// unknown instruction), and at an instruction that code can be entered
+/// at; the registers written above that do not hold on every path.
+fn defined_arguments(
+    segment: &CallSegment,
+    registers: &[&str],
+) -> std::collections::BTreeMap<usize, Option<u64>> {
+    use crate::registers::{Register, classify};
+    let site_of = |statement: &IrStatement| match statement {
+        IrStatement::Assign { site, .. }
+        | IrStatement::Load { site, .. }
+        | IrStatement::Store { site, .. }
+        | IrStatement::Call { site, .. }
+        | IrStatement::Unknown { site, .. } => *site,
+    };
+    let is_entry = |site: u64| {
+        segment
+            .entries
+            .is_none_or(|entries| entries.contains(&site))
+    };
+    let mut start = segment.index;
+    while start > 0 {
+        let previous = &segment.statements[start - 1];
+        if matches!(
+            previous,
+            IrStatement::Call { .. } | IrStatement::Unknown { .. }
+        ) {
+            break;
+        }
+        let (before, here) = (site_of(previous), site_of(&segment.statements[start]));
+        // A statement with no site cannot be told from its neighbours.
+        if before == 0 || here == 0 || (before != here && is_entry(here)) {
+            break;
+        }
+        start -= 1;
+    }
+    let mut defined = std::collections::BTreeMap::new();
+    for statement in &segment.statements[start..segment.index] {
+        let (destination, expression) = match statement {
+            IrStatement::Assign {
+                destination,
+                expression,
+                ..
+            } => (destination, Some(expression)),
+            IrStatement::Load { destination, .. } => (destination, None),
+            _ => continue,
+        };
+        let Register::View(view) = classify(destination) else {
+            continue;
+        };
+        let Some(position) = registers.iter().position(|name| *name == view.canonical) else {
+            continue;
+        };
+        // A write of 16 or 8 bits keeps the rest of the register.
+        let whole = view.bits == 64 || view.zero_extends;
+        // A 32-bit write zero-extends: the register holds the low 32 bits
+        // of the constant (the arm64 lift sign-extends `mov w0, #-1`).
+        let constant = match expression {
+            Some(IrExpr::Value(IrValue::Const(value))) if whole => Some(*value & view.mask()),
+            _ => None,
+        };
+        defined.insert(position, constant);
+    }
+    defined
+}
+
+/// The text between the parentheses of a direct call: the arguments the
+/// callee takes, and a marker for what is inferred or not shown. Empty for
+/// any other statement, and for a call that passes nothing known.
+///
+/// A prototype (an import with a name of the table) fixes how many
+/// arguments there are; the fixed ones that no write of the segment
+/// defines read as the register does at the call. Without a prototype
+/// the arguments are the registers the segment defines, in order up to
+/// the first one it does not.
+fn call_arguments(statement: &IrStatement, segment: &CallSegment) -> String {
+    let IrStatement::Call { target, .. } = statement else {
+        return String::new();
+    };
+    let (prototype, origin) = match target {
+        IrCallTarget::Named {
+            name,
+            origin: origin @ (CallOrigin::MachOImport | CallOrigin::ElfImport),
+            ..
+        } => (crate::prototypes::prototype(name), *origin),
+        IrCallTarget::Named { .. } | IrCallTarget::Function(_) => (None, CallOrigin::Symbol),
+        IrCallTarget::Register(_) | IrCallTarget::Unknown(_) => return String::new(),
+    };
+    let registers: &[&str] = if segment.arm64 {
+        &ARM64_ARGUMENTS
+    } else {
+        &SYSV_ARGUMENTS
+    };
+    let defined = defined_arguments(segment, registers);
+    let argument = |position: usize| match defined.get(&position) {
+        Some(Some(value)) => format!("{value:#x}"),
+        _ => render_expr(&IrExpr::Value(IrValue::Register(
+            registers[position].to_string(),
+        ))),
+    };
+    // How many registers from `from` on are defined, with no gap.
+    let defined_run = |from: usize| {
+        (from..registers.len())
+            .take_while(|position| defined.contains_key(position))
+            .count()
+    };
+    let (arguments, marker): (Vec<String>, Option<String>) = match prototype {
+        None => {
+            let count = defined_run(0);
+            (
+                (0..count).map(argument).collect(),
+                (count > 0).then(|| format!("inferred: {count} args")),
+            )
+        }
+        Some(prototype) => {
+            let fixed = usize::from(prototype.fixed);
+            let in_registers = fixed.min(registers.len());
+            let mut arguments: Vec<String> = (0..in_registers).map(argument).collect();
+            let mut marker =
+                (fixed > in_registers).then(|| format!("+ {} on stack", fixed - in_registers));
+            match prototype.variadic {
+                crate::prototypes::Variadic::No => {}
+                // Apple arm64 puts the variadic arguments on the stack;
+                // the stores are not tracked.
+                crate::prototypes::Variadic::C
+                    if segment.arm64 && origin == CallOrigin::MachOImport =>
+                {
+                    marker = Some("variadic args on stack not shown".to_string());
+                }
+                crate::prototypes::Variadic::C | crate::prototypes::Variadic::Cast => {
+                    let extra = if fixed < registers.len() {
+                        defined_run(fixed)
+                    } else {
+                        0
+                    };
+                    arguments.extend((fixed..fixed + extra).map(argument));
+                    if extra > 0 {
+                        marker = Some(format!("+ {extra} variadic inferred"));
+                    }
+                }
+            }
+            (arguments, marker)
+        }
+    };
+    match (arguments.is_empty(), marker) {
+        (_, None) => arguments.join(", "),
+        (true, Some(marker)) => format!("/* {marker} */"),
+        (false, Some(marker)) => format!("{} /* {marker} */", arguments.join(", ")),
+    }
 }
 
 fn is_objc_context() -> bool {
@@ -688,6 +865,8 @@ fn render_pseudocode_impl(
             .unwrap_or_default()
     });
     let simplified = crate::simplify::simplify(function, &bound);
+    let entries = function.branch_entries();
+    let arm64 = function.architecture == crate::ir::IrArchitecture::Arm64;
     let position_of = |block: &crate::ir::IrBlock| {
         function
             .blocks
@@ -773,7 +952,16 @@ fn render_pseudocode_impl(
                 if crate::ir::elided_instruction(statement).is_some() {
                     continue;
                 }
-                let (text, warnings) = render_statement_at(statement, stale_before);
+                let (text, warnings) = render_statement_at(
+                    statement,
+                    stale_before,
+                    &CallSegment {
+                        statements: &simplified.function.blocks[position].statements,
+                        index,
+                        entries: entries.as_ref(),
+                        arm64,
+                    },
+                );
                 lines.push(PseudocodeLine {
                     id: String::new(),
                     kind: "stmt".to_string(),
@@ -845,7 +1033,16 @@ fn render_pseudocode_impl(
                         if crate::ir::elided_instruction(statement).is_some() {
                             continue;
                         }
-                        let (text, warnings) = render_statement_at(statement, stale_before);
+                        let (text, warnings) = render_statement_at(
+                            statement,
+                            stale_before,
+                            &CallSegment {
+                                statements: &simplified.function.blocks[arm_position].statements,
+                                index,
+                                entries: entries.as_ref(),
+                                arm64,
+                            },
+                        );
                         lines.push(PseudocodeLine {
                             id: String::new(),
                             kind: "stmt".to_string(),
@@ -906,7 +1103,16 @@ fn render_pseudocode_impl(
             if crate::ir::elided_instruction(statement).is_some() {
                 continue;
             }
-            let (text, warnings) = render_statement_at(statement, stale_before);
+            let (text, warnings) = render_statement_at(
+                statement,
+                stale_before,
+                &CallSegment {
+                    statements: &simplified.function.blocks[position].statements,
+                    index,
+                    entries: entries.as_ref(),
+                    arm64,
+                },
+            );
             lines.push(PseudocodeLine {
                 id: String::new(),
                 kind: "stmt".to_string(),
@@ -1023,7 +1229,8 @@ fn render_dereference(address: &IrExpr, access: MemAccess) -> String {
     }
 }
 
-fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
+/// `call_arguments` is the text between the parentheses of a direct call.
+fn render_statement(statement: &IrStatement, call_arguments: &str) -> (String, Vec<String>) {
     match statement {
         IrStatement::Assign {
             destination,
@@ -1056,8 +1263,13 @@ fn render_statement(statement: &IrStatement) -> (String, Vec<String>) {
             Vec::new(),
         ),
         IrStatement::Call { target, .. } => match target {
-            IrCallTarget::Function(address) => (format!("sub_{address:x}();"), Vec::new()),
-            IrCallTarget::Named { name, .. } => (format!("{}();", display_name(name)), Vec::new()),
+            IrCallTarget::Function(address) => {
+                (format!("sub_{address:x}({call_arguments});"), Vec::new())
+            }
+            IrCallTarget::Named { name, .. } => (
+                format!("{}({call_arguments});", display_name(name)),
+                Vec::new(),
+            ),
             IrCallTarget::Register(register) => (format!("call_via_{register}();"), Vec::new()),
             IrCallTarget::Unknown(via) if via.starts_with("objc:") => {
                 match objc_message_send(via) {
