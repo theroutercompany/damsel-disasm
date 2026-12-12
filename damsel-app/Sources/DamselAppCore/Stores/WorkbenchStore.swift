@@ -292,6 +292,10 @@ public final class WorkbenchStore: ObservableObject {
     /// the server or for the jump it asked for (MAC-F30). A step asked
     /// for in that time is dropped.
     private var isSteppingFunction = false
+    /// True while a step to the next or the previous unexplored range waits
+    /// for the server or for the jump it asked for (issue 538). A step
+    /// asked for in that time is dropped.
+    private var isSteppingUnexploredRange = false
     /// Counts the requests for a first page of strings, and the images
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
@@ -1088,6 +1092,14 @@ public final class WorkbenchStore: ObservableObject {
         case .nextFunction, .previousFunction:
             guard project != nil else {
                 return .disabled(FunctionStep.needsProjectReason)
+            }
+            guard functionStepOrigin != nil else {
+                return .disabled(FunctionStep.noListingReason)
+            }
+            return .enabled
+        case .nextUnexploredRange, .previousUnexploredRange:
+            guard project != nil else {
+                return .disabled(CoverageStep.needsProjectReason)
             }
             guard functionStepOrigin != nil else {
                 return .disabled(FunctionStep.noListingReason)
@@ -5751,6 +5763,83 @@ extension WorkbenchStore {
         }
     }
 
+    /// Goes to the start of the next or the previous unexplored range of
+    /// the section that holds the selected instruction (the first row of
+    /// the listing without a selection). On arm64 the start is rounded up
+    /// to a multiple of 4 inside the range, and a range with none is
+    /// skipped. Forward goes to the first range whose address is after
+    /// the selected one. Backward goes to the last range whose address is
+    /// before it, which from inside a range is the address of that
+    /// range. The sections are asked when they are not loaded, and
+    /// the ranges of the section are asked when the navigator does not
+    /// show them; the section is then opened in the navigator. The jump
+    /// is on the jump path, so Back returns. Returns false when there is
+    /// no such range, no section holds the address, the server refused,
+    /// the selection moved while it waited, or the jump did not happen.
+    /// The banner says why, except when the selection moved.
+    @discardableResult
+    public func stepUnexploredRange(forward: Bool) async -> Bool {
+        guard !isSteppingUnexploredRange, let opened = project, let origin = functionStepOrigin else {
+            return false
+        }
+        isSteppingUnexploredRange = true
+        defer { isSteppingUnexploredRange = false }
+        if projectCoverageLoad != .loaded {
+            await loadProjectCoverage()
+        }
+        guard project?.id == opened.id, functionStepOrigin == origin else {
+            return false
+        }
+        switch projectCoverageLoad {
+        case .loaded:
+            break
+        case .failed(let message):
+            bannerMessage = message
+            return false
+        case .idle, .loading:
+            return false
+        }
+        guard let section = CoverageStep.section(holding: origin, in: projectCoverageSections) else {
+            bannerMessage = CoverageStep.noSectionMessage
+            return false
+        }
+        if !isShowingCoverageDetail(of: section) {
+            await loadCoverageDetail(of: section)
+        }
+        guard project?.id == opened.id, functionStepOrigin == origin else {
+            return false
+        }
+        guard isShowingCoverageDetail(of: section), let detail = coverageDetail else {
+            if expandedCoverageSectionID == section.id, case .failed(let message) = coverageDetailLoad {
+                bannerMessage = message
+            }
+            return false
+        }
+        // An arm64 instruction starts at a multiple of 4, so the step goes
+        // to the first such address of the range.
+        let alignment = CoverageStep.alignment(architecture: loadedImage?.architecture)
+        let target = forward
+            ? CoverageStep.nextStart(after: origin, in: detail.gaps, alignment: alignment)
+            : CoverageStep.previousStart(before: origin, in: detail.gaps, alignment: alignment)
+        guard let target else {
+            bannerMessage = forward ? CoverageStep.noNextMessage : CoverageStep.noPreviousMessage
+            return false
+        }
+        // A jump to a row of the listing does not clear the banner of an
+        // earlier step that found no range.
+        if bannerMessage == CoverageStep.noNextMessage || bannerMessage == CoverageStep.noPreviousMessage {
+            bannerMessage = nil
+        }
+        return await jumpReportingResult(to: target)
+    }
+
+    /// Whether the ranges of `section` are loaded in the navigator state.
+    private func isShowingCoverageDetail(of section: ProjectCoverageSection) -> Bool {
+        expandedCoverageSectionID == section.id
+            && coverageDetailLoad == .loaded
+            && coverageDetail?.sectionID == section.id
+    }
+
     /// Closes the opened section. An answer that is still on its way is
     /// dropped.
     private func closeCoverageSection() {
@@ -5761,10 +5850,13 @@ extension WorkbenchStore {
     }
 
     /// A click on a range: goes to its first address on the jump path, so
-    /// Back returns. Returns false when the jump did not happen.
+    /// Back returns. On arm64 that is rounded up to an instruction boundary
+    /// inside the range, as the step commands do. Returns false when the
+    /// jump did not happen.
     @discardableResult
     public func openCoverageGap(_ gap: ProjectCoverageGap) async -> Bool {
-        await jumpReportingResult(to: gap.start)
+        let alignment = CoverageStep.alignment(architecture: loadedImage?.architecture)
+        return await jumpReportingResult(to: CoverageStep.targetStart(of: gap, alignment: alignment) ?? gap.start)
     }
 
     /// Empties the Coverage navigator for another image or project. An
