@@ -11695,8 +11695,16 @@ function renderCallPath() {
     elements.callPathStatus.textContent = status;
   }
   elements.callPathProgress.textContent = box.loading ? callPathProgressText(box.building) : "";
+  // The focus stays in the panel, so that Esc still reaches it: a button
+  // that goes away or is disabled hands it to the one that takes its place.
+  const focus = document.activeElement;
   elements.callPathRun.disabled = box.loading;
   elements.callPathStop.hidden = !box.loading;
+  if (box.loading && focus === elements.callPathRun) {
+    elements.callPathStop.focus({ preventScroll: true });
+  } else if (!box.loading && focus === elements.callPathStop) {
+    elements.callPathRun.focus({ preventScroll: true });
+  }
   elements.callPathResults.replaceChildren(
     ...(box.answer && !box.loading
       ? box.answer.paths.map((path, at) => callPathItem(path, at, box.answer))
