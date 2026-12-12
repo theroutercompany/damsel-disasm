@@ -209,7 +209,6 @@ fn handle_neighbours(
     let found = neighbourhood_on(
         store,
         index.as_ref(),
-        mode,
         address,
         direction,
         depth,

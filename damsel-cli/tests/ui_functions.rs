@@ -420,8 +420,8 @@ fn the_answer_without_an_index_is_the_answer_with_one() {
     assert_eq!(walk_all(&project), indexed, "walks by key");
     assert_eq!(with_offsets(&project), indexed_offsets, "pages by position");
     assert!(
-        !project.dir.join("nav.db").exists(),
-        "the route builds no index"
+        project.dir.join("nav.db").is_file(),
+        "the route builds the missing index"
     );
     let names = rows(&indexed[1]);
     assert!(

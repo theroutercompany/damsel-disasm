@@ -513,6 +513,20 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Commands and web UI routes no longer answer from a scan of the project
+  facts when the navigation index (`nav.db`) is missing, stale or damaged.
+  They build the index first and answer from it, or fail with an error
+  that names the index (the web UI answers 503 `index_busy` while another
+  process builds it). The scan could give other answers than the index
+  (a call graph `fn=` name held only by a second source was not found,
+  cross-references were listed twice, a string at an address was the
+  other source's) and used about 2.5 GB instead of 0.7 GB on a large
+  project. `DAMSEL_NAV_INDEX=auto` (the default) no longer falls back to
+  the facts. `DAMSEL_NAV_INDEX=off` reads the facts, and only the listings,
+  the call graph, `resolve`, `at`, `inspect`, `explain` and `summary`
+  honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
+  never read the facts when the index is unusable and do not take `off`.
+
 - Every command that builds or reads the navigation index now checks, before
   it returns, that the project store it read is still there. A project that
   is deleted (or emptied) while a command runs makes the command fail with
@@ -529,6 +543,18 @@ GitHub prerelease conventions:
   `flat-lookup`, `main-executable` or `self`, the same names the bind
   streams use, instead of failing the load with `import table parse error`
   (#535).
+- Mach-O: an image with classic binds and special library ordinals, in
+  which one symbol is both called and has its address stored in data, now
+  loads without an `indirect_symbols` diagnostic and keeps its stub names.
+  The symbol-table readers also agree that ordinal 0xfe names the 254th
+  library when that many are linked, unless the bind rows and chained
+  imports of the symbol name dynamic lookup. A flat-namespace image with
+  two slots per symbol now loads too, where it was rejected as ambiguous
+  (#550).
+- Mach-O: an import of an image with chained fixups from linked
+  libraries 128 to 240 is named after the library, not `ordinal(-N)` or
+  `weak-lookup`; only the values above 0xf0 are special ordinals, as in
+  dyld (#551).
 - Undoing a rename of a C++ function, or renaming a function to a C++
   name, keeps the navigation index fresh with the readable name. Before,
   it left the index stale, and the web UI and single-function lookups

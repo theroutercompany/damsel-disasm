@@ -16,7 +16,7 @@ use super::common::{
     AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
     resolve_project_dir, resolve_query_target_with,
 };
-use super::listing_source::{IndexMode, open_index};
+use super::listing_source::{IndexMode, index_error, open_index};
 use crate::output;
 use clap::{Args, ValueEnum};
 use damsel_project::nav::Nav;
@@ -231,9 +231,9 @@ pub(crate) fn resolve_with_index(
     Ok((root, index))
 }
 
-/// The neighbourhood of `root` from the source `mode` picks: the index
-/// when there is one (a failed read of it falls back to the facts unless
-/// `mode` is `require`), else the facts.
+/// The neighbourhood of `root` from the source `mode` picks: the index,
+/// else (for `off` only) the facts. An index that cannot be had or read is
+/// an error, not a reason to read the facts.
 pub(crate) fn neighbourhood(
     store: &StoreHandle,
     mode: IndexMode,
@@ -246,7 +246,6 @@ pub(crate) fn neighbourhood(
     neighbourhood_on(
         store,
         index.as_ref(),
-        mode,
         root,
         direction,
         depth,
@@ -259,18 +258,14 @@ pub(crate) fn neighbourhood(
 pub(crate) fn neighbourhood_on(
     store: &StoreHandle,
     index: Option<&Nav>,
-    mode: IndexMode,
     root: u64,
     direction: Direction,
     depth: usize,
     max_nodes: usize,
 ) -> Result<Neighbourhood, CliRunError> {
     if let Some(index) = index {
-        match from_index(index, root, direction, depth, max_nodes) {
-            Ok(found) => return Ok(found),
-            Err(error) if mode == IndexMode::Require => return Err(map_store_error(error)),
-            Err(_) => {}
-        }
+        return from_index(index, root, direction, depth, max_nodes)
+            .map_err(|error| index_error(&map_store_error(error).message));
     }
     from_facts(store, root, direction, depth, max_nodes)
 }
@@ -673,7 +668,6 @@ pub(crate) fn handle_callgraph(
     let found = neighbourhood_on(
         &store,
         index.as_ref(),
-        mode,
         root,
         args.direction,
         depth,
