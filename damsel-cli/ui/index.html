@@ -196,6 +196,14 @@
               >Find bytes</button>
               <button
                 class="tool-button"
+                id="find-insns-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="find-insns-pane"
+                title="Find instructions by their text in the image (a)"
+              >Find instructions</button>
+              <button
+                class="tool-button"
                 id="strings-button"
                 type="button"
                 aria-pressed="false"
@@ -390,6 +398,43 @@
               ></ol>
               <div class="find-paging">
                 <button class="tool-button" id="find-bytes-more" type="button" hidden>More</button>
+              </div>
+            </section>
+            <section class="find-pane" id="find-insns-pane" aria-labelledby="find-insns-title" hidden>
+              <div class="section-head find-head">
+                <p class="micro-label">Image</p>
+                <h2 id="find-insns-title">Find instructions</h2>
+                <button class="bookmark-remove find-close" id="find-insns-close" type="button" title="Close the search (Esc)" aria-label="Close the instruction search">×</button>
+              </div>
+              <form class="find-tools" id="find-insns-form" autocomplete="off">
+                <input
+                  id="find-insns-query"
+                  class="mono"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="mrs * tpidr_el0"
+                  title="A mnemonic and operands as the listing shows them, with * for any text. Case and spaces in the operands do not matter."
+                  aria-label="Instruction query: a mnemonic and operands, with * for any text"
+                  aria-describedby="find-insns-hint"
+                >
+                <select id="find-insns-section" aria-label="Section to search">
+                  <option value="">All code</option>
+                </select>
+                <button class="tool-button" id="find-insns-run" type="submit">Find</button>
+              </form>
+              <p class="find-hint" id="find-insns-hint">A mnemonic and operands as the listing shows them; <code>*</code> matches any text.</p>
+              <p class="find-status" id="find-insns-status" role="status" aria-live="polite"></p>
+              <p class="find-message" id="find-insns-message" role="alert" hidden></p>
+              <ol
+                class="find-list"
+                id="find-insns-list"
+                role="listbox"
+                tabindex="0"
+                aria-labelledby="find-insns-title"
+              ></ol>
+              <div class="find-paging">
+                <button class="tool-button" id="find-insns-more" type="button" hidden>More</button>
               </div>
             </section>
             <section class="strings-pane" id="strings-pane" aria-labelledby="strings-title" hidden>

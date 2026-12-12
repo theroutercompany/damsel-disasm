@@ -1868,6 +1868,11 @@ body[data-density="compact"] #instruction-rows .label-row td {
   overflow-wrap: anywhere;
 }
 
+.find-text {
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
 .find-section {
   margin-left: auto;
   color: var(--text-dim);

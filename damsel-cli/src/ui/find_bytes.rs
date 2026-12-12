@@ -315,7 +315,7 @@ type Piece = (usize, u64, usize);
 /// order, so that each address is in one part. A section that overlaps an
 /// earlier one keeps only what the earlier ones do not hold, which may be
 /// several parts.
-fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
+pub(super) fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
     // The ranges taken so far, by start; they do not overlap.
     let mut taken: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     let mut pieces = Vec::new();
@@ -353,7 +353,7 @@ fn disjoint_pieces(sections: &[(String, u64, usize)]) -> Vec<Piece> {
 /// The function that holds `address` where `starts` (see
 /// `ServedImage::function_starts`) knows one: the last start at or before
 /// it, that is in the same section and, where it has a size, covers it.
-fn function_of<'a>(
+pub(super) fn function_of<'a>(
     starts: &'a [(u64, u64, String)],
     address: u64,
     section: &SearchSection<'_>,

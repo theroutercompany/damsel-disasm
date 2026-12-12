@@ -315,10 +315,10 @@ fn case_and_spacing_do_not_matter_and_a_star_is_any_text() {
     assert!(addresses(&server.find_ok(&image, "bl 0x1000004a", "")).is_empty());
     assert_eq!(
         addresses(&server.find_ok(&image, "bl 0x1000004*", "")),
-        [0x100000488, 0x1000004d0]
+        [0x100000488, 0x1000004d0, 0x1000004dc]
     );
     assert_eq!(
-        addresses(&server.find_ok(&image, "b*", "")),
+        addresses(&server.find_ok(&image, "b*", "&section=__TEXT:__text")),
         rows_where(&listing, |text| text.starts_with('b'))
     );
 }
@@ -347,7 +347,10 @@ fn x86_64_elf_instructions_match_with_a_wildcard_in_the_operands() {
         addresses(&server.find_ok(&image, "xor r14d, r14d", "")),
         [0x2012da]
     );
-    assert_eq!(addresses(&server.find_ok(&image, "xor *, *", "")).len(), 4);
+    assert_eq!(
+        addresses(&server.find_ok(&image, "xor *, *", "")),
+        rows_where(&listing, |text| text.starts_with("xor "))
+    );
     // An address with a function that has a size: the offset is the client's.
     let ret = server.find_ok(&image, "ret", "");
     assert!(
@@ -391,7 +394,7 @@ fn only_the_executable_sections_are_searched() {
             "{at:#x} is outside the code"
         );
     }
-    assert_eq!(addresses(&all).len(), 33 + 3, "{all}");
+    assert_eq!(addresses(&all).len(), 37 + 3, "{all}");
     // A data section is no section to search.
     let (status, body) = server.find(&image, "ret", "&section=__TEXT:__cstring");
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
