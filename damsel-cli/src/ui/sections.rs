@@ -17,7 +17,8 @@ use axum::extract::{Path, State};
 use damsel_core::BinaryImage;
 use damsel_elf::ElfImage;
 use serde_json::json;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 
 /// The most bytes read for the entropy of all the sections and the file of
@@ -127,26 +128,33 @@ fn measure_all(ranges: &[&[u8]], budget: u64) -> (Vec<Entropy>, u64) {
         };
         ranges.len()
     ];
-    let mut order: Vec<usize> = (0..ranges.len())
-        .filter(|index| !ranges[*index].is_empty())
-        .collect();
-    order.sort_by_key(|index| ranges[*index].len());
+    // The distinct non-empty ranges, each with the rows that have it: the
+    // budget is shared among these, not among the rows.
+    let mut distinct: Vec<(&[u8], Vec<usize>)> = Vec::new();
+    let mut place: HashMap<(usize, usize), usize> = HashMap::new();
+    for (index, bytes) in ranges.iter().enumerate() {
+        if bytes.is_empty() {
+            continue;
+        }
+        let at = *place
+            .entry((bytes.as_ptr() as usize, bytes.len()))
+            .or_insert_with(|| {
+                distinct.push((bytes, Vec::new()));
+                distinct.len() - 1
+            });
+        distinct[at].1.push(index);
+    }
+    distinct.sort_by_key(|(bytes, _)| bytes.len());
     let mut left = budget;
     let mut read = 0u64;
-    let mut waiting = order.len() as u64;
-    let mut known: HashMap<(usize, usize), Entropy> = HashMap::new();
-    for index in order {
-        let bytes = ranges[index];
-        let key = (bytes.as_ptr() as usize, bytes.len());
-        if let Some(entropy) = known.get(&key) {
-            answers[index] = *entropy;
-        } else {
-            let share = usize::try_from(left / waiting.max(1)).unwrap_or(usize::MAX);
-            let (entropy, used) = measure_counting(bytes, share.min(bytes.len()));
-            left = left.saturating_sub(used);
-            read += used;
-            known.insert(key, entropy);
-            answers[index] = entropy;
+    let mut waiting = distinct.len() as u64;
+    for (bytes, rows) in distinct {
+        let share = usize::try_from(left / waiting.max(1)).unwrap_or(usize::MAX);
+        let (entropy, used) = measure_counting(bytes, share.min(bytes.len()));
+        left = left.saturating_sub(used);
+        read += used;
+        for row in rows {
+            answers[row] = entropy;
         }
         waiting -= 1;
     }
@@ -221,7 +229,7 @@ struct MachoProtections {
     object: bool,
     /// By segment name (the first of that name): the protections the
     /// segment is mapped with (`initprot`) and `SG_READ_ONLY`.
-    segments: Vec<(String, Protection)>,
+    segments: HashMap<String, Protection>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,17 +301,16 @@ fn macho_protections(slice: &[u8]) -> MachoProtections {
                 std::str::from_utf8(name),
                 word(at + INITPROT),
                 word(at + FLAGS),
-            ) && !found.segments.iter().any(|(known, _)| known == name)
-            {
-                found.segments.push((
-                    name.to_string(),
-                    Protection {
+            ) {
+                found
+                    .segments
+                    .entry(name.to_string())
+                    .or_insert(Protection {
                         read: init & 1 != 0,
                         write: init & 2 != 0,
                         execute: init & 4 != 0,
                         read_only_after_fixups: flags & SG_READ_ONLY != 0,
-                    },
-                ));
+                    });
             }
         }
         at += size;
@@ -316,20 +323,22 @@ impl MachoProtections {
     /// segment, whatever the name.
     fn of(&self, name: &str) -> Option<Protection> {
         if self.object {
-            return match self.segments.as_slice() {
-                [(_, only)] => Some(*only),
+            return match self.segments.len() {
+                1 => self.segments.values().next().copied(),
                 _ => None,
             };
         }
-        self.segments
-            .iter()
-            .find(|(known, _)| known == name)
-            .map(|(_, protection)| *protection)
+        self.segments.get(name).copied()
     }
 }
 
 fn macho_rows(image: &BinaryImage) -> Vec<(SectionRow, &[u8])> {
     let protections = macho_protections(image.slice_bytes());
+    // The first segment of each name, found once.
+    let mut by_name = HashMap::new();
+    for segment in image.segments() {
+        by_name.entry(segment.name.as_str()).or_insert(segment);
+    }
     image
         .sections()
         .iter()
@@ -347,10 +356,7 @@ fn macho_rows(image: &BinaryImage) -> Vec<(SectionRow, &[u8])> {
                 Backing::Unreadable
             };
             let bytes = bytes.unwrap_or(&[]);
-            let segment = image
-                .segments()
-                .iter()
-                .find(|segment| segment.name == section.segment_name);
+            let segment = by_name.get(section.segment_name.as_str()).copied();
             // The protections the segment is mapped with, else the most it can have.
             let protection = protections.of(&section.segment_name);
             let shown = protection.map(Protection::shown).or_else(|| {
@@ -375,53 +381,237 @@ fn macho_rows(image: &BinaryImage) -> Vec<(SectionRow, &[u8])> {
         .collect()
 }
 
+/// The first of some `[start, end)` ranges (by position) that holds an
+/// address, answered by binary search: the ranges are cut at every boundary
+/// into disjoint pieces, each labelled with the first range over it.
+struct FirstCover {
+    /// `(start, end, id)`, sorted and disjoint.
+    pieces: Vec<(u64, u64, usize)>,
+}
+
+impl FirstCover {
+    /// `ranges` are `(start, end, id)`; an empty range holds nothing.
+    fn new(ranges: impl IntoIterator<Item = (u64, u64, usize)>) -> Self {
+        let mut ranges: Vec<(u64, u64, usize)> = ranges
+            .into_iter()
+            .filter(|(start, end, _)| start < end)
+            .collect();
+        ranges.sort_by_key(|(start, _, id)| (*start, *id));
+        let mut pieces: Vec<(u64, u64, usize)> = Vec::new();
+        // Ranges that started and have not ended, first (smallest id) on top.
+        let mut open: BinaryHeap<Reverse<(usize, u64)>> = BinaryHeap::new();
+        let mut next = 0;
+        let mut at = 0u64;
+        while next < ranges.len() || !open.is_empty() {
+            if open.is_empty() {
+                at = ranges[next].0;
+            }
+            while next < ranges.len() && ranges[next].0 <= at {
+                open.push(Reverse((ranges[next].2, ranges[next].1)));
+                next += 1;
+            }
+            while open.peek().is_some_and(|Reverse((_, end))| *end <= at) {
+                open.pop();
+            }
+            let Some(Reverse((id, end))) = open.peek().copied() else {
+                continue;
+            };
+            // The piece lasts until the winner ends or another range starts.
+            let stop = ranges.get(next).map_or(end, |range| range.0.min(end));
+            match pieces.last_mut() {
+                Some(last) if last.1 == at && last.2 == id => last.1 = stop,
+                _ => pieces.push((at, stop, id)),
+            }
+            at = stop;
+        }
+        Self { pieces }
+    }
+
+    /// The id of the first range that holds `address`.
+    fn find(&self, address: u64) -> Option<usize> {
+        let after = self
+            .pieces
+            .partition_point(|(start, _, _)| *start <= address);
+        let (_, end, id) = self.pieces[..after].last()?;
+        (address < *end).then_some(*id)
+    }
+}
+
+/// Whether some range holds all of `[start, end)`, by binary search.
+struct Containing {
+    /// `(start, greatest end of the ranges up to here)`, sorted.
+    starts: Vec<(u64, u64)>,
+}
+
+impl Containing {
+    fn new(ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
+        let mut ranges: Vec<Range<u64>> = ranges.into_iter().collect();
+        ranges.sort_by_key(|range| range.start);
+        let mut greatest = 0;
+        let starts = ranges
+            .iter()
+            .map(|range| {
+                greatest = greatest.max(range.end);
+                (range.start, greatest)
+            })
+            .collect();
+        Self { starts }
+    }
+
+    fn contains(&self, start: u64, end: u64) -> bool {
+        let after = self.starts.partition_point(|(first, _)| *first <= start);
+        after > 0 && end <= self.starts[after - 1].1
+    }
+}
+
+/// The program headers of a linked ELF as ranges, built once so that each
+/// section is placed by binary search and not by a scan of the headers.
+struct ElfMap {
+    /// Any `PT_LOAD` at all.
+    has_load: bool,
+    /// The `PT_LOAD` that gives the bytes of an address, as the loader
+    /// reads them: the first whose file size holds it.
+    by_file: FirstCover,
+    /// `(address, file size, offset)` of each `PT_LOAD`, by position.
+    loads: Vec<(u64, u64, u64)>,
+    /// Where any `PT_LOAD` maps memory (`p_memsz`).
+    mapped: FirstCover,
+    /// Where a writable `PT_LOAD` maps memory.
+    writable: FirstCover,
+    relro: Containing,
+}
+
+impl ElfMap {
+    fn new(image: &ElfImage) -> Self {
+        let loads: Vec<_> = image
+            .segments
+            .iter()
+            .filter(|segment| segment.kind == "load")
+            .collect();
+        let memory = |segment: &damsel_elf::ElfSegment| {
+            (
+                segment.address,
+                segment.address.saturating_add(segment.size),
+            )
+        };
+        Self {
+            has_load: !loads.is_empty(),
+            by_file: FirstCover::new(loads.iter().enumerate().filter_map(|(id, segment)| {
+                Some((
+                    segment.address,
+                    segment.address.checked_add(segment.file_size)?,
+                    id,
+                ))
+            })),
+            loads: loads
+                .iter()
+                .map(|segment| (segment.address, segment.file_size, segment.file_offset))
+                .collect(),
+            mapped: FirstCover::new(loads.iter().enumerate().map(|(id, segment)| {
+                let (start, end) = memory(segment);
+                (start, end, id)
+            })),
+            writable: FirstCover::new(
+                loads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, segment)| segment.writable)
+                    .map(|(id, segment)| {
+                        let (start, end) = memory(segment);
+                        (start, end, id)
+                    }),
+            ),
+            relro: Containing::new(
+                image
+                    .segments
+                    .iter()
+                    .filter(|segment| segment.kind == "gnu_relro")
+                    .map(|segment| segment.address..segment.address.saturating_add(segment.size)),
+            ),
+        }
+    }
+
+    /// What `ElfImage::bytes_from_vaddr` answers for a linked image whose
+    /// mapped bytes are `file`, without a scan of the headers.
+    fn bytes<'a>(&self, file: &'a [u8], address: u64, length: usize) -> &'a [u8] {
+        let Some(id) = self.by_file.find(address) else {
+            return &[];
+        };
+        let (base, size, offset) = self.loads[id];
+        let into = address - base;
+        let Some(offset) = offset
+            .checked_add(into)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return &[];
+        };
+        let available = file
+            .len()
+            .saturating_sub(offset)
+            .min(usize::try_from(size - into).unwrap_or(usize::MAX));
+        file.get(offset..offset + length.min(available))
+            .unwrap_or(&[])
+    }
+}
+
 fn elf_rows(image: &ElfImage) -> Vec<(SectionRow, &[u8])> {
-    let relro: Vec<Range<u64>> = image
-        .segments
-        .iter()
-        .filter(|segment| segment.kind == "gnu_relro")
-        .map(|segment| segment.address..segment.address.saturating_add(segment.size))
-        .collect();
+    // A linked image is placed by the index; an object file maps its laid-out
+    // sections (not in the program headers) and keeps the image's own reads.
+    let map = (!image.is_relocatable).then(|| ElfMap::new(image));
+    let no_headers = image.segments.is_empty();
     elf_regions(image)
         .into_iter()
         .map(|region| {
             let wanted = usize::try_from(region.size).unwrap_or(usize::MAX);
-            let bytes = elf_bytes(image, region.address, wanted);
+            let bytes = match &map {
+                Some(map) => map.bytes(image.slice_bytes(), region.address, wanted),
+                None => elf_bytes(image, region.address, wanted),
+            };
             let end = region.address.saturating_add(region.size);
-            let in_load = |address: u64| {
-                image.segments.iter().any(|segment| {
-                    segment.kind == "load"
-                        && (segment.address..segment.address.saturating_add(segment.size))
-                            .contains(&address)
-                })
+            let Some(map) = &map else {
+                // An object file: no program headers say anything.
+                return (
+                    SectionRow {
+                        name: region.name.to_string(),
+                        segment: None,
+                        address: region.address,
+                        size: region.size,
+                        file_size: bytes.len() as u64,
+                        backing: if bytes.is_empty() {
+                            Backing::ZeroFill
+                        } else {
+                            Backing::File
+                        },
+                        note: None,
+                        read: Some(true),
+                        write: None,
+                        execute: Some(region.executable),
+                    },
+                    bytes,
+                );
+            };
+            let mapped = map.mapped.find(region.address).is_some();
+            // Part of the section the file does not hold: zeros only where
+            // a segment maps it past its file size; bytes that its file size
+            // promises and the file lacks are not there. An image with no
+            // loads says nothing, and its section is taken as zeros.
+            let backing = if !bytes.is_empty() {
+                Backing::File
+            } else if !map.has_load {
+                Backing::ZeroFill
+            } else if map.by_file.find(region.address).is_some() || !mapped {
+                Backing::Unreadable
+            } else {
+                Backing::ZeroFill
             };
             // The segment that maps the section says whether it is writable;
             // an image with no program headers does not say.
-            let write = (!image.segments.is_empty()).then(|| {
-                image.segments.iter().any(|segment| {
-                    segment.kind == "load"
-                        && segment.writable
-                        && (segment.address..segment.address.saturating_add(segment.size))
-                            .contains(&region.address)
-                })
-            });
-            // Part of the section the file does not hold: zeros where a
-            // segment maps it, else bytes that are not there.
-            let backing = if !bytes.is_empty() {
-                Backing::File
-            } else if image.segments.iter().all(|segment| segment.kind != "load")
-                || in_load(region.address)
-            {
-                Backing::ZeroFill
-            } else {
-                Backing::Unreadable
-            };
+            let write = (!no_headers).then(|| map.writable.find(region.address).is_some());
             // Mapped writable for the dynamic linker, read-only after it
             // has relocated (`PT_GNU_RELRO`).
-            let relro_only = write == Some(true)
-                && relro
-                    .iter()
-                    .any(|range| region.address >= range.start && end <= range.end);
+            let relro_only = write == Some(true) && map.relro.contains(region.address, end);
+            // A section outside every `PT_LOAD` is not in the loaded image.
+            let unmapped = map.has_load && !mapped;
             (
                 SectionRow {
                     name: region.name.to_string(),
@@ -430,11 +620,20 @@ fn elf_rows(image: &ElfImage) -> Vec<(SectionRow, &[u8])> {
                     size: region.size,
                     file_size: bytes.len() as u64,
                     backing,
-                    note: relro_only.then_some("read-only after relocation"),
-                    // Every part of the loaded image can be read.
-                    read: Some(true),
-                    write: if relro_only { Some(false) } else { write },
-                    execute: Some(region.executable),
+                    note: if unmapped {
+                        Some("not mapped by any PT_LOAD")
+                    } else {
+                        relro_only.then_some("read-only after relocation")
+                    },
+                    read: (!unmapped).then_some(true),
+                    write: if unmapped {
+                        None
+                    } else if relro_only {
+                        Some(false)
+                    } else {
+                        write
+                    },
+                    execute: (!unmapped).then_some(region.executable),
                 },
                 bytes,
             )
@@ -711,5 +910,46 @@ mod tests {
         let one = measure_with_cap(&[7; 50], 0);
         assert!(one.sampled);
         assert_eq!(one.bits, Some(0.0));
+    }
+
+    #[test]
+    fn first_cover_agrees_with_a_scan_of_overlapping_ranges() {
+        let mut state = 12345u64;
+        let mut next = move |limit: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % limit
+        };
+        for _ in 0..200 {
+            let ranges: Vec<(u64, u64, usize)> = (0..next(12) as usize)
+                .map(|id| {
+                    let start = next(60);
+                    (start, start + next(25), id)
+                })
+                .collect();
+            let cover = FirstCover::new(ranges.iter().copied());
+            for address in 0..100 {
+                let scan = ranges
+                    .iter()
+                    .find(|(start, end, _)| (*start..*end).contains(&address))
+                    .map(|(_, _, id)| *id);
+                assert_eq!(cover.find(address), scan, "{ranges:?} at {address}");
+            }
+        }
+    }
+
+    #[test]
+    fn identical_ranges_do_not_take_budget_shares() {
+        // 100 rows over one 1000-byte range and one 10-byte range, with a
+        // budget that reads the large one whole only if it is not split 100
+        // ways.
+        let large = vec![3u8; 1000];
+        let small = [1u8; 10];
+        let mut ranges: Vec<&[u8]> = vec![&large; 100];
+        ranges.push(&small);
+        let (answers, read) = measure_all(&ranges, 1010);
+        assert_eq!(read, 1010);
+        assert!(answers.iter().all(|entropy| !entropy.sampled));
     }
 }
