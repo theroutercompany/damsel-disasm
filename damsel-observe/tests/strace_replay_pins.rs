@@ -510,8 +510,10 @@ fn the_thread_that_ran_execve_takes_the_address_space_of_the_one_it_replaced() {
     assert!(alarms(&report).is_empty(), "{:#}", report["alarms"]);
 }
 
-/// 2,048 ranges in thread 100, `forks` forks that each keep a copy,
-/// then one more mapping and two probes: in the last of the 2,048
+/// 2,048 ranges in thread 100, `forks` forks whose children each go
+/// over a page of the ranges they have (a fork shares the ranges of its
+/// parent until one of them changes them, so a child that does not
+/// holds none of its own), then one more mapping and two probes: in the last of the 2,048
 /// ranges, and in the mapping made after the forks. The report, and the
 /// indexes of the mapping and the probes.
 fn ranges_after_forks(forks: u32) -> (Value, usize, usize, usize) {
@@ -522,6 +524,7 @@ fn ranges_after_forks(forks: u32) -> (Value, usize, usize, usize) {
     }
     for child in 0..forks {
         scenario.event(100, &format!("fork() = {} <0.000100>", 1_000 + child));
+        scenario.protect(1_000 + child, PAGE_A, R);
     }
     let later = PAGE_A + 0x1000_0000;
     let map = scenario.map(100, R, later);

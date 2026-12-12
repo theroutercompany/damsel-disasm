@@ -151,46 +151,21 @@ struct Range {
     backing: u32,
     /// The pages were writable at some time since they were mapped.
     were_writable: bool,
+    /// A `mmap` with write, or a `mprotect` that returned 0 with write,
+    /// made the pages writable: the kernel let the file be written
+    /// through them. A refused call sets `were_writable` (it may have
+    /// changed them) and not this.
+    ever_written: bool,
     /// Event that mapped the range, when it was traced.
     mapped_by: Option<u32>,
-    /// The shared memory the pages are of, for a shared mapping: an
-    /// index in the shared memories of the replay.
+    /// The memory the pages are of, for a mapping of a file or a shared
+    /// anonymous mapping: an index in the shared memories of the replay.
     shared: Option<u32>,
-}
-
-/// Memory that more than one mapping can show: the pages of a file
-/// mapped shared, or of one anonymous shared mapping. A second `mmap`
-/// of the file, a `mremap` that makes a second mapping or grows one,
-/// and a forked process all reach the same pages, and which pages each
-/// of them reaches is not followed. So the memory has one history: it
-/// was writable once any mapping of it was, and executable once any
-/// was.
-///
-/// While the memory has had one mapping only, each range of that
-/// mapping is all there is to know about its pages, and this history
-/// is kept but not used.
-#[derive(Debug, Clone, Copy, Default)]
-struct SharedMemory {
-    written: bool,
-    executable: bool,
-    /// More than one mapping of the memory was made: by `mmap`, by
-    /// `mremap`, or by a `fork` of a process that has one.
-    several: bool,
-}
-
-impl SharedMemory {
-    /// Pages of the memory are mapped, or set, to `protection`. What
-    /// that makes true: (writable while a mapping of the memory is or
-    /// was executable, executable after a mapping of it was writable).
-    fn takes(&mut self, protection: Protection) -> (bool, bool) {
-        let found = (
-            protection.write && self.executable,
-            protection.execute && self.written,
-        );
-        self.written |= protection.write;
-        self.executable |= protection.execute;
-        found
-    }
+    /// Where the first byte of the range is in that memory.
+    offset: u64,
+    /// A private mapping of a file: what is written through it stays
+    /// in it, and what was written to the file shows in it until then.
+    private: bool,
 }
 
 impl Range {
@@ -201,29 +176,231 @@ impl Range {
     }
 
     /// Equal in everything but where it ends and which call mapped it.
+    /// Ranges of one memory must also follow each other in it.
     fn same_pages(&self, other: &Range) -> bool {
         self.protection == other.protection
             && self.backing == other.backing
             && self.were_writable == other.were_writable
+            && self.ever_written == other.ever_written
             && self.shared == other.shared
+            && self.private == other.private
+    }
+
+    /// The pages of the memory this range, which starts at `start`,
+    /// holds from `at` on, up to its end.
+    fn pages(&self, start: u64, at: u64) -> (u64, u64) {
+        let from = self.offset.saturating_add(at - start);
+        (from, from.saturating_add(self.end - at))
+    }
+
+    /// This range as it is from `at` on, where it starts at `start`.
+    fn from(&self, start: u64, at: u64) -> Range {
+        Range {
+            offset: if self.shared.is_some() {
+                self.offset.saturating_add(at - start)
+            } else {
+                0
+            },
+            ..*self
+        }
     }
 }
 
-/// What the replay may still do and hold: see [`MAX_LIVE_RANGES`] and
-/// [`REPLAY_WORK_PER_BYTE`].
+/// A set of runs of bytes of a memory, as `[start, end)`, apart and in
+/// order. A memory that has more runs than the replay holds is all of
+/// it from then on: that errs toward an alarm.
+#[derive(Debug, Clone, Default)]
+struct Pages {
+    runs: BTreeMap<u64, u64>,
+    all: bool,
+}
+
+impl Pages {
+    fn touches(&self, from: u64, to: u64) -> bool {
+        self.all
+            || self
+                .runs
+                .range(..to)
+                .next_back()
+                .is_some_and(|(_, end)| *end > from)
+    }
+
+    /// Add `[from, to)`. A run costs one of the runs the replay may
+    /// hold, and a visit of a run that it merges costs one unit of work.
+    fn add(&mut self, from: u64, to: u64, meter: &mut Meter) {
+        if self.all || from >= to {
+            return;
+        }
+        let (mut start, mut end) = (from, to);
+        if let Some((before, before_end)) = self
+            .runs
+            .range(..=from)
+            .next_back()
+            .map(|(start, end)| (*start, *end))
+            && before_end >= from
+        {
+            start = before;
+            end = end.max(before_end);
+        }
+        let merged: Vec<u64> = self.runs.range(start..=end).map(|(key, _)| *key).collect();
+        if !meter.work(merged.len() as u64) {
+            return;
+        }
+        for key in merged {
+            if let Some(run_end) = self.runs.remove(&key) {
+                end = end.max(run_end);
+                meter.runs_left += 1;
+            }
+        }
+        if meter.runs_left == 0 {
+            self.all = true;
+            meter.runs_given_up += 1;
+            meter.runs_left += self.runs.len();
+            self.runs.clear();
+            return;
+        }
+        meter.runs_left -= 1;
+        self.runs.insert(start, end);
+    }
+
+    /// Whether a page of `[from, to)` is in both this and `other`. A
+    /// run of this that is visited costs one unit of work; when the work
+    /// is out the answer is yes, which errs toward an alarm.
+    fn meets(&self, other: &Pages, from: u64, to: u64, meter: &mut Meter) -> bool {
+        if from >= to {
+            return false;
+        }
+        if self.all {
+            return other.touches(from, to);
+        }
+        if other.all {
+            return self.touches(from, to);
+        }
+        let first = self
+            .runs
+            .range(..=from)
+            .next_back()
+            .map_or(from, |(start, _)| *start);
+        for (start, end) in self.runs.range(first..to) {
+            if *end <= from {
+                continue;
+            }
+            if !meter.work(1) {
+                return true;
+            }
+            if other.touches((*start).max(from), (*end).min(to)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Add what of `[from, to)` this holds to `other`.
+    fn copy_into(&self, from: u64, to: u64, other: &mut Pages, meter: &mut Meter) {
+        if self.all {
+            other.add(from, to, meter);
+            return;
+        }
+        let first = self
+            .runs
+            .range(..=from)
+            .next_back()
+            .map_or(from, |(start, _)| *start);
+        let found: Vec<(u64, u64)> = self
+            .runs
+            .range(first..to)
+            .filter(|(_, end)| **end > from)
+            .map(|(start, end)| ((*start).max(from), (*end).min(to)))
+            .collect();
+        if !meter.work(found.len() as u64) {
+            return;
+        }
+        for (start, end) in found {
+            other.add(start, end, meter);
+        }
+    }
+}
+
+/// Memory that more than one mapping can show: the pages of a file
+/// (mapped shared or private), or of one anonymous shared mapping. A
+/// second `mmap` of the file, a `mremap` that makes a second mapping or
+/// grows one, and a forked process all reach the same pages, and
+/// which pages they reach is followed by their offset in the memory.
+/// So each page has one history: it was writable once any shared
+/// mapping of it was, and executable once any mapping was.
+///
+/// While the pages of a memory have had one mapping only, each range
+/// of that mapping is all there is to know about them, and this
+/// history is kept but not used for a change of protection.
+#[derive(Debug, Clone, Default)]
+struct SharedMemory {
+    /// Pages a mapping that writes through to the memory was writable
+    /// at.
+    written: Pages,
+    /// Pages a mapping was executable at.
+    executable: Pages,
+    /// Pages mapped at some time.
+    mapped: Pages,
+    /// Pages that more than one mapping was made of: by `mmap`, by
+    /// `mremap`, or by a `fork` of a process that has one.
+    several: Pages,
+}
+
+impl SharedMemory {
+    /// Pages `[from, to)` are mapped, or set, to `protection`. What
+    /// that makes true: (writable while a mapping of the memory is or
+    /// was executable, executable after a mapping of it was writable).
+    /// A write through a private mapping is not in the memory, and does
+    /// not meet the code another mapping runs.
+    fn takes(
+        &mut self,
+        from: u64,
+        to: u64,
+        protection: Protection,
+        private: bool,
+        meter: &mut Meter,
+    ) -> (bool, bool) {
+        let found = (
+            protection.write && !private && self.executable.touches(from, to),
+            protection.execute && self.written.touches(from, to),
+        );
+        if protection.write && !private {
+            self.written.add(from, to, meter);
+        }
+        if protection.execute {
+            self.executable.add(from, to, meter);
+        }
+        found
+    }
+
+    /// Pages `[from, to)` are mapped once more.
+    fn mapped_again(&mut self, from: u64, to: u64, meter: &mut Meter) {
+        self.mapped.copy_into(from, to, &mut self.several, meter);
+        self.mapped.add(from, to, meter);
+    }
+
+    /// Pages `[from, to)` can be reached by more than one mapping.
+    fn several_at(&mut self, from: u64, to: u64, meter: &mut Meter) {
+        self.mapped.add(from, to, meter);
+        self.several.add(from, to, meter);
+    }
+}
+
+/// The work the replay may still do and the runs of pages it may
+/// still hold: see [`REPLAY_WORK_PER_BYTE`].
 #[derive(Debug)]
-struct Budget {
+struct Meter {
     work_left: u64,
     /// The work ran out: nothing is replayed any more.
     exhausted: bool,
-    /// Ranges held now, all address spaces together.
-    live: usize,
-    max_live: usize,
-    /// Ranges left out at the limit.
-    dropped: u64,
+    /// Runs of pages the shared memories may still hold.
+    runs_left: usize,
+    /// Memories that went past it and count as all of their pages from
+    /// then on.
+    runs_given_up: u64,
 }
 
-impl Budget {
+impl Meter {
     /// Take `units` of work. False once the work has run out.
     fn work(&mut self, units: u64) -> bool {
         if self.exhausted {
@@ -239,10 +416,56 @@ impl Budget {
     }
 }
 
+/// What the replay may still do and hold: see [`MAX_LIVE_RANGES`] and
+/// [`REPLAY_WORK_PER_BYTE`]. It also holds the shared memories, which
+/// every address space names.
+#[derive(Debug)]
+struct Budget {
+    meter: Meter,
+    /// Ranges held now, all address spaces together. A set of ranges
+    /// that more than one space holds counts once.
+    live: usize,
+    max_live: usize,
+    /// Ranges left out at the limit.
+    dropped: u64,
+    /// Address spaces that started with nothing known at the limit of
+    /// ranges, where the ranges of their parent should have been copied
+    /// when one of them changed.
+    copies_left_out: u64,
+    /// The shared memories that ranges name, all address spaces
+    /// together: a forked process has the memory of its parent.
+    memories: Vec<SharedMemory>,
+}
+
+impl Budget {
+    /// Take `units` of work. False once the work has run out.
+    fn work(&mut self, units: u64) -> bool {
+        self.meter.work(units)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.meter.exhausted
+    }
+}
+
+/// The ranges of an address space. A forked process holds the same
+/// ranges as its parent until one of them changes: only then the
+/// ranges are copied, and the copy is charged.
+#[derive(Debug, Clone, Default)]
+struct Ranges(Arc<BTreeMap<u64, Range>>);
+
+impl std::ops::Deref for Ranges {
+    type Target = BTreeMap<u64, Range>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// The pages of one address space, as far as the traced calls tell.
 #[derive(Debug, Clone, Default)]
 struct Space {
-    ranges: BTreeMap<u64, Range>,
+    ranges: Ranges,
     /// Start of the heap, from the first `brk(NULL)`.
     heap_start: Option<u64>,
     heap_end: Option<u64>,
@@ -253,6 +476,37 @@ struct Space {
 }
 
 impl Space {
+    /// The ranges, to be changed. When another space holds them too,
+    /// this one gets a copy first: it costs a unit of work for each
+    /// range and as many ranges held, and the pages of shared memory
+    /// that both spaces map are more than one mapping from here on.
+    /// `None` when the work for it ran out. At the limit of ranges held
+    /// the space starts with nothing known.
+    fn own(&mut self, budget: &mut Budget) -> Option<&mut BTreeMap<u64, Range>> {
+        if Arc::strong_count(&self.ranges.0) > 1 {
+            let held = self.ranges.len();
+            if !budget.work(held as u64 + 1) {
+                return None;
+            }
+            for (start, range) in self.ranges.iter() {
+                if let Some(memory) = range
+                    .shared
+                    .and_then(|memory| budget.memories.get_mut(memory as usize))
+                {
+                    let (from, to) = range.pages(*start, *start);
+                    memory.several_at(from, to, &mut budget.meter);
+                }
+            }
+            if budget.live.saturating_add(held) > budget.max_live {
+                budget.copies_left_out += 1;
+                self.ranges = Ranges::default();
+            } else {
+                budget.live += held;
+            }
+        }
+        Some(Arc::make_mut(&mut self.ranges.0))
+    }
+
     /// Cut the ranges so that none crosses `at`.
     fn split_at(&mut self, at: u64, budget: &mut Budget) {
         let Some((&start, range)) = self.ranges.range(..at).next_back() else {
@@ -260,11 +514,14 @@ impl Space {
         };
         if range.end > at {
             // The upper part keeps the end; the lower part ends at `at`.
-            let upper = *range;
-            if let Some(lower) = self.ranges.get_mut(&start) {
+            let upper = range.from(start, at);
+            let Some(ranges) = self.own(budget) else {
+                return;
+            };
+            if let Some(lower) = ranges.get_mut(&start) {
                 lower.end = at;
             }
-            self.ranges.insert(at, upper);
+            ranges.insert(at, upper);
             budget.live += 1;
         }
     }
@@ -274,6 +531,9 @@ impl Space {
     fn cut(&mut self, start: u64, end: u64, budget: &mut Budget) -> Option<Vec<u64>> {
         self.split_at(start, budget);
         self.split_at(end, budget);
+        if budget.exhausted() {
+            return None;
+        }
         let keys: Vec<u64> = self
             .ranges
             .range(start..end)
@@ -286,23 +546,39 @@ impl Space {
         let Some(keys) = self.cut(start, end, budget) else {
             return;
         };
+        if keys.is_empty() {
+            return;
+        }
+        let Some(ranges) = self.own(budget) else {
+            return;
+        };
         for key in keys {
-            if self.ranges.remove(&key).is_some() {
+            if ranges.remove(&key).is_some() {
                 budget.live = budget.live.saturating_sub(1);
             }
         }
     }
 
+    /// Change the range at `key` with `change`.
+    fn change(&mut self, key: u64, budget: &mut Budget, change: impl FnOnce(&mut Range)) {
+        if let Some(range) = self.own(budget).and_then(|ranges| ranges.get_mut(&key)) {
+            change(range);
+        }
+    }
+
     fn map(&mut self, start: u64, end: u64, range: Range, budget: &mut Budget) {
         self.unmap(start, end, budget);
-        if budget.exhausted {
+        if budget.exhausted() {
             return;
         }
         if budget.live >= budget.max_live {
             budget.dropped += 1;
             return;
         }
-        self.ranges.insert(start, Range { end, ..range });
+        let Some(ranges) = self.own(budget) else {
+            return;
+        };
+        ranges.insert(start, Range { end, ..range });
         budget.live += 1;
         self.join(start, end, None, budget);
     }
@@ -330,6 +606,9 @@ impl Space {
             .range(from..=end)
             .map(|(key, range)| (*key, *range))
             .collect();
+        let Some(ranges) = self.own(budget) else {
+            return;
+        };
         let mut kept: Option<(u64, Range)> = None;
         for (key, range) in run {
             match &mut kept {
@@ -339,15 +618,20 @@ impl Space {
                             || (kept_range.same_pages(&range)
                                 && across.is_some_and(|(first, last)| {
                                     *kept_key >= first && range.end <= last
-                                }))) =>
+                                })))
+                        // Pages of a memory that follow each other in
+                        // it.
+                        && (kept_range.shared.is_none()
+                            || kept_range.offset.saturating_add(key - *kept_key)
+                                == range.offset) =>
                 {
                     kept_range.end = range.end;
                     if kept_range.mapped_by != range.mapped_by {
                         kept_range.mapped_by = None;
                     }
-                    self.ranges.remove(&key);
+                    ranges.remove(&key);
                     budget.live = budget.live.saturating_sub(1);
-                    if let Some(first) = self.ranges.get_mut(kept_key) {
+                    if let Some(first) = ranges.get_mut(kept_key) {
                         *first = *kept_range;
                     }
                 }
@@ -907,6 +1191,64 @@ fn descriptor_backing(argument: &str) -> Option<MemoryBacking> {
     )
 }
 
+/// The size of the pages a `mmap` with `MAP_HUGETLB` maps, when its
+/// flags say it is one: the size they name as strace prints it
+/// (`21<<MAP_HUGE_SHIFT` for 2 MiB, `30<<MAP_HUGE_SHIFT` for 1 GiB, or
+/// a flags number with the shift in its bits), else the
+/// default size of huge pages for the base page of the kernel (2 MiB
+/// for 4 KiB pages, 32 MiB for 16 KiB, 512 MiB for 64 KiB: the
+/// sizes of x86_64 and arm64; other defaults are set by the kernel
+/// command line and not in a log). `None` when the size is not one a
+/// kernel returns from (an operand that is not 1 to 63, below a page,
+/// above 16 GiB): the call is then not followed.
+fn huge_page_size(flags: &str, page: u64) -> Option<Option<u64>> {
+    const MAP_HUGETLB: u64 = 0x4_0000;
+    const MAP_HUGE_SHIFT: u32 = 26;
+    let mut huge = false;
+    let mut size = None;
+    let mut understood = true;
+    for flag in flags.split('|') {
+        let flag = flag.trim();
+        if flag == "MAP_HUGETLB" {
+            huge = true;
+        } else if let Some(shift) = flag.strip_suffix("<<MAP_HUGE_SHIFT") {
+            size = shift
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|shift| (1..=63).contains(shift))
+                .and_then(|shift| 1u64.checked_shl(shift));
+            understood &= size.is_some();
+        } else if flag.starts_with(|character: char| character.is_ascii_digit())
+            && let Some(bits) = number(flag)
+        {
+            huge |= bits & MAP_HUGETLB != 0;
+            let shift = (bits >> MAP_HUGE_SHIFT) & 0x3f;
+            if shift != 0 {
+                size = 1u64.checked_shl(shift as u32);
+            }
+        }
+    }
+    if !huge {
+        return Some(None);
+    }
+    // A size below a page or above the largest any kernel has (16 GiB)
+    // is not one a kernel returns from: the call is not followed.
+    if size.is_some_and(|size| !(page..=MAX_HUGE_PAGE).contains(&size)) || !understood {
+        return None;
+    }
+    Some(Some(size.unwrap_or(if page <= 4096 {
+        2 << 20
+    } else if page <= 16384 {
+        32 << 20
+    } else {
+        512 << 20
+    })))
+}
+
+/// The largest huge page of any kernel (`34<<MAP_HUGE_SHIFT`, 16 GiB).
+const MAX_HUGE_PAGE: u64 = 16 << 30;
+
 /// What a `mmap` that returned maps: its pages, their protection and
 /// what stands behind them.
 fn mapping(
@@ -914,10 +1256,24 @@ fn mapping(
     arguments: &[&str],
     page: u64,
 ) -> Option<(u64, u64, Protection, MemoryBacking)> {
+    mapping_sized(call, arguments, page, true)
+}
+
+/// `mapping`, with or without the rounding to the huge page the flags
+/// name. Without it the length is the one the call gave: for a call the
+/// replay does not follow, which still raises the alarm its own
+/// arguments tell.
+fn mapping_sized(
+    call: &Call,
+    arguments: &[&str],
+    page: u64,
+    huge_pages: bool,
+) -> Option<(u64, u64, Protection, MemoryBacking)> {
     let start = returned(call)?;
-    let length = number(arguments.get(1)?)?;
+    let mut length = number(arguments.get(1)?)?;
     let protection = Protection::parse(arguments.get(2)?)?;
-    let backing = if anonymous(arguments.get(3)?) {
+    let flags = arguments.get(3)?;
+    let backing = if anonymous(flags) {
         MemoryBacking::Anonymous
     } else {
         arguments
@@ -925,8 +1281,23 @@ fn mapping(
             .and_then(|argument| descriptor_backing(argument))
             .unwrap_or(MemoryBacking::Unknown)
     };
+    // Huge pages are mapped whole: a call for 4,096 bytes maps one.
+    if huge_pages && let Some(huge) = huge_page_size(flags, page)? {
+        length = round_up(length, huge)?;
+    }
     let (first, end) = pages(start, length, page)?;
     Some((first, end, protection, backing))
+}
+
+/// Where in the file a `mmap` maps from, in bytes (the offset argument
+/// is in units of 4,096 bytes for `mmap2`); 0 when it is not a number.
+fn mapping_offset(call: &Call, arguments: &[&str]) -> u64 {
+    let offset = arguments.get(5).and_then(|text| number(text)).unwrap_or(0);
+    if call.name == "mmap2" {
+        offset.saturating_mul(4096)
+    } else {
+        offset
+    }
 }
 
 /// Whether a `mprotect` asks for the pages up to the end of a mapping
@@ -1056,9 +1427,6 @@ struct Replay {
     budget: Budget,
     /// Event at which the work ran out.
     stopped_at: Option<usize>,
-    /// Address spaces that started with nothing known at the limit of
-    /// ranges, where a `fork` should have copied its parent's.
-    copies_left_out: u64,
     /// Calls that change memory and were not understood, and the first.
     not_followed: u64,
     first_not_followed: Option<usize>,
@@ -1066,9 +1434,6 @@ struct Replay {
     /// the memory was traced with smaller pages than the replay uses.
     off_page: u64,
     first_off_page: Option<usize>,
-    /// The shared memories that ranges name, all address spaces
-    /// together: a forked process has the memory of its parent.
-    shared: Vec<SharedMemory>,
     /// The shared memory of a file, by a hash of its path. Two paths
     /// with one hash are taken for one file: that errs toward an alarm.
     shared_of_file: HashMap<u64, u32>,
@@ -1087,21 +1452,25 @@ impl Replay {
             backings: Vec::new(),
             backing_index: HashMap::new(),
             budget: Budget {
-                work_left: log_bytes
-                    .saturating_mul(REPLAY_WORK_PER_BYTE)
-                    .max(MIN_REPLAY_WORK),
-                exhausted: false,
+                meter: Meter {
+                    work_left: log_bytes
+                        .saturating_mul(REPLAY_WORK_PER_BYTE)
+                        .max(MIN_REPLAY_WORK),
+                    exhausted: false,
+                    runs_left: MAX_LIVE_RANGES,
+                    runs_given_up: 0,
+                },
                 live: 0,
                 max_live: MAX_LIVE_RANGES,
                 dropped: 0,
+                copies_left_out: 0,
+                memories: Vec::new(),
             },
             stopped_at: None,
-            copies_left_out: 0,
             not_followed: 0,
             first_not_followed: None,
             off_page: 0,
             first_off_page: None,
-            shared: Vec::new(),
             shared_of_file: HashMap::new(),
         }
     }
@@ -1117,9 +1486,10 @@ impl Replay {
         index
     }
 
-    /// The shared memory behind a new shared mapping: that of the file,
-    /// by its path, whether or not it is deleted by now; a new one for
-    /// anonymous memory, and for a descriptor with no path.
+    /// The memory behind a new mapping of a file or a shared mapping:
+    /// that of the file, by its path, whether or not it is deleted by
+    /// now; a new one for anonymous memory, and for a descriptor with
+    /// no path.
     fn shared_memory(&mut self, backing: &MemoryBacking) -> u32 {
         use std::hash::{Hash, Hasher};
         let path = match backing {
@@ -1134,9 +1504,6 @@ impl Replay {
         });
         if let Some(memory) = key.and_then(|key| self.shared_of_file.get(&key)).copied() {
             // Another mapping of the file.
-            if let Some(history) = self.shared.get_mut(memory as usize) {
-                history.several = true;
-            }
             return memory;
         }
         let memory = self.new_shared_memory(SharedMemory::default());
@@ -1147,8 +1514,8 @@ impl Replay {
     }
 
     fn new_shared_memory(&mut self, memory: SharedMemory) -> u32 {
-        self.shared.push(memory);
-        u32::try_from(self.shared.len() - 1).unwrap_or(u32::MAX)
+        self.budget.memories.push(memory);
+        u32::try_from(self.budget.memories.len() - 1).unwrap_or(u32::MAX)
     }
 
     fn without_file(&self, backing: u32) -> bool {
@@ -1185,8 +1552,12 @@ impl Replay {
         let threads = &mut self.spaces[space].threads;
         *threads = threads.saturating_sub(1);
         if *threads == 0 {
-            let ranges = self.spaces[space].ranges.len();
-            self.budget.live = self.budget.live.saturating_sub(ranges);
+            // Ranges that another space holds too stay counted, and
+            // are gone with the last space that holds them.
+            if Arc::strong_count(&self.spaces[space].ranges.0) == 1 {
+                let ranges = self.spaces[space].ranges.len();
+                self.budget.live = self.budget.live.saturating_sub(ranges);
+            }
             self.spaces[space] = Space::default();
             self.free.push(space);
         }
@@ -1204,10 +1575,10 @@ impl Replay {
     /// with nothing known, and the id `by` is gone. The line that says
     /// so is enough: the `execve` itself is in two halves in two logs
     /// and may not be read.
-    fn superseded(&mut self, tid: u32, by: u32) {
+    fn superseded(&mut self, tid: u32, by: u32, ended: bool) {
         let space = self.new_space(Space::default());
         self.enter(tid, space);
-        if by != tid {
+        if by != tid && ended {
             self.ended(by);
         }
     }
@@ -1236,29 +1607,13 @@ impl Replay {
         let space = if shares {
             parent_space
         } else {
-            let ranges = self.spaces[parent_space].ranges.len();
-            if !self.budget.work(ranges as u64 + 1) {
-                return Some(());
-            }
-            // The new process has a mapping of its own of each shared
-            // memory its parent has.
-            for range in self.spaces[parent_space].ranges.values() {
-                if let Some(history) = range
-                    .shared
-                    .and_then(|memory| self.shared.get_mut(memory as usize))
-                {
-                    history.several = true;
-                }
-            }
-            let copy = if self.budget.live.saturating_add(ranges) > self.budget.max_live {
-                self.copies_left_out += 1;
-                Space::default()
-            } else {
-                self.budget.live += ranges;
-                Space {
-                    threads: 0,
-                    ..self.spaces[parent_space].clone()
-                }
+            // The new process holds the ranges of its parent until one
+            // of them changes them: a fork costs nothing before. Each
+            // then has its own mapping of each shared memory its parent
+            // has, which `Space::own` sees when it copies.
+            let copy = Space {
+                threads: 0,
+                ..self.spaces[parent_space].clone()
             };
             self.new_space(copy)
         };
@@ -1324,13 +1679,13 @@ impl Replay {
             self.off_page += 1;
             self.first_off_page.get_or_insert(index);
         }
-        if self.budget.exhausted {
+        if self.budget.exhausted() {
             self.alarms_without_history(index, tid, time_us, call, failed, alarms);
             return None;
         }
         let before = alarms.len();
         let effect = self.apply_call(index, tid, time_us, call, failed, alarms);
-        if self.budget.exhausted {
+        if self.budget.exhausted() {
             // The call was not followed to its end: what it found is
             // not the whole of it.
             alarms.truncate(before);
@@ -1343,6 +1698,12 @@ impl Replay {
             None => {
                 self.not_followed += 1;
                 self.first_not_followed.get_or_insert(index);
+                // A `mmap` that returned and was not followed (a huge
+                // page size no kernel has) still tells by its own
+                // arguments that it maps write and execute at once.
+                if failed.is_none() && matches!(call.name.as_str(), "mmap" | "mmap2") {
+                    self.alarms_without_history(index, tid, time_us, call, failed, alarms);
+                }
                 None
             }
         }
@@ -1366,7 +1727,8 @@ impl Replay {
         let mut kinds = Vec::new();
         let (first, end, protection, backing, mapped_by) = match call.name.as_str() {
             "mmap" | "mmap2" => {
-                let Some((first, end, protection, backing)) = mapping(call, &arguments, self.page)
+                let Some((first, end, protection, backing)) =
+                    mapping_sized(call, &arguments, self.page, false)
                 else {
                     return;
                 };
@@ -1441,23 +1803,42 @@ impl Replay {
                     self.first_not_followed.get_or_insert(index);
                 }
                 let without_file = backing.without_file();
-                let shared = arguments
-                    .get(3)
-                    .is_some_and(|flags| shared(flags))
-                    .then(|| self.shared_memory(&backing));
+                let flags_shared = arguments.get(3).is_some_and(|flags| shared(flags));
+                // The pages of a file are one memory whether they are
+                // mapped shared or private: what a shared mapping
+                // writes is what a private one shows until it writes
+                // the page itself. A shared anonymous mapping is a
+                // memory of its own.
+                let memory = (flags_shared
+                    || matches!(
+                        backing,
+                        MemoryBacking::File(_)
+                            | MemoryBacking::DeletedFile(_)
+                            | MemoryBacking::Memfd(_)
+                    ))
+                .then(|| self.shared_memory(&backing));
+                let private = memory.is_some() && !flags_shared;
+                let offset = if memory.is_some() {
+                    mapping_offset(call, &arguments)
+                } else {
+                    0
+                };
                 let backing = self.backing(backing);
                 let space = self.space(tid);
                 let mut kinds = Vec::new();
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
                 }
-                // Shared memory that another mapping made writable, or
-                // executable, before this one.
+                // Memory that another mapping made writable, or
+                // executable, before this one, at these pages.
                 let mut shared_history = false;
-                if let Some(memory) = shared.and_then(|memory| self.shared.get_mut(memory as usize))
+                if let Some(history) =
+                    memory.and_then(|memory| self.budget.memories.get_mut(memory as usize))
                 {
+                    let to = offset.saturating_add(end - first);
+                    history.mapped_again(offset, to, &mut self.budget.meter);
                     let (writable_and_executable, writable_to_executable) =
-                        memory.takes(protection);
+                        history.takes(offset, to, protection, private, &mut self.budget.meter);
                     if writable_and_executable && kinds.is_empty() {
                         kinds.push(AlarmKind::WritableAndExecutable);
                         shared_history = true;
@@ -1494,8 +1875,11 @@ impl Replay {
                         protection,
                         backing,
                         were_writable: protection.write,
+                        ever_written: protection.write,
                         mapped_by: by,
-                        shared,
+                        shared: memory,
+                        offset,
+                        private,
                     },
                     &mut self.budget,
                 );
@@ -1523,11 +1907,74 @@ impl Replay {
                 let Some(keys) = self.spaces[space_index].cut(first, end, &mut self.budget) else {
                     return Some(None);
                 };
+                // A space that another holds too gets its copy before
+                // the ranges are read: the copy marks the pages both
+                // map as mapped more than once, which the alarm below
+                // asks about.
+                if !keys.is_empty() && self.spaces[space_index].own(&mut self.budget).is_none() {
+                    return Some(None);
+                }
 
                 let mut kinds = Vec::new();
                 if protection.execute && protection.write {
                     kinds.push(AlarmKind::WritableAndExecutable);
                 }
+                // A call refused with `EACCES` for a write (without
+                // execute) was refused at a shared mapping of a file
+                // that was not opened for writing, and the call goes
+                // over the areas in order: the areas before that one
+                // are changed, that one and those after it are as they
+                // were. The last range that can have been the one
+                // refused at (of a file or a memory file, never made
+                // writable by a call that succeeded) is the place from
+                // where nothing is known to have changed. Shared or
+                // private does not matter: a driver can take the right
+                // to write away from a private mapping too (the BTF
+                // file of the kernel), and a private mapping of an
+                // ordinary file can always be written, so taking it
+                // for the place can only pick one later than the real
+                // one. Pages no traced call mapped, or a range with
+                // something behind it the replay does not know, can be
+                // the place too: then every range may have changed.
+                // With execute in the request the kernel also refuses
+                // at mappings of a file on a `noexec` mount, or for a
+                // security module: the same. A security module can
+                // also refuse at a mapping a successful call made
+                // writable; no log shows that.
+                let refused_from =
+                    (failed == Some("EACCES") && protection.write && !protection.execute)
+                        .then(|| {
+                            let ranges = &self.spaces[space_index].ranges;
+                            let mut cursor = first;
+                            let mut hole = false;
+                            for key in &keys {
+                                if let Some(range) = ranges.get(key) {
+                                    hole |= *key > cursor
+                                        || matches!(
+                                            self.backings.get(range.backing as usize),
+                                            Some(MemoryBacking::Unknown) | None
+                                        );
+                                    cursor = range.end;
+                                }
+                            }
+                            if hole || cursor < end {
+                                return None;
+                            }
+                            keys.iter().copied().rev().find(|key| {
+                                ranges.get(key).is_some_and(|range| {
+                                    !range.ever_written
+                                        && matches!(
+                                            self.backings.get(range.backing as usize),
+                                            Some(
+                                                MemoryBacking::File(_)
+                                                    | MemoryBacking::DeletedFile(_)
+                                                    | MemoryBacking::Memfd(_)
+                                            )
+                                        )
+                                })
+                            })
+                        })
+                        .flatten();
                 // One pass over the ranges the call covers: what they
                 // were, and the pages between them that no traced call
                 // mapped.
@@ -1535,34 +1982,43 @@ impl Replay {
                 let mut first_range: Option<Range> = None;
                 let mut were_writable = false;
                 // For ranges of shared memory: what the memory was
-                // through any mapping of it, and which memories.
+                // through any mapping of it at these pages.
                 let mut shared_written = false;
                 let mut shared_executable = false;
-                let mut memories: Vec<u32> = Vec::new();
+                // The pages of memories that the call changed.
+                let mut memories: Vec<(u32, u64, u64, bool)> = Vec::new();
                 let mut no_file = false;
                 let mut gaps = Vec::new();
                 let mut cursor = first;
                 for key in &keys {
-                    let Some(range) = self.spaces[space_index].ranges.get_mut(key) else {
+                    let Some(range) = self.spaces[space_index].ranges.get(key).copied() else {
                         continue;
                     };
                     if !before.contains(&range.protection) {
                         before.push(range.protection);
                     }
                     were_writable |= !range.protection.execute && range.were_writable;
+                    let unchanged = refused_from.is_some_and(|from| *key >= from);
                     if let Some(memory) = range.shared {
-                        if let Some(history) = self.shared.get(memory as usize) {
-                            shared_written |= history.several
-                                && !range.protection.execute
+                        let (from, to) = range.pages(*key, *key);
+                        if let Some(history) = self.budget.memories.get(memory as usize) {
+                            shared_written |= !range.protection.execute
                                 && !range.were_writable
-                                && history.written;
-                            shared_executable |= history.several && history.executable;
+                                && history.written.touches(from, to);
+                            shared_executable |= !range.private
+                                && history.several.touches(from, to)
+                                && history.several.meets(
+                                    &history.executable,
+                                    from,
+                                    to,
+                                    &mut self.budget.meter,
+                                );
                         }
-                        if memories.last() != Some(&memory) {
-                            memories.push(memory);
+                        if !unchanged {
+                            memories.push((memory, from, to, range.private));
                         }
                     }
-                    first_range.get_or_insert(*range);
+                    first_range.get_or_insert(range);
                     if *key > cursor {
                         gaps.push((cursor, *key));
                     }
@@ -1579,12 +2035,18 @@ impl Replay {
                         None => true,
                         Some(error) => error == "ENOMEM" && gaps.is_empty(),
                     };
-                    if changed || range.protection.execute || !protection.execute {
-                        range.protection = protection;
+                    if !unchanged {
+                        let set_protection =
+                            changed || range.protection.execute || !protection.execute;
+                        self.spaces[space_index].change(*key, &mut self.budget, |range| {
+                            if set_protection {
+                                range.protection = protection;
+                            }
+                            range.were_writable |= protection.write;
+                            range.ever_written |= protection.write && failed.is_none();
+                        });
                     }
-                    range.were_writable |= protection.write;
-                    let backing = range.backing;
-                    no_file |= self.without_file(backing);
+                    no_file |= self.without_file(range.backing);
                 }
                 // The pages of the alarm: those the call named, or for
                 // a call that failed those it may have changed.
@@ -1604,9 +2066,9 @@ impl Replay {
                     kinds.push(AlarmKind::WritableToExecutable);
                     shared_history |= shared_written;
                 }
-                for memory in memories {
-                    if let Some(history) = self.shared.get_mut(memory as usize) {
-                        history.takes(protection);
+                for (memory, from, to, private) in memories {
+                    if let Some(history) = self.budget.memories.get_mut(memory as usize) {
+                        history.takes(from, to, protection, private, &mut self.budget.meter);
                     }
                 }
                 // Pages no traced call mapped: known from now on, with
@@ -1632,8 +2094,11 @@ impl Replay {
                                 protection,
                                 backing,
                                 were_writable: protection.write,
+                                ever_written: protection.write,
                                 mapped_by: None,
                                 shared: None,
+                                offset: 0,
+                                private: false,
                             },
                             &mut self.budget,
                         );
@@ -1735,8 +2200,8 @@ impl Replay {
                         space.unmap(new, new_end, budget);
                         return Some(Some(effect));
                     };
-                    let memory = match first.shared {
-                        Some(memory) => memory,
+                    let (memory, offset) = match first.shared {
+                        Some(memory) => (memory, first.offset.saturating_add(old - first_start)),
                         None => {
                             // The kernel does this for shared memory
                             // only, and the replay did not know these
@@ -1744,7 +2209,8 @@ impl Replay {
                             // or by a call whose flags were not read).
                             // They are shared memory from here on, with
                             // a history that is not known: it counts as
-                            // written.
+                            // written. Their place in it is their
+                            // address.
                             let source_end = old.saturating_add(new_length);
                             let keys: Vec<u64> = space
                                 .ranges
@@ -1754,27 +2220,34 @@ impl Replay {
                             if !budget.work(keys.len() as u64 + 1) {
                                 return Some(None);
                             }
-                            let mut history = SharedMemory {
-                                written: true,
-                                ..SharedMemory::default()
-                            };
-                            let memory = u32::try_from(self.shared.len()).unwrap_or(u32::MAX);
+                            let memory = u32::try_from(budget.memories.len()).unwrap_or(u32::MAX);
+                            let mut history = SharedMemory::default();
                             for key in keys {
-                                if let Some(range) = space.ranges.get_mut(&key)
-                                    && range.shared.is_none()
-                                {
-                                    range.shared = Some(memory);
-                                    history.executable |= range.protection.execute;
+                                let Some(range) = space.ranges.get(&key).copied() else {
+                                    continue;
+                                };
+                                if range.shared.is_some() {
+                                    continue;
                                 }
+                                let (from, to) = (key, range.end);
+                                history.written.add(from, to, &mut budget.meter);
+                                if range.protection.execute {
+                                    history.executable.add(from, to, &mut budget.meter);
+                                }
+                                space.change(key, budget, |range| {
+                                    range.shared = Some(memory);
+                                    range.offset = key;
+                                });
                             }
-                            self.shared.push(history);
-                            memory
+                            budget.memories.push(history);
+                            (memory, old)
                         }
                     };
                     let second = Range {
                         end: new_end,
                         mapped_by: by,
                         shared: Some(memory),
+                        offset,
                         ..first
                     };
                     space.map(new, new_end, second, budget);
@@ -1787,11 +2260,14 @@ impl Replay {
                     if new_length < old_length {
                         space.unmap(new_end, old_end, budget);
                     } else if new_length > old_length {
-                        match space.find(old_end - 1).map(|(_, range)| *range) {
-                            Some(range) => {
+                        match space
+                            .find(old_end - 1)
+                            .map(|(start, range)| (start, *range))
+                        {
+                            Some((start, range)) => {
                                 let grown = Range {
                                     end: new_end,
-                                    ..range
+                                    ..range.from(start, old_end)
                                 };
                                 space.map(old_end, new_end, grown, budget);
                                 more = Some((old_end, grown));
@@ -1816,12 +2292,13 @@ impl Replay {
                     } else {
                         // The old pages stay mapped: for shared memory
                         // they are a second mapping of it.
-                        for (_, range) in &moved {
+                        for (start, range) in &moved {
                             if let Some(history) = range
                                 .shared
-                                .and_then(|memory| self.shared.get_mut(memory as usize))
+                                .and_then(|memory| budget.memories.get_mut(memory as usize))
                             {
-                                history.several = true;
+                                let (from, to) = range.pages(*start, *start);
+                                history.several_at(from, to, &mut budget.meter);
                             }
                         }
                     }
@@ -1838,14 +2315,14 @@ impl Replay {
                             },
                             budget,
                         );
-                        last = (range.end == moved_end).then_some(range);
+                        last = (range.end == moved_end).then_some((start, range));
                     }
                     // What the mapping grew by is of the kind of its
                     // end.
-                    if let (true, Some(range)) = (new_length > old_length, last) {
+                    if let (true, Some((start, range))) = (new_length > old_length, last) {
                         let grown = Range {
                             end: new_end,
-                            ..range
+                            ..range.from(start, moved_end)
                         };
                         space.map(new + old_length, new_end, grown, budget);
                         more = Some((new + old_length, grown));
@@ -1859,11 +2336,12 @@ impl Replay {
                 if let Some((start, range)) = more
                     && let Some(history) = range
                         .shared
-                        .and_then(|memory| self.shared.get_mut(memory as usize))
+                        .and_then(|memory| budget.memories.get_mut(memory as usize))
                 {
-                    history.several = true;
+                    let (from, to) = range.pages(start, start);
+                    history.several_at(from, to, &mut budget.meter);
                     let (writable_and_executable, writable_to_executable) =
-                        history.takes(range.protection);
+                        history.takes(from, to, range.protection, range.private, &mut budget.meter);
                     let mut kinds = Vec::new();
                     if writable_and_executable {
                         kinds.push(AlarmKind::WritableAndExecutable);
@@ -1921,8 +2399,11 @@ impl Replay {
                             protection,
                             backing: heap,
                             were_writable: true,
+                            ever_written: true,
                             mapped_by,
                             shared: None,
+                            offset: 0,
+                            private: false,
                         },
                         &mut self.budget,
                     );
@@ -1947,7 +2428,7 @@ impl Replay {
 
     /// The traced mapping that holds `address` in the space of `tid`.
     fn memory_at(&self, tid: u32, address: u64) -> Option<FrameMemory> {
-        if self.budget.exhausted {
+        if self.budget.exhausted() {
             return None;
         }
         let space = self.space_of.get(&tid)?;
@@ -1960,8 +2441,15 @@ impl Replay {
             were_writable: range.were_writable
                 || range
                     .shared
-                    .and_then(|memory| self.shared.get(memory as usize))
-                    .is_some_and(|history| history.several && history.written),
+                    .and_then(|memory| self.budget.memories.get(memory as usize))
+                    .is_some_and(|history| {
+                        // The page the address is in.
+                        let at = range
+                            .pages(start, (address & !(self.page - 1)).max(start))
+                            .0;
+                        let (from, to) = (at, at.saturating_add(self.page));
+                        history.several.touches(from, to) && history.written.touches(from, to)
+                    }),
             mapped_by: range.mapped_by.map(|event| event as usize),
         })
     }
@@ -2145,6 +2633,16 @@ fn check_name(
 /// Turn a parsed log into a report: memory replayed, alarms raised,
 /// frames placed in their files, files and endpoints listed.
 pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> TraceReport {
+    build_report(log, loader, MAX_LIVE_RANGES)
+}
+
+/// [`build_trace_report`] with the runs of pages of shared memory the
+/// replay may hold set (a test gives a small one).
+fn build_report(
+    log: StraceLog,
+    loader: &mut dyn TraceFileLoader,
+    runs_limit: usize,
+) -> TraceReport {
     let StraceLog {
         events,
         unknown_lines,
@@ -2159,6 +2657,8 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         dropped_logs,
         logs_of_day,
         time_went_back,
+        midnight_resolved,
+        exec_ended,
         unread_logs,
         unread_bytes,
         unknown_memory_lines,
@@ -2177,6 +2677,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut names_left_out = 0usize;
 
     let mut replay = Replay::new(bytes);
+    replay.budget.meter.runs_left = runs_limit;
     replay.page = page_size;
     let mut alarms = Vec::new();
     let mut loaded: HashMap<Arc<str>, Loaded> = HashMap::new();
@@ -2192,6 +2693,9 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     let mut threads: BTreeMap<u32, ThreadSummary> = BTreeMap::new();
     // (a thread that ran `execve`, the thread it went on as)
     let mut became: Vec<(u32, u32)> = Vec::new();
+    // Lines that say a thread went on as another by `execve`, where the
+    // log of that thread does not end in the call.
+    let mut exec_unverified = 0u64;
     let started_us = events.iter().find_map(|event| event.time_us);
     let untimed_events = events
         .iter()
@@ -2203,7 +2707,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     // past midnight, or a log was changed.
     let mut first_time: HashMap<u32, u64> = HashMap::new();
     for event in &events {
-        if let Some(time) = event.time_us {
+        if let Some(time) = event.ordered_us.or(event.time_us) {
             let first = first_time.entry(event.tid).or_insert(time);
             *first = (*first).min(time);
         }
@@ -2214,6 +2718,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         let TraceEvent {
             tid,
             time_us,
+            ordered_us,
             kind,
             mut frames,
             frames_dropped,
@@ -2228,7 +2733,16 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             // Another thread ran `execve` and goes on under this id:
             // that is the end of that thread, which has no line for it
             // in its own log.
-            EventKind::Superseded { by } if *by != tid => became.push((*by, tid)),
+            // The line is taken when the log of that thread ends in the
+            // call: a log cut before it, or none, leaves calls of the
+            // thread missing.
+            EventKind::Superseded { by } if *by != tid => {
+                if exec_ended.contains(by) {
+                    became.push((*by, tid));
+                } else {
+                    exec_unverified += 1;
+                }
+            }
             EventKind::Exited { code } => summary.end = Some(format!("exited with {code}")),
             EventKind::Killed { signal } => summary.end = Some(format!("killed by {signal}")),
             _ => {}
@@ -2391,11 +2905,11 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         match &kind {
             // Another thread of this process ran `execve`; it goes on
             // under this thread's id.
-            EventKind::Superseded { by } => replay.superseded(tid, *by),
+            EventKind::Superseded { by } => replay.superseded(tid, *by, exec_ended.contains(by)),
             EventKind::Exited { .. } | EventKind::Killed { .. } => replay.ended(tid),
             EventKind::Call(call) => {
                 if matches!(call.name.as_str(), "clone" | "clone3" | "fork" | "vfork")
-                    && let (Some(made_at), Some(child)) = (time_us, returned(call))
+                    && let (Some(made_at), Some(child)) = (ordered_us.or(time_us), returned(call))
                     && let Ok(child) = u32::try_from(child)
                     && first_time.get(&child).is_some_and(|first| *first < made_at)
                 {
@@ -2596,14 +3110,30 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
     }
     if logs_of_day > 0 {
         let logs = if logs_of_day == 1 { "log" } else { "logs" };
-        notes.push(format!(
-            "{logs_of_day} {logs} with times of day (-tt): a time of day does not tell one day from the next, so events that ran past midnight, or past a day, may be out of order in the replay; record with -ttt for their order. The count of alarms may be incomplete"
-        ));
+        if midnight_resolved {
+            notes.push(format!(
+                "{logs_of_day} {logs} with times of day (-tt): the events are put in order on the assumption that the recording ran for less than a day, since a time of day does not tell one day from the next; if it ran longer they may be out of order in the replay. Record with -ttt for their order. The count of alarms may be incomplete"
+            ));
+        } else {
+            notes.push(format!(
+                "{logs_of_day} {logs} with times of day (-tt): a time of day does not tell one day from the next, so events that ran past midnight, or past a day, may be out of order in the replay; record with -ttt for their order. The count of alarms may be incomplete"
+            ));
+        }
     }
     if time_went_back > 0 {
         let lines = if time_went_back == 1 { "line" } else { "lines" };
         notes.push(format!(
             "{time_went_back} {lines} with a time before the line before them in their log: the recording ran past midnight, the clock went back, or the log was changed, so the order of the events after them is not known. The count of alarms may be incomplete"
+        ));
+    }
+    if exec_unverified > 0 {
+        let lines = if exec_unverified == 1 {
+            "line says"
+        } else {
+            "lines say"
+        };
+        notes.push(format!(
+            "{exec_unverified} {lines} that a thread went on as another by `execve`, but the log of that thread is not there or does not end in an execve that did not return: the log may be cut, and calls of that thread are missing. The count of alarms may be incomplete"
         ));
     }
     if started_before_creator > 0 {
@@ -2703,15 +3233,21 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             replay.budget.dropped
         ));
     }
-    if replay.copies_left_out > 0 {
+    if replay.budget.meter.runs_given_up > 0 {
         notes.push(format!(
-            "{} forked processes start with no memory known: more than {MAX_LIVE_RANGES} ranges of memory were mapped at one time, all processes together; what such a process does to memory it had from its parent raises no alarm",
-            replay.copies_left_out
+            "{} sets of pages of shared memory went past {MAX_LIVE_RANGES} runs of pages held for all of them: each counts as all of its pages from then on, so an alarm marked `shared_history` can name pages that were never written, executable or mapped twice",
+            replay.budget.meter.runs_given_up
+        ));
+    }
+    if replay.budget.copies_left_out > 0 {
+        notes.push(format!(
+            "{} forked processes start with no memory known (the child, or the parent when it changes its memory before the child does): more than {MAX_LIVE_RANGES} ranges of memory were mapped at one time, all processes together; what such a process does to memory it had from the process it forked from raises no alarm",
+            replay.budget.copies_left_out
         ));
     }
     if replay.not_followed > 0 {
         notes.push(format!(
-            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mmap` with `MAP_GROWSDOWN` below the pages it maps, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
+            "{} calls that change memory were not followed (the first is event {}): `shmat`, `remap_file_pages`, a `mmap` with `MAP_GROWSDOWN` below the pages it maps, a `mmap` with a huge page size no kernel has, a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` beyond the pages it names, or arguments that were not understood; the alarms may be incomplete",
             replay.not_followed,
             replay.first_not_followed.unwrap_or(0)
         ));
@@ -2748,7 +3284,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
         replay_stopped_at: replay.stopped_at,
         alarms_incomplete: replay.stopped_at.is_some()
             || replay.budget.dropped > 0
-            || replay.copies_left_out > 0
+            || replay.budget.copies_left_out > 0
             || replay.not_followed > 0
             || replay.off_page > 0
             || unknown_memory_lines > 0
@@ -2758,6 +3294,7 @@ pub fn build_trace_report(log: StraceLog, loader: &mut dyn TraceFileLoader) -> T
             || text_limit_reached.is_some()
             || dropped_logs > 0
             || logs_of_day > 0
+            || exec_unverified > 0
             || time_went_back > 0
             || started_before_creator > 0
             || untimed_in_threads,
@@ -2964,13 +3501,13 @@ mod replay_pins {
         let mut replay = Replay::new(0);
         let mut alarms = Vec::new();
         // The mapping costs 1, the cut of the second call 2.
-        replay.budget.work_left = 3;
+        replay.budget.meter.work_left = 3;
         let map = map_pages(1, "PROT_READ|PROT_WRITE", A);
         replay.apply(0, 100, None, &map, &mut alarms);
         let flip = protect(A, 2, "PROT_READ|PROT_EXEC");
         let effect = replay.apply(1, 100, None, &flip, &mut alarms);
         assert!(effect.is_none());
-        assert!(replay.budget.exhausted);
+        assert!(replay.budget.exhausted());
         assert_eq!(replay.stopped_at, Some(1));
         assert!(alarms.is_empty(), "{alarms:?}");
     }
@@ -3001,7 +3538,8 @@ mod replay_pins {
     fn a_second_mapping_of_pages_not_known_as_shared_costs_the_ranges_it_goes_over() {
         // Four private ranges that stay apart; a second mapping over
         // all of them makes them shared memory, one unit a range and
-        // one for the call, and one more to map the new range.
+        // one for the call, one more to map the new range, and one for
+        // each run of pages of their history that the next range joins.
         let mut replay = Replay::new(0);
         let mut alarms = Vec::new();
         for (index, protection) in ["PROT_READ", "PROT_NONE", "PROT_READ", "PROT_NONE"]
@@ -3011,14 +3549,14 @@ mod replay_pins {
             let map = map_pages(1, protection, A + index as u64 * PAGE_BYTES);
             replay.apply(index, 100, None, &map, &mut alarms);
         }
-        let left = replay.budget.work_left;
+        let left = replay.budget.meter.work_left;
         let second = call(
             "mremap",
             &format!("{A:#x}, 0, {}, MREMAP_MAYMOVE", 4 * PAGE_BYTES),
             A + 64 * PAGE_BYTES,
         );
         replay.apply(4, 100, None, &second, &mut alarms);
-        assert_eq!(left - replay.budget.work_left, 6);
+        assert_eq!(left - replay.budget.meter.work_left, 9);
         assert_eq!(held(&replay), 5);
         let shared: Vec<bool> = replay.spaces[0]
             .ranges
@@ -3028,8 +3566,205 @@ mod replay_pins {
         assert_eq!(shared, [true; 5]);
     }
 
+    fn meter(runs: usize) -> Meter {
+        Meter {
+            work_left: u64::MAX,
+            exhausted: false,
+            runs_left: runs,
+            runs_given_up: 0,
+        }
+    }
+
+    fn work_meter(work: u64) -> Meter {
+        Meter {
+            work_left: work,
+            ..meter(10)
+        }
+    }
+
+    fn pages_of(runs: &[(u64, u64)]) -> Pages {
+        let mut meter = meter(100);
+        let mut pages = Pages::default();
+        for (from, to) in runs {
+            pages.add(*from, *to, &mut meter);
+        }
+        pages
+    }
+
     #[test]
-    fn a_fork_costs_one_unit_more_than_the_ranges_it_copies() {
+    fn meets_asks_for_a_page_in_both_sets_within_the_range() {
+        let mut meter = meter(10);
+        let held = pages_of(&[(0, 10), (20, 30)]);
+        // Neither is all.
+        assert!(held.meets(&pages_of(&[(5, 6)]), 0, 40, &mut meter));
+        assert!(!held.meets(&pages_of(&[(10, 20)]), 0, 40, &mut meter));
+        assert!(held.meets(&pages_of(&[(25, 26)]), 0, 40, &mut meter));
+        // A run that starts before the range is cut at its start.
+        assert!(held.meets(&pages_of(&[(6, 7)]), 5, 8, &mut meter));
+        assert!(!held.meets(&pages_of(&[(0, 4)]), 5, 8, &mut meter));
+        // A run that ends where the range starts is not in it.
+        assert!(!held.meets(&pages_of(&[(0, 10)]), 10, 20, &mut meter));
+        // A run that starts at the end of the range is not in it.
+        assert!(!held.meets(&pages_of(&[(20, 30)]), 10, 20, &mut meter));
+        // Nothing in an empty range.
+        assert!(!held.meets(&pages_of(&[(0, 10)]), 5, 5, &mut meter));
+    }
+
+    #[test]
+    fn meets_with_all_of_one_side_asks_the_other_side_alone() {
+        let mut meter = meter(10);
+        let all = Pages {
+            all: true,
+            ..Pages::default()
+        };
+        let some = pages_of(&[(5, 6)]);
+        assert!(all.meets(&some, 0, 10, &mut meter));
+        assert!(!all.meets(&some, 6, 10, &mut meter));
+        assert!(some.meets(&all, 0, 10, &mut meter));
+        assert!(!some.meets(&all, 6, 10, &mut meter));
+        assert!(!all.meets(&Pages::default(), 0, 10, &mut meter));
+        assert!(!Pages::default().meets(&all, 0, 10, &mut meter));
+    }
+
+    #[test]
+    fn meets_says_yes_when_the_work_is_out() {
+        // The pages do not meet, and a visited run costs one unit.
+        let held = pages_of(&[(0, 10)]);
+        let other = pages_of(&[(20, 30)]);
+        let mut meter = work_meter(0);
+        assert!(held.meets(&other, 0, 40, &mut meter));
+        assert!(meter.exhausted);
+        let mut meter = work_meter(1);
+        assert!(!held.meets(&other, 0, 40, &mut meter));
+        assert_eq!(meter.work_left, 0);
+    }
+
+    #[test]
+    fn a_report_says_when_sets_of_pages_of_shared_memory_went_past_the_runs_held() {
+        struct NoFiles;
+        impl TraceFileLoader for NoFiles {
+            fn load(&mut self, path: &str) -> TraceFile {
+                TraceFile {
+                    state: "deleted",
+                    detail: Some(format!("{path} is not there any more")),
+                    image: None,
+                    changed_us: None,
+                }
+            }
+        }
+        // One file mapped shared and writable at every other page: each
+        // is a run of pages written. Two runs may be held.
+        let mut text = String::new();
+        for page in 0..6u64 {
+            text.push_str(&format!(
+                "1.0000{page:02} mmap({:#x}, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 3</work/f.bin>, {:#x}) = {:#x}\n",
+                A + page * 0x10_0000,
+                page * 2 * PAGE_BYTES,
+                A + page * 0x10_0000,
+            ));
+        }
+        let log = |text: &str| {
+            let mut reader =
+                crate::strace::StraceReader::new(crate::strace::ParseLimits::default());
+            reader
+                .read_thread_log(Some(100), text.as_bytes())
+                .expect("log");
+            reader.finish()
+        };
+        let note = |report: &TraceReport| {
+            report
+                .notes
+                .iter()
+                .find(|note| note.contains("sets of pages of shared memory went past"))
+                .cloned()
+        };
+        let report = build_report(log(&text), &mut NoFiles, 2);
+        let text_of_note = note(&report).expect("a note");
+        assert!(
+            text_of_note.starts_with("3 sets of pages"),
+            "{text_of_note}"
+        );
+        assert!(text_of_note.contains("`shared_history`"), "{text_of_note}");
+        // With room for the runs there is no note.
+        let report = build_report(log(&text), &mut NoFiles, 100);
+        assert_eq!(note(&report), None);
+    }
+
+    #[test]
+    fn runs_of_pages_that_touch_or_overlap_are_one_run() {
+        let mut meter = meter(10);
+        let mut pages = Pages::default();
+        pages.add(0, 10, &mut meter);
+        pages.add(20, 30, &mut meter);
+        pages.add(10, 20, &mut meter);
+        pages.add(5, 25, &mut meter);
+        assert_eq!(pages.runs.len(), 1);
+        assert_eq!(pages.runs.get(&0), Some(&30));
+        assert_eq!(meter.runs_left, 9);
+        assert!(pages.touches(29, 100));
+        assert!(!pages.touches(30, 100));
+        assert!(!pages.touches(0, 0));
+    }
+
+    #[test]
+    fn pages_past_the_runs_held_are_all_of_the_memory() {
+        // A hostile log that writes every other page of a file: at the
+        // limit the memory counts as written everywhere, and the runs
+        // are given back.
+        let mut meter = meter(4);
+        let mut pages = Pages::default();
+        for page in 0..10u64 {
+            pages.add(
+                page * 2 * PAGE_BYTES,
+                (page * 2 + 1) * PAGE_BYTES,
+                &mut meter,
+            );
+        }
+        assert!(pages.all);
+        assert!(pages.runs.is_empty());
+        assert_eq!(meter.runs_left, 4);
+        assert!(meter.runs_given_up > 0);
+        assert!(pages.touches(1 << 40, (1 << 40) + 1));
+    }
+
+    #[test]
+    fn a_range_cut_in_two_keeps_the_place_of_each_part_in_its_memory() {
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        let map = call(
+            "mmap",
+            "NULL, 12288, PROT_READ, MAP_SHARED, 3</tmp/f>, 0x4000",
+            A,
+        );
+        replay.apply(0, 100, None, &map, &mut alarms);
+        replay.apply(
+            1,
+            100,
+            None,
+            &protect(A + PAGE_BYTES, 1, "PROT_READ|PROT_WRITE"),
+            &mut alarms,
+        );
+        let offsets: Vec<(u64, u64)> = replay.spaces[0]
+            .ranges
+            .iter()
+            .map(|(start, range)| (*start, range.offset))
+            .collect();
+        assert_eq!(
+            offsets,
+            [
+                (A, 0x4000),
+                (A + PAGE_BYTES, 0x5000),
+                (A + 2 * PAGE_BYTES, 0x6000)
+            ]
+        );
+        // Only the middle page was written.
+        assert!(replay.budget.memories[0].written.touches(0x5000, 0x6000));
+        assert!(!replay.budget.memories[0].written.touches(0x4000, 0x5000));
+        assert!(!replay.budget.memories[0].written.touches(0x6000, 0x7000));
+    }
+
+    #[test]
+    fn a_fork_costs_nothing_until_one_of_them_changes_and_then_the_ranges_it_copies() {
         let mut replay = Replay::new(0);
         let mut alarms = Vec::new();
         // Four ranges that stay apart: different protections.
@@ -3041,9 +3776,49 @@ mod replay_pins {
             replay.apply(index, 100, None, &map, &mut alarms);
         }
         assert_eq!(held(&replay), 4);
-        let left = replay.budget.work_left;
+        let left = replay.budget.meter.work_left;
         replay.apply(4, 100, None, &call("fork", "", 101), &mut alarms);
-        assert_eq!(left - replay.budget.work_left, 5);
+        assert_eq!(left - replay.budget.meter.work_left, 0);
+        assert_eq!(replay.budget.live, 4);
+        // The child unmaps one page: it copies four ranges (one unit
+        // each and one for the call), then goes over the one it
+        // unmaps (two units: the range and the call). The parent holds
+        // its four, the child three.
+        let unmap = call("munmap", &format!("{A:#x}, 4096"), 0);
+        replay.apply(5, 101, None, &unmap, &mut alarms);
+        assert_eq!(left - replay.budget.meter.work_left, 5 + 2);
+        assert_eq!(replay.budget.live, 4 + 3);
+        // The parent changes nothing that the child shares any more:
+        // its ranges are its own and cost nothing to hold again.
+        let before = replay.budget.meter.work_left;
+        replay.apply(
+            6,
+            100,
+            None,
+            &map_pages(1, "PROT_READ", A + 8 * PAGE_BYTES),
+            &mut alarms,
+        );
+        assert_eq!(before - replay.budget.meter.work_left, 1);
+    }
+
+    #[test]
+    fn a_child_that_ends_without_changing_its_ranges_leaves_them_counted_once() {
+        let mut replay = Replay::new(0);
+        let mut alarms = Vec::new();
+        replay.apply(0, 100, None, &map_pages(1, "PROT_READ", A), &mut alarms);
+        for child in 101..201u32 {
+            replay.apply(
+                1,
+                100,
+                None,
+                &call("fork", "", u64::from(child)),
+                &mut alarms,
+            );
+            replay.ended(child);
+        }
+        assert_eq!(replay.budget.live, 1);
+        replay.ended(100);
+        assert_eq!(replay.budget.live, 0);
     }
 
     #[test]
@@ -3054,7 +3829,7 @@ mod replay_pins {
         replay.apply(0, 100, None, &map, &mut alarms);
         assert!(replay.memory_at(100, A + 0x10).is_some());
         replay.budget.work(u64::MAX);
-        assert!(replay.budget.exhausted);
+        assert!(replay.budget.exhausted());
         assert!(replay.memory_at(100, A + 0x10).is_none());
     }
 
