@@ -902,11 +902,25 @@ fn finish(
             "the script is version {script_version}, this adapter reads version {SCRIPT_VERSION}"
         )));
     }
-    if log.end.is_none() && log.pid.is_none() && forced.is_none() {
-        return Err(CaptureError::NotStarted(
-            "the program did not run under gdb (its messages are hidden while it runs: try `gdb --args PROGRAM`; a container or the kernel's ptrace_scope setting can forbid ptrace)"
-                .to_string(),
-        ));
+    // No process and no end, or an end the script wrote because a gdb
+    // command failed before the program started: it never ran under gdb.
+    let never_ran = log.pid.is_none()
+        && forced.is_none()
+        && match &log.end {
+            None => true,
+            Some((reason, started, ..)) => reason == "gdb_error" && !started,
+        };
+    if never_ran {
+        let said = log
+            .notes
+            .iter()
+            .find(|note| note.kind == "gdb_command_failed" || note.kind == "script_failed")
+            .and_then(|note| note.why.as_deref())
+            .map(|why| format!("; gdb said: {why}"))
+            .unwrap_or_default();
+        return Err(CaptureError::NotStarted(format!(
+            "the program did not run under gdb (its messages are hidden while it runs: try `gdb --args PROGRAM`; a container or the kernel's ptrace_scope setting can forbid ptrace){said}"
+        )));
     }
     let timeout_stops = log.end.as_ref().map_or(0, |end| end.4);
     let mut notes = log.notes;
@@ -991,6 +1005,7 @@ fn finish(
         });
     }
     let log_cut = log.cut;
+    let gdb_error_end = log.end.as_ref().map(|end| end.0.clone());
     let (ended, exit_status, exit_signal, stops) = match log.end {
         _ if forced.is_some() => (forced.unwrap_or(Ended::Timeout), None, None, timeout_stops),
         // The script's own command failed (its note says how): gdb ended
@@ -1009,16 +1024,24 @@ fn finish(
         _ => (Ended::GdbStopped, None, None, 0),
     };
     if ended == Ended::GdbStopped && !log_cut {
-        let how = match (gdb_exit, gdb_signal) {
-            (_, Some(signal)) => format!("gdb was ended by signal {signal}"),
-            (Some(code), None) => format!("gdb exited with status {code}"),
-            (None, None) => "how gdb ended is not known".to_string(),
+        let script_ended = matches!(&gdb_error_end, Some(reason) if reason == "gdb_error");
+        let why = if script_ended {
+            // gdb itself is fine: the script stopped the run, and the note
+            // before this one says which command or step failed.
+            "the script ended the run because a gdb command or a step of the script failed (see the note before this one): the run is not complete, and the program's own processes were ended by damsel afterwards".to_string()
+        } else {
+            let how = match (gdb_exit, gdb_signal) {
+                (_, Some(signal)) => format!("gdb was ended by signal {signal}"),
+                (Some(code), None) => format!("gdb exited with status {code}"),
+                (None, None) => "how gdb ended is not known".to_string(),
+            };
+            format!(
+                "gdb ended before the program did (it was killed or it failed; the program or a process of it can kill it): the run is not complete, and the program's own processes were ended by damsel afterwards; {how}"
+            )
         };
         notes.push(CaptureNote {
             kind: "gdb_stopped".to_string(),
-            why: Some(format!(
-                "gdb ended before the program did (it was killed or it failed; the program or a process of it can kill it): the run is not complete, and the program's own processes were ended by damsel afterwards; {how}"
-            )),
+            why: Some(why),
             ..CaptureNote::default()
         });
     }
@@ -1207,14 +1230,14 @@ mod linux_run {
     /// been waited for yet is still its parent's to wait for. At most
     /// `limit` children are returned, and whether the bound or the bound on
     /// the entries of `/proc` cut the look.
-    pub(super) fn children_of(me: u32, limit: usize) -> (Vec<(u32, u64)>, bool) {
+    pub(super) fn children_of(me: u32, limit: usize, scan: usize) -> (Vec<(u32, u64)>, bool) {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return (Vec::new(), false);
         };
         let mut children = Vec::new();
         let mut cut = false;
         for (seen, entry) in entries.flatten().enumerate() {
-            if seen >= 10 * MAX_PROCESSES {
+            if seen >= scan {
                 cut = true;
                 break;
             }
@@ -1432,7 +1455,7 @@ mod linux_run {
             let (look, cut_look) = family();
             let (below_me, cut_walk) = below(&look, &[me]);
             before = below_me;
-            let (children, cut_children) = children_of(me, MAX_PROCESSES);
+            let (children, cut_children) = children_of(me, MAX_PROCESSES, 10 * MAX_PROCESSES);
             direct = children;
             if cut_look || cut_walk || cut_children {
                 run_notes_before.push(CaptureNote {
@@ -1941,8 +1964,10 @@ mod tests {
             })
             .collect();
         let me = std::process::id();
-        let (all, cut_all) = children_of(me, 1000);
-        let (some, cut_some) = children_of(me, 2);
+        let (all, cut_all) = children_of(me, 1000, usize::MAX);
+        let (some, cut_some) = children_of(me, 2, usize::MAX);
+        // A scan of one /proc entry is cut, whatever the host has.
+        let (_, cut_scan) = children_of(me, 1000, 1);
         for child in &mut children {
             let _ = child.kill();
             let _ = child.wait();
@@ -1950,6 +1975,7 @@ mod tests {
         assert!(all.len() >= 3 && !cut_all, "{all:?}");
         assert_eq!(some.len(), 2);
         assert!(cut_some);
+        assert!(cut_scan);
     }
 
     #[cfg(target_os = "linux")]

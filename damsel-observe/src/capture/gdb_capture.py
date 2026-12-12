@@ -864,6 +864,15 @@ def finish_shmdt(pending, inferior):
     for part in pending["parts"]:
         if part not in now:
             forget_writable(inferior.pid, part[0], part[1] - part[0])
+            # A segment attached again at these addresses is noted again.
+            for pair in [
+                pair
+                for pair in shm_noted
+                if pair[0] == inferior.pid
+                and pair[1] == part[2]
+                and part[0] in (pair[2], pair[3])
+            ]:
+                shm_noted.discard(pair)
 
 
 def check_shared_executable(syscall, low, high, inferior, thread):
