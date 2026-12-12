@@ -166,6 +166,17 @@ extension DamselClientError {
     }
 }
 
+extension DamselClientError {
+    /// Whether the server answered `409 file_changed`: the file of an
+    /// image that was opened by its path changed on disk, or is gone.
+    var isFileChanged: Bool {
+        guard case let .httpStatus(status, error) = self else {
+            return false
+        }
+        return status == 409 && error?.code == "file_changed"
+    }
+}
+
 extension WorkbenchAPIClient {
     /// Opens `url` by its path when it is a local file, and uploads it
     /// when it is not, when the server has no open route (an older
