@@ -291,8 +291,25 @@ pub fn check_tools(search_path: Option<&OsStr>) -> Vec<ToolReport> {
     check_tools_within(search_path, ANSWER_TIME)
 }
 
+/// The report of one tool of the list, found the way [`check_tools`]
+/// finds it; `None` for a name that is not on the list.
+pub fn check_tool(name: &str, search_path: Option<&OsStr>) -> Option<ToolReport> {
+    let tool = TOOLS.iter().find(|tool| tool.name == name)?;
+    check_within(std::slice::from_ref(tool), search_path, ANSWER_TIME)
+        .into_iter()
+        .next()
+}
+
 fn check_tools_within(search_path: Option<&OsStr>, answer_time: Duration) -> Vec<ToolReport> {
-    let started: Vec<_> = TOOLS
+    check_within(TOOLS, search_path, answer_time)
+}
+
+fn check_within(
+    tools: &[Tool],
+    search_path: Option<&OsStr>,
+    answer_time: Duration,
+) -> Vec<ToolReport> {
+    let started: Vec<_> = tools
         .iter()
         .map(|tool| {
             let path = search_path.and_then(|search_path| find_on_path(search_path, tool.name));

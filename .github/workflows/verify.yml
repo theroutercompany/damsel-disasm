@@ -277,6 +277,15 @@ jobs:
           command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
           strace -V | head -n 1
           strace -V | grep 'Optional features' || true
+      # The observe capture tests run a real program under gdb (with its
+      # Python support) and compile a C fixture with cc, and fail without
+      # them when CI is set.
+      - name: Install gdb
+        run: |
+          command -v gdb || { sudo apt-get update && sudo apt-get install -y gdb; }
+          gdb --version | head -n 1
+          gdb -nx -batch -q -ex 'python print(6 * 7)'
+          command -v cc
       - name: Run workspace tests
         run: |
           node --version

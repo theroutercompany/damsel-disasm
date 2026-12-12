@@ -120,6 +120,20 @@ tested with and fails with a typed error on text it does not understand;
 and an external tool that is missing is a typed error with the install
 hint, as it already is for `lldb` and `frida`.
 
+Capture at the writable-to-executable flip (`observe capture`) is the
+first use of the "acting at the stop" row. It runs the program under
+gdb with a generated, versioned Python script rather than building a
+tracer, for the reason in case 1 above: `strace` cannot read memory at
+the stop, and a process has one tracer, so it cannot be a flag of
+`observe trace`. gdb's script API stops at the call, reads the pages
+before the call runs and names the stack, which is all the feature
+needs. What `damsel` writes is the part no tool has: the saved region
+becomes a one-segment ELF64 image at the address it had, so the ELF
+loader and every analysis already in the tree read it, and no loader for
+raw bytes is added. Tested with gdb 15.1 (Ubuntu 24.04, x86-64); the
+command says so when it finds another version. Frida is the second route
+named in the plan and is not built.
+
 ## Privilege
 
 Measured on Linux 6.18, x86_64, in a virtual machine:

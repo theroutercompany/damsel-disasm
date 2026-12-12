@@ -8,6 +8,37 @@ GitHub prerelease conventions:
 
 ## [Unreleased]
 
+### Added
+- `observe capture --out DIR -- PROGRAM ARGS` runs a program under gdb
+  with a generated, versioned Python script and saves the memory the
+  program makes executable after writing it, read at the system call
+  (`mprotect`, `pkey_mprotect`, `mremap`) before the program runs it:
+  address, size, protection before and after, thread, stack and bytes.
+  Each region is written as raw bytes and as a one-segment ELF64 image
+  at its address that `analyze` opens, so `disasm` and the rest work on
+  unpacked code. Limits for captures, bytes per region, bytes in all,
+  stops and time. It is an unpacking and inspection aid; it changes
+  nothing in the program. Calls are caught by number (so arm64 works),
+  flips in two steps (RW, R, RX) are caught for any memory that was
+  writable at a call (mapped, heap, `.data`, stack, moved by `mremap`),
+  a failed call is marked, unreadable pages do not drop the rest, and
+  nothing is left running (double-forked processes included, as gdb is
+  their subreaper) when the program exits, the time limit passes, or
+  `damsel` is stopped or killed. A run that SIGINT, SIGTERM or SIGHUP
+  ended exits with 130, 143 or 129 after its report, and a program that
+  a signal ended says which. A forked child is not followed (noted). Needs gdb with Python on Linux, tested
+  with gdb 15.1 on x86-64 and arm64. `damsel` is a child subreaper for
+  the run: a process of the program that kills gdb no longer outlives
+  `damsel`, and a run in which gdb ended before the program did is
+  reported as `gdb_stopped` with a note and exit status 3. `PROT_GROWSDOWN`
+  is judged from the start of the mapping (the stack); `mremap` with an old
+  size of 0 and `shmat` are followed; history is dropped when `mremap`
+  shrinks in place or replaces with `MREMAP_FIXED`, and at `execve`; tagged
+  addresses on arm64 are untagged; the process walk has a limit of 10 s.
+  `shmdt` forgets only memory it detached; a SysV segment made executable
+  by `mprotect` beside a writable attachment is noted; after 2,048 written
+  segments every executable attach is saved and the history is noted full.
+
 ## [1.0.0] - 2026-12-12
 
 First stable release. damsel analyzes Mach-O (including dyld shared caches)
