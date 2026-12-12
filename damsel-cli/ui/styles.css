@@ -2316,6 +2316,20 @@ body[data-density="compact"] #instruction-rows .label-row td {
   color: var(--text-muted);
 }
 
+.sections-row[data-backing="unreadable"] .sections-file-size {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.sections-row[data-backing="zero-fill"] .sections-file-size {
+  font-style: italic;
+}
+
+.sections-note {
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
 .sections-start,
 .sections-end,
 .sections-flags,

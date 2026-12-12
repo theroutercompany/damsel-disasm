@@ -9498,9 +9498,14 @@ function sectionsRequest(imageId) {
   return `/api/images/${encodeURIComponent(imageId)}/sections`;
 }
 
-// A count of bytes that the route gives, as the page keeps it.
-function sectionsCount(value) {
-  return Number.isSafeInteger(value) && value >= 0;
+// A count of bytes as the route sends it, "0x.." text up to 64 bits (a size
+// can be past 2^53, where a JSON number is not exact), as a BigInt; null for
+// anything else.
+function sectionsBytes(value) {
+  if (typeof value !== "string" || !/^0x[0-9a-fA-F]{1,16}$/.test(value)) {
+    return null;
+  }
+  return BigInt(value);
 }
 
 // Entropy: null, or a number from 0 up.
@@ -9508,45 +9513,58 @@ function sectionsEntropy(value) {
   return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
 }
 
+const SECTION_BACKINGS = ["file", "zero-fill", "unreadable"];
+
+// The row of the answer as the panel holds it, or null when it is not a
+// row (the rest of the answer is still shown).
+function sectionsRow(entry) {
+  if (!entry || typeof entry !== "object" || typeof entry.name !== "string" || entry.name === "") {
+    return null;
+  }
+  const size = sectionsBytes(entry.size);
+  const fileSize = sectionsBytes(entry.fileSize);
+  if (typeof entry.address !== "string" || size === null || fileSize === null || !sectionsEntropy(entry.entropy ?? null)) {
+    return null;
+  }
+  return {
+    name: entry.name,
+    segment: typeof entry.segment === "string" && entry.segment !== "" ? entry.segment : null,
+    address: entry.address,
+    size,
+    fileSize,
+    fileBacked: SECTION_BACKINGS.includes(entry.fileBacked) ? entry.fileBacked : "file",
+    note: typeof entry.note === "string" && entry.note !== "" ? entry.note : null,
+    read: typeof entry.read === "boolean" ? entry.read : null,
+    write: typeof entry.write === "boolean" ? entry.write : null,
+    execute: typeof entry.execute === "boolean" ? entry.execute : null,
+    entropy: entry.entropy ?? null,
+    sampled: entry.sampled === true,
+  };
+}
+
 // The answer of the sections route as the panel holds it, or null when it is
-// not one. The whole-file figures may be absent.
+// not one. A row that is not one is left out and counted in `skipped`; the
+// whole-file figures may be absent.
 function sectionsAnswer(answer) {
   if (!answer || typeof answer !== "object" || !Array.isArray(answer.sections)) {
     return null;
   }
   const sections = [];
+  let skipped = 0;
   for (const entry of answer.sections) {
-    if (
-      !entry ||
-      typeof entry !== "object" ||
-      typeof entry.name !== "string" ||
-      entry.name === "" ||
-      typeof entry.address !== "string" ||
-      !sectionsCount(entry.size) ||
-      !sectionsCount(entry.fileSize) ||
-      !sectionsEntropy(entry.entropy ?? null)
-    ) {
-      return null;
+    const row = sectionsRow(entry);
+    if (row === null) {
+      skipped += 1;
+    } else {
+      sections.push(row);
     }
-    sections.push({
-      name: entry.name,
-      segment: typeof entry.segment === "string" && entry.segment !== "" ? entry.segment : null,
-      address: entry.address,
-      size: entry.size,
-      fileSize: entry.fileSize,
-      read: typeof entry.read === "boolean" ? entry.read : null,
-      write: typeof entry.write === "boolean" ? entry.write : null,
-      execute: typeof entry.execute === "boolean" ? entry.execute : null,
-      entropy: entry.entropy ?? null,
-      sampled: entry.sampled === true,
-    });
   }
   const whole = answer.file;
   let file = null;
-  if (whole && typeof whole === "object" && sectionsCount(whole.size) && sectionsEntropy(whole.entropy ?? null)) {
-    file = { size: whole.size, entropy: whole.entropy ?? null, sampled: whole.sampled === true };
+  if (whole && typeof whole === "object" && sectionsBytes(whole.size) !== null && sectionsEntropy(whole.entropy ?? null)) {
+    file = { size: sectionsBytes(whole.size), entropy: whole.entropy ?? null, sampled: whole.sampled === true };
   }
-  return { sections, file };
+  return { sections, file, skipped };
 }
 
 // `r-x`: a dash for what the section does not allow, a question mark for
@@ -9589,33 +9607,57 @@ function entropyFraction(entropy) {
 // section is its address alone.
 function sectionRangeText(address, size) {
   try {
-    if (!Number.isSafeInteger(size) || size <= 0) {
+    const length = BigInt(size);
+    if (length <= 0n) {
       return address;
     }
-    return `${address}–0x${(BigInt(address) + BigInt(size)).toString(16)}`;
+    return `${address}–0x${(BigInt(address) + length).toString(16)}`;
   } catch (error) {
     return address;
   }
 }
 
-// A size as the table shows it.
+// A size (a BigInt or a number of bytes) as the table shows it.
 function sectionSizeText(size) {
-  if (!sectionsCount(size) || size === 0) {
+  let bytes;
+  try {
+    bytes = BigInt(size);
+  } catch (error) {
     return "0";
   }
-  if (size < 1024) {
-    return `${size} B`;
+  if (bytes <= 0n) {
+    return "0";
   }
-  for (const [unit, name] of [
-    [1024 ** 3, "GiB"],
-    [1024 ** 2, "MiB"],
-    [1024, "KiB"],
+  if (bytes < 1024n) {
+    return `${bytes} B`;
+  }
+  for (const [shift, name] of [
+    [60n, "EiB"],
+    [50n, "PiB"],
+    [40n, "TiB"],
+    [30n, "GiB"],
+    [20n, "MiB"],
+    [10n, "KiB"],
   ]) {
-    if (size >= unit) {
-      return `${(size / unit).toFixed(1)} ${name}`;
+    if (bytes >= 1n << shift) {
+      // One decimal, from the exact integer: tenths of the unit.
+      const tenths = (bytes * 10n) >> shift;
+      return `${tenths / 10n}.${tenths % 10n} ${name}`;
     }
   }
-  return `${size} B`;
+  return `${bytes} B`;
+}
+
+// What the file holds of a section, said so that "no bytes by design" and
+// "bytes that cannot be read" differ.
+function sectionBackingText(entry) {
+  if (entry.fileBacked === "zero-fill") {
+    return "zero-fill, no file bytes";
+  }
+  if (entry.fileBacked === "unreadable") {
+    return "bytes not readable from the file";
+  }
+  return entry.fileSize === 0n ? "no file bytes" : `${sectionSizeText(entry.fileSize)} in file`;
 }
 
 // The line over the table.
@@ -9624,8 +9666,10 @@ function sectionsStatusText(answer) {
     return "";
   }
   const count = answer.sections.length;
+  const skipped = answer.skipped ?? 0;
+  const left = skipped > 0 ? `${skipped} ${skipped === 1 ? "row" : "rows"} not shown` : "";
   if (count === 0) {
-    return "The image has no sections.";
+    return skipped > 0 ? `No section could be shown · ${left}` : "The image has no sections.";
   }
   const parts = [`${count} ${count === 1 ? "section" : "sections"}`];
   const packed = answer.sections.filter((entry) => entropyLevel(entry.entropy) === "packed").length;
@@ -9634,6 +9678,9 @@ function sectionsStatusText(answer) {
   }
   if (answer.file && answer.file.entropy !== null) {
     parts.push(`file ${entropyText(answer.file.entropy, answer.file.sampled)} bits per byte`);
+  }
+  if (left !== "") {
+    parts.push(left);
   }
   return parts.join(" · ");
 }
@@ -9682,6 +9729,8 @@ function sectionRow(entry, index) {
     entry.segment === null ? entry.name : `${entry.segment}:${entry.name}`,
     sectionRangeText(entry.address, entry.size),
     `${entry.size} bytes in memory, ${entry.fileSize} in the file`,
+    entry.fileBacked === "file" ? "" : sectionBackingText(entry),
+    entry.note ?? "",
     level === "packed" ? "Likely compressed or encrypted" : "",
   ]
     .filter(Boolean)
@@ -9698,12 +9747,13 @@ function sectionRow(entry, index) {
   );
   const size = sectionCell(
     sectionLine("sections-size", sectionSizeText(entry.size)),
-    sectionLine(
-      "sections-file-size",
-      entry.fileSize === 0 ? "no file bytes" : `${sectionSizeText(entry.fileSize)} in file`,
-    ),
+    sectionLine("sections-file-size", sectionBackingText(entry)),
   );
-  const flags = sectionCell(sectionLine("sections-flags", sectionFlags(entry)));
+  row.dataset.backing = entry.fileBacked;
+  const flags = sectionCell(
+    sectionLine("sections-flags", sectionFlags(entry)),
+    ...(entry.note === null ? [] : [sectionLine("sections-note", entry.note)]),
+  );
 
   const entropy = sectionCell(sectionLine("sections-entropy", entropyText(entry.entropy, entry.sampled)));
   if (level !== "none") {
@@ -15486,6 +15536,7 @@ export {
   sectionFlags,
   sectionRangeText,
   sectionSizeText,
+  sectionBackingText,
   sectionsAnswer,
   sectionsRequest,
   sectionsStatusText,
