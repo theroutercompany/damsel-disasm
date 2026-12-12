@@ -25,6 +25,7 @@ mod annotation_index_tests;
 mod coverage;
 mod exports;
 mod find_bytes;
+mod find_instructions;
 mod functions;
 mod image;
 mod imports;
@@ -824,6 +825,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/find-bytes",
             get(find_bytes::image_find_bytes),
+        )
+        .route(
+            "/api/images/{image_id}/find-instructions",
+            get(find_instructions::image_find_instructions),
         )
         .route(
             "/api/images/{image_id}/imports",
