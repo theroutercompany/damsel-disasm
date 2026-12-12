@@ -50,3 +50,30 @@ fn extended_program_header_count_gives_the_same_address_map_as_the_segments() {
         assert_eq!(image.build_id, reference.build_id, "{name}: build id");
     }
 }
+
+const E_SHNUM: usize = 0x3c;
+
+/// A file whose section header table is announced (`e_shoff`) but counted as
+/// empty (`e_shnum` 0): the loader takes it for a file without sections.
+fn without_section_count(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes[E_SHNUM..E_SHNUM + 2].copy_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn extended_program_header_count_is_read_on_the_path_without_sections_too() {
+    let name = "elf-x86_64-dynamic";
+    let plain = without_section_count(fixture(name));
+    let reference = load_bytes(Some(name.into()), plain.clone()).expect("reference loads");
+    assert!(!reference.segments.is_empty());
+    let image = load_bytes(Some(name.into()), with_extended_count(plain))
+        .expect("a table counted in section 0 loads");
+
+    assert_eq!(image.segments, reference.segments, "segments");
+    assert_eq!(image.dynamic, reference.dynamic, "dynamic entries");
+    let first_load = image.segments.iter().find(|s| s.kind == "load").expect("a load");
+    assert_eq!(
+        image.bytes_from_vaddr(first_load.address, 16),
+        reference.bytes_from_vaddr(first_load.address, 16)
+    );
+}
