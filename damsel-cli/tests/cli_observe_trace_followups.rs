@@ -1078,3 +1078,60 @@ fn the_libdw_hint_is_for_saved_logs_not_for_a_run() {
         "the run has a hint it cannot follow: {run}"
     );
 }
+
+#[test]
+fn keep_with_a_parent_step_is_refused_before_anything_is_made() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("keep-dotdot");
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--keep"])
+        .arg(work.join("new").join(".."))
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("trace_unwritable"), "{text}");
+    assert!(
+        !work.join("new").exists(),
+        "a directory was made: {:?}",
+        logs_left(&work)
+    );
+}
+
+/// A path that is not UTF-8 is carried as text and opened from that
+/// text, so `observe trace` refuses it as `observe snapshot` does.
+#[test]
+fn a_project_path_that_is_not_utf8_is_a_typed_error_for_a_trace() {
+    use std::os::unix::ffi::OsStrExt;
+    let work = work_dir("odd-project");
+    let project = work.join(std::ffi::OsStr::from_bytes(b"app\xff.damsel"));
+    std::fs::create_dir_all(&project).expect("project directory");
+    std::fs::write(project.join("project.db"), b"").expect("store");
+    std::fs::write(
+        work.join("trace.1"),
+        "1900000000.000100 getpid() = 1 <0.000010>\n",
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--import"])
+        .arg(work.join("trace"))
+        .arg("--project")
+        .arg(&project)
+        .output()
+        .expect("run damsel-cli");
+    assert_eq!(output.status.code(), Some(1), "{}", shown(&output));
+    assert!(output.stdout.is_empty(), "{}", shown(&output));
+    let error: Value = serde_json::from_slice(&output.stderr).expect("JSON on stderr");
+    assert_eq!(error["data"]["code"], "project_not_found");
+    assert!(
+        error["data"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("UTF-8"),
+        "{error}"
+    );
+}

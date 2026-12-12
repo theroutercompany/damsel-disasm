@@ -1359,14 +1359,26 @@ mod tests {
         name: Option<String>,
         starts_asked: std::cell::Cell<usize>,
         names_asked: std::cell::Cell<usize>,
+        /// Bytes of name handed out by `name_of`.
+        bytes_read: std::cell::Cell<u64>,
     }
 
     impl OneFunction {
         fn named(name: String) -> super::OpenedProject<Self> {
+            Self::with(Some(name))
+        }
+
+        /// A project that knows the function and has no name for it.
+        fn unnamed() -> super::OpenedProject<Self> {
+            Self::with(None)
+        }
+
+        fn with(name: Option<String>) -> super::OpenedProject<Self> {
             super::OpenedProject::new(Self {
-                name: Some(name),
+                name,
                 starts_asked: std::cell::Cell::new(0),
                 names_asked: std::cell::Cell::new(0),
+                bytes_read: std::cell::Cell::new(0),
             })
         }
     }
@@ -1380,6 +1392,9 @@ mod tests {
         fn name_of(&self, start: u64) -> Result<Option<String>, String> {
             assert_eq!(start, 0x1000);
             self.names_asked.set(self.names_asked.get() + 1);
+            self.bytes_read.set(
+                self.bytes_read.get() + self.name.as_ref().map_or(0, |name| name.len() as u64),
+            );
             Ok(self.name.clone())
         }
     }
@@ -1615,6 +1630,60 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_will_be_left_out_is_not_read_into_memory() {
+        use super::NameBudget;
+        // The budget is used up by 64 threads that hold 1 MiB each, and
+        // the thread with no name comes first: the project's name of
+        // 1 MiB does not fit for it, so it is not read at all. (#350)
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(65, 65, 64, Some(&symbol));
+        let mut names = NameBudget::after(&threads);
+        assert_eq!(names.left, 0);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&[64], &mut threads, &mut names)
+            .expect("named");
+        assert!(function_of(&threads[64]).name_left_out);
+        assert_eq!(project.source.bytes_read.get(), 0);
+        // Asked again while still no room: nothing is read either.
+        project
+            .name_threads(&[64], &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(project.source.bytes_read.get(), 0);
+    }
+
+    #[test]
+    fn a_project_that_knows_the_function_but_not_its_name_leaves_the_symbol_name() {
+        use super::NameBudget;
+        // The symbol table named the function; the project has it with
+        // no name. Both the first thread and one that comes later (the
+        // answer is kept) keep the name they hold, and its source.
+        let mut threads = threads_at(2, 2, 2, Some("from_symbols"));
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::unnamed();
+        project
+            .name_threads(&[0, 1], &mut threads, &mut names)
+            .expect("named");
+        for thread in &threads {
+            let function = function_of(thread);
+            assert_eq!(function.name.as_deref(), Some("from_symbols"));
+            assert_eq!(function.source, damsel_observe::NameSource::ElfSymbols);
+        }
+        assert_eq!(names.left, damsel_observe::FUNCTION_NAME_BUDGET - 24);
+        // With no name held, the function is still placed by the project.
+        let mut threads = threads_at(1, 1, 0, None);
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::unnamed();
+        project
+            .name_threads(&[0], &mut threads, &mut names)
+            .expect("named");
+        let function = function_of(&threads[0]);
+        assert_eq!(function.name, None);
+        assert_eq!(function.source, damsel_observe::NameSource::Project);
+        assert!(!function.name_left_out);
+    }
+
+    #[test]
     fn a_name_that_did_not_fit_is_taken_once_room_is_freed() {
         use super::NameBudget;
         // 64 threads hold 1 MiB of symbol name each: the budget is used
@@ -1711,11 +1780,7 @@ mod tests {
         );
         // A function the project has no name for is not a name left out.
         let mut names = super::NameBudget::after(&threads);
-        let mut project = super::OpenedProject::new(OneFunction {
-            name: None,
-            starts_asked: std::cell::Cell::new(0),
-            names_asked: std::cell::Cell::new(0),
-        });
+        let mut project = OneFunction::unnamed();
         project
             .name_threads(&[1], &mut threads, &mut names)
             .expect("named");
@@ -1866,6 +1931,44 @@ mod tests {
     }
 
     use std::os::unix::fs::MetadataExt;
+
+    /// `trusted_dir_on_the_way` judges the last component as a way
+    /// through: a sticky directory is fine there, and still is not for
+    /// `trusted_dir`; one open to others and not sticky never is.
+    #[test]
+    fn a_sticky_directory_is_fine_on_the_way_and_not_as_the_directory_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-way-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let sticky = base.join("sticky");
+        let open = base.join("open");
+        let inside = sticky.join("mine");
+        std::fs::create_dir_all(&inside).expect("create");
+        std::fs::create_dir_all(&open).expect("create");
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        mode(&base, 0o755);
+        mode(&inside, 0o755);
+        mode(&sticky, 0o1777);
+        mode(&open, 0o777);
+        let uid = Some(std::fs::metadata(&base).expect("metadata").uid());
+        assert!(super::trusted_dir_on_the_way(&sticky, uid));
+        assert!(!super::trusted_dir(&sticky, uid));
+        assert!(super::trusted_dir(&inside, uid));
+        assert!(super::trusted_dir_on_the_way(&inside, uid));
+        assert!(!super::trusted_dir_on_the_way(&open, uid));
+        let parent_step = open.join("..").join("sticky");
+        assert!(!super::trusted_dir_on_the_way(&parent_step, uid));
+        let relative = std::path::Path::new("sticky");
+        assert!(!super::trusted_dir_on_the_way(relative, uid));
+        // No user: nothing is trusted.
+        assert!(!super::trusted_dir_on_the_way(&sticky, None));
+        std::fs::remove_dir_all(&base).expect("remove");
+    }
 
     #[test]
     fn ownership_is_of_the_path_itself_and_unknown_users_own_nothing() {
