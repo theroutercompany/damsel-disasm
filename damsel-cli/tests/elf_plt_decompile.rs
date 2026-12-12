@@ -66,6 +66,19 @@ fn check_decompile(fixture: &str) {
         assert!(text.contains(call), "{fixture}: no `{call}` in\n{text}");
     }
     assert!(text.contains("printf("), "{fixture}: no printf( in\n{text}");
+    // `abort` and `exit` end their blocks (the noreturn imports of #495).
+    for call in ["abort();", "exit("] {
+        let line = text
+            .lines()
+            .position(|l| l.contains(call))
+            .unwrap_or_else(|| panic!("{fixture}: no `{call}` in\n{text}"));
+        let after = text.lines().nth(line + 1).map(str::trim);
+        assert_eq!(
+            after,
+            Some("// does not return"),
+            "{fixture}: `{call}` is not followed by `// does not return` in\n{text}"
+        );
+    }
     // No call of plt_main goes by address.
     for line in text.lines().filter(|l| l.trim_start().starts_with("sub_")) {
         assert!(
