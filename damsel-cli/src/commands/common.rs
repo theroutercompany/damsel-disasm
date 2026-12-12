@@ -278,8 +278,11 @@ fn foreign_index_file(files: &[(std::ffi::OsString, PathBuf)]) -> Option<String>
         match kind {
             NavFileKind::Index => false,
             NavFileKind::Empty if name == "nav.db-shm" => {
-                // SQLite's shared memory is whole pages of 32 KiB.
-                len.is_some_and(|len| len % 32768 != 0)
+                // SQLite's shared memory is whole regions of 32 KiB. A
+                // process stopped while the file is made leaves 3 bytes
+                // (the first connection truncates it) or a multiple of
+                // 4096 (the file is being extended): SQLite's own states.
+                len.is_some_and(|len| len != 3 && len % 4096 != 0)
             }
             NavFileKind::Empty => len.is_some_and(|len| len > 0),
             // Reported under `nav.db` itself.

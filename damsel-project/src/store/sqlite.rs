@@ -828,7 +828,7 @@ impl ProjectStore for SqliteStore {
             rows.iter()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
-                .ok_or_else(|| StoreError::ProjectNotFound(key.to_string()))
+                .ok_or_else(|| StoreError::ProjectNotFound(format!("project metadata `{key}` not found")))
         };
         Ok(AnalysisProjectMeta {
             project_id: crate::ProjectId::new(get("project_id")?),
