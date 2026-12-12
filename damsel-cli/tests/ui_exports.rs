@@ -102,10 +102,15 @@ impl UiServer {
 
     /// Opens a fixture by its path and answers the id of the image.
     fn open(&self, name: &str) -> String {
+        self.open_path(&fixture(name))
+    }
+
+    fn open_path(&self, path: &Path) -> String {
+        let name = path.display();
         let response = self
             .client()
             .post(self.url("/api/images/open"))
-            .json(&json!({ "path": fixture(name).to_str().expect("UTF-8 path") }))
+            .json(&json!({ "path": path.to_str().expect("UTF-8 path") }))
             .send()
             .expect("open request");
         assert_eq!(response.status(), StatusCode::OK, "open {name}");
@@ -216,7 +221,12 @@ fn macho_exports_leave_out_private_externs_and_say_data_from_code() {
 fn macho_exports_page_with_offset_and_limit() {
     let server = UiServer::spawn();
     let image = server.open("export-kinds");
-    let all = ["_exported_absolute", "_exported_regular", "_exported_tls", "_exported_weak"];
+    let all = [
+        "_exported_absolute",
+        "_exported_regular",
+        "_exported_tls",
+        "_exported_weak",
+    ];
 
     let first = server.exports_ok(&image, "?offset=0&limit=3");
     assert_eq!(names(&first), all[..3]);
@@ -273,7 +283,11 @@ fn elf_exports_are_the_global_symbols_and_not_the_local_ones() {
     let keep = entry(&answer, "keep");
     assert_eq!(keep["address"], "0x2012a0");
     assert_eq!(keep["kind"], "code");
-    assert!(keep["section"].as_str().is_some_and(|section| !section.is_empty()));
+    assert!(
+        keep["section"]
+            .as_str()
+            .is_some_and(|section| !section.is_empty())
+    );
     let sink = entry(&answer, "strings_sink");
     assert_eq!(sink["address"], "0x202320");
     assert_eq!(sink["kind"], "data");
@@ -282,7 +296,10 @@ fn elf_exports_are_the_global_symbols_and_not_the_local_ones() {
 #[test]
 fn elf_exports_list_every_global_of_a_sample_and_page_and_filter() {
     let server = UiServer::spawn();
-    for (name, base) in [("elf-x86_64-sample", "0x2012c0"), ("elf-aarch64-sample", "0x2102d4")] {
+    for (name, base) in [
+        ("elf-x86_64-sample", "0x2012c0"),
+        ("elf-aarch64-sample", "0x2102d4"),
+    ] {
         let image = server.open(name);
         let answer = server.exports_ok(&image, "");
         assert_eq!(
@@ -392,4 +409,210 @@ fn exports_from_a_foreign_origin_or_host_is_refused() {
         .send()
         .expect("same-origin request");
     assert_eq!(same.status(), StatusCode::OK);
+}
+
+// --- Crafted ELF files.
+
+/// One symbol of a crafted ELF: name offset, `st_info`, `st_other`,
+/// `st_shndx`, value, size.
+type RawSymbol = (u32, u8, u8, u16, u64, u64);
+
+const GLOBAL_FUNC: u8 = 0x12;
+const LOCAL_FUNC: u8 = 0x02;
+const GLOBAL_OBJECT: u8 = 0x11;
+const SHN_ABS: u16 = 0xfff1;
+
+/// A small ET_EXEC ELF64 (x86-64, little endian): a 16-byte `.text` at
+/// 0x1000 (section 1), then `.symtab`, `.strtab` and `.shstrtab`.
+fn crafted_elf(strtab: &[u8], symbols: &[RawSymbol]) -> Vec<u8> {
+    let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let mut symtab = vec![0u8; 24];
+    for &(name, info, other, shndx, value, size) in symbols {
+        symtab.extend(name.to_le_bytes());
+        symtab.extend([info, other]);
+        symtab.extend(shndx.to_le_bytes());
+        symtab.extend(value.to_le_bytes());
+        symtab.extend(size.to_le_bytes());
+    }
+    let text_at = 64u64;
+    let symtab_at = text_at + 16;
+    let strtab_at = symtab_at + symtab.len() as u64;
+    let shstrtab_at = strtab_at + strtab.len() as u64;
+    let headers_at = (shstrtab_at + shstrtab.len() as u64).next_multiple_of(8);
+    let mut out = Vec::new();
+    out.extend(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    out.extend(2u16.to_le_bytes()); // ET_EXEC
+    out.extend(62u16.to_le_bytes()); // EM_X86_64
+    out.extend(1u32.to_le_bytes());
+    out.extend(0x1000u64.to_le_bytes()); // entry
+    out.extend(0u64.to_le_bytes()); // no program headers
+    out.extend(headers_at.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(64u16.to_le_bytes()); // e_ehsize
+    out.extend([0u8; 4]); // phentsize, phnum
+    out.extend(64u16.to_le_bytes()); // e_shentsize
+    out.extend(5u16.to_le_bytes()); // e_shnum
+    out.extend(4u16.to_le_bytes()); // e_shstrndx
+    out.extend([0x90u8; 16]);
+    out.extend(&symtab);
+    out.extend(strtab);
+    out.extend(shstrtab);
+    out.resize(headers_at as usize, 0);
+    let header = |out: &mut Vec<u8>,
+                  name: u32,
+                  kind: u32,
+                  flags: u64,
+                  addr: u64,
+                  at: u64,
+                  size: u64,
+                  link: u32,
+                  info: u32,
+                  entsize: u64| {
+        out.extend(name.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.extend(addr.to_le_bytes());
+        out.extend(at.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(link.to_le_bytes());
+        out.extend(info.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend(entsize.to_le_bytes());
+    };
+    out.extend([0u8; 64]);
+    header(&mut out, 1, 1, 6, 0x1000, text_at, 16, 0, 0, 0);
+    header(
+        &mut out,
+        7,
+        2,
+        0,
+        0,
+        symtab_at,
+        symtab.len() as u64,
+        3,
+        1,
+        24,
+    );
+    header(
+        &mut out,
+        15,
+        3,
+        0,
+        0,
+        strtab_at,
+        strtab.len() as u64,
+        0,
+        0,
+        0,
+    );
+    header(
+        &mut out,
+        23,
+        3,
+        0,
+        0,
+        shstrtab_at,
+        shstrtab.len() as u64,
+        0,
+        0,
+        0,
+    );
+    out
+}
+
+/// A string table of the given names (NUL-terminated) and each name's offset.
+fn strtab_of(names: &[&str]) -> (Vec<u8>, Vec<u32>) {
+    let mut table = vec![0u8];
+    let mut at = Vec::new();
+    for name in names {
+        at.push(table.len() as u32);
+        table.extend(name.as_bytes());
+        table.push(0);
+    }
+    (table, at)
+}
+
+/// A crafted file on disk, removed when dropped (the server checks the
+/// file is unchanged on every request).
+struct Crafted(PathBuf);
+
+impl Drop for Crafted {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn open_crafted(server: &UiServer, label: &str, bytes: &[u8]) -> (String, Crafted) {
+    let path =
+        std::env::temp_dir().join(format!("damsel-exports-{}-{label}.elf", std::process::id()));
+    std::fs::write(&path, bytes).expect("write crafted elf");
+    let file = Crafted(path);
+    (server.open_path(&file.0), file)
+}
+
+#[test]
+fn a_crafted_elf_with_huge_unterminated_names_is_answered_quickly_and_bounded() {
+    // A NUL-free 256 KiB string table and 8,000 symbols whose names each
+    // start a little further in: read to the next NUL they are 2 GB of text.
+    let mut strtab = vec![0u8];
+    strtab.extend(std::iter::repeat_n(b'a', 256 * 1024));
+    let symbols: Vec<RawSymbol> = (0..8000u32)
+        .map(|index| (1 + index, GLOBAL_FUNC, 0, 1, 0x1000, 0))
+        .collect();
+    let bytes = crafted_elf(&strtab, &symbols);
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "huge-names", &bytes);
+
+    let started = Instant::now();
+    let response = server.exports(&image, "?limit=1000");
+    let status = response.status();
+    let body = response.text().expect("body");
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::OK);
+    assert!(took < Duration::from_secs(2), "answered in {took:?}");
+    assert!(
+        body.len() < 4 * 1024 * 1024,
+        "answer of {} bytes",
+        body.len()
+    );
+}
+
+#[test]
+fn a_local_and_a_global_of_one_name_list_only_the_global() {
+    let (strtab, at) = strtab_of(&["twin", "other"]);
+    let bytes = crafted_elf(
+        &strtab,
+        &[
+            (at[0], LOCAL_FUNC, 0, 1, 0x1000, 0),
+            (at[0], GLOBAL_FUNC, 0, 1, 0x1008, 0),
+            (at[1], LOCAL_FUNC, 0, 1, 0x100c, 0),
+        ],
+    );
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "twins", &bytes);
+    let answer = server.exports_ok(&image, "");
+    assert_eq!(names(&answer), ["twin"]);
+    assert_eq!(entry(&answer, "twin")["address"], "0x1008");
+}
+
+#[test]
+fn a_version_definition_symbol_and_versioned_duplicates_are_not_listed() {
+    let (strtab, at) = strtab_of(&["VERS_1", "foo", "foo@@VERS_1", "foo@VERS_0", "bar@@VERS_1"]);
+    let bytes = crafted_elf(
+        &strtab,
+        &[
+            // What GNU ld emits for a version definition: ABS, GLOBAL,
+            // OBJECT, size 0, value 0.
+            (at[0], GLOBAL_OBJECT, 0, SHN_ABS, 0, 0),
+            (at[1], GLOBAL_FUNC, 0, 1, 0x1000, 0),
+            (at[2], GLOBAL_FUNC, 0, 1, 0x1000, 0),
+            (at[3], GLOBAL_FUNC, 0, 1, 0x1000, 0),
+            // No bare `bar`: the versioned name is all there is.
+            (at[4], GLOBAL_FUNC, 0, 1, 0x1008, 0),
+        ],
+    );
+    let server = UiServer::spawn();
+    let (image, _file) = open_crafted(&server, "versions", &bytes);
+    let answer = server.exports_ok(&image, "");
+    assert_eq!(names(&answer), ["bar@@VERS_1", "foo"]);
 }
