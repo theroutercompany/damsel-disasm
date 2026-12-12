@@ -423,6 +423,61 @@ mod interrupt {
         }
 
         #[test]
+        fn a_process_that_strace_runs_is_traced_by_that_strace() {
+            use std::process::{Command, Stdio};
+            let spawned = Command::new("strace")
+                .args(["-o", "/dev/null", "sleep", "30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            let Ok(mut strace) = spawned else {
+                assert!(
+                    !std::env::var_os("CI").is_some_and(|value| {
+                        !(value.is_empty() || value == "false" || value == "0")
+                    }),
+                    "strace is not on PATH; CI installs strace for these tests"
+                );
+                eprintln!("skipped: strace is not on PATH");
+                return;
+            };
+            let tracer = strace.id();
+            // The program strace runs is its child; wait for it.
+            let children = format!("/proc/{tracer}/task/{tracer}/children");
+            let mut child = None;
+            for _ in 0..200 {
+                let text = std::fs::read_to_string(&children).unwrap_or_default();
+                if let Some(pid) = text
+                    .split_whitespace()
+                    .next()
+                    .and_then(|pid| pid.parse::<i32>().ok())
+                {
+                    // Traced once its status names the tracer.
+                    if still_traced_by(pid, tracer) {
+                        child = Some(pid);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let child = child;
+            if let Some(pid) = child {
+                assert!(!still_traced_by(pid, tracer + 1));
+                assert!(!still_traced_by(pid, 1));
+            }
+            if let Some(pid) = child {
+                // SAFETY: ends the program started above, by its number.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = strace.kill();
+            let _ = strace.wait();
+            assert!(
+                child.is_some(),
+                "the program strace ran was not seen as traced by it"
+            );
+        }
+
+        #[test]
         fn a_process_is_traced_by_the_tracer_its_status_names() {
             let own = std::process::id();
             // This test process is traced by nobody (or by a debugger,
@@ -1610,6 +1665,8 @@ mod tests {
         starts_fail_after: usize,
         /// Asking for a name fails from this many asked on.
         names_fail_after: usize,
+        /// The project knows the functions and has no name for them.
+        unnamed: bool,
     }
 
     impl Functions {
@@ -1620,6 +1677,14 @@ mod tests {
                 names_asked: Rc::new(Cell::new(0)),
                 starts_fail_after: usize::MAX,
                 names_fail_after: usize::MAX,
+                unnamed: false,
+            }
+        }
+
+        fn unnamed() -> Self {
+            Self {
+                unnamed: true,
+                ..Self::named(String::new())
             }
         }
     }
@@ -1638,14 +1703,14 @@ mod tests {
                 return Err("the database is gone".to_string());
             }
             self.names_asked.set(self.names_asked.get() + 1);
-            Ok(Some(self.name.clone()))
+            Ok((!self.unnamed).then(|| self.name.clone()))
         }
 
         fn name_len_of(&self, _start: u64) -> Result<Option<u64>, String> {
             if self.names_asked.get() >= self.names_fail_after {
                 return Err("the database is gone".to_string());
             }
-            Ok(Some(self.name.len() as u64))
+            Ok((!self.unnamed).then_some(self.name.len() as u64))
         }
     }
 
@@ -1769,6 +1834,29 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_frame_in_a_project_function_without_a_name_keeps_its_symbol_name() {
+        // The file's symbols name the functions; the project knows them
+        // and has no name for any: the frames keep the names they had,
+        // with their source, and nothing is left out.
+        let mut report = report(4, "from_symbols");
+        name(&mut report, Functions::unnamed());
+        let mut frames = 0;
+        for frame in report
+            .events
+            .iter()
+            .flat_map(|event| event.frames.iter())
+            .filter(|frame| frame.function.is_some())
+        {
+            let function = &report.functions[frame.function.expect("a function") as usize];
+            assert_eq!(function.name.as_deref(), Some("from_symbols"));
+            assert_ne!(function.source, NameSource::Project);
+            frames += 1;
+        }
+        assert_eq!(frames, 16);
+        assert_eq!(left_out(&report), 0);
     }
 
     #[test]

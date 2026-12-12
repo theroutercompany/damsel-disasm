@@ -89,3 +89,60 @@ fn the_length_of_a_name_is_in_bytes_and_agrees_with_the_name() {
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two sources hold a function at one address: the length is the one of
+/// the name `function_at` gives, the first source's, also when that
+/// source has no name and the next one has.
+#[test]
+fn two_sources_at_one_address_give_the_length_of_the_name_function_at_gives() {
+    let dir = std::env::temp_dir().join(format!("damsel-name-len-two-{}", std::process::id()));
+    let mut store = project(&dir);
+    let first = 1;
+    let second = store
+        .add_source(SourceRecord {
+            source_id: 0,
+            kind: AnalysisSourceKind::MachOImage,
+            label: Some("other".to_string()),
+            content_hash: Some("def".to_string()),
+            parent_source_id: None,
+            address_spaces: vec![AddressSpaceId::new(damsel_project::names::IMAGE_VMADDR)],
+        })
+        .unwrap();
+    assert!(second > first, "the second source has the higher id");
+    store.begin_batch().unwrap();
+    for (start, names) in [
+        (0x1300u64, [Some("ab"), Some("abcdef")]),
+        (0x1400, [None, Some("named-by-the-second")]),
+        (0x1500, [Some("named-by-the-first"), None]),
+    ] {
+        for (source, name) in [first, second].into_iter().zip(names) {
+            let object = format!("function:{start:#x}");
+            put(&mut store, source, &object, "seed", "function_starts");
+            if let Some(name) = name {
+                put(
+                    &mut store,
+                    source,
+                    &object,
+                    "seed",
+                    &format!("symbol_table|name={name}|size=0"),
+                );
+            }
+            let bound = format!("{start:#x}-{:#x}|stop=return", start + 0x80);
+            put(&mut store, source, &object, "function_bound", &bound);
+        }
+    }
+    store.commit_batch().unwrap();
+    let (index, _) = nav::open(&store).unwrap();
+    for address in [0x1300u64, 0x1400, 0x1500] {
+        let whole = index.function_at(address).unwrap().unwrap().name;
+        assert_eq!(
+            index.function_name_len(address).unwrap(),
+            whole.map(|name| name.len() as u64),
+            "{address:#x}"
+        );
+    }
+    assert_eq!(index.function_name_len(0x1300).unwrap(), Some(2));
+    drop(index);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

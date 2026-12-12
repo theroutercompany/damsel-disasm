@@ -10,15 +10,15 @@
 
 #![cfg(all(unix, target_os = "linux"))]
 
+mod support;
+
 use assert_cmd::Command;
 use serde_json::Value;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+use std::time::{Duration, SystemTime};
+use support::WorkDir;
 
 /// One test at a time: a process started by another test in between
 /// writing and running a file could keep it busy.
@@ -30,21 +30,8 @@ fn alone() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A new directory, by its real path, open to read for everyone (a
-/// project is taken only from a directory no one else can write).
-fn work_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "damsel-observe-pins-{name}-{}-{nanos}-{}",
-        std::process::id(),
-        DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create work dir");
-    set_mode(&dir, 0o755);
-    dir.canonicalize().expect("real path of the work dir")
+fn work_dir(name: &str) -> WorkDir {
+    support::work_dir("damsel-observe-pins", name)
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -66,7 +53,7 @@ fn strace_present() -> bool {
     });
     if !found {
         assert!(
-            std::env::var_os("CI").is_none(),
+            !support::in_ci(),
             "strace is not on PATH; CI installs strace for these tests"
         );
         eprintln!("skipped: strace is not on PATH");
@@ -148,7 +135,7 @@ fn a_program_whose_name_starts_with_a_dash_is_run() {
     }
     let work = work_dir("dash");
     std::os::unix::fs::symlink("/bin/true", work.join("-prog")).expect("link");
-    let mut path = vec![work.clone()];
+    let mut path = vec![work.to_path_buf()];
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").expect("PATH"),
     ));
@@ -261,7 +248,7 @@ fn with_json_the_output_of_the_program_does_not_mix_with_the_report() {
 /// A program with a project beside it, and a saved log with one stack
 /// line in it. The copy of a system program is a real ELF file.
 struct Subject {
-    dir: PathBuf,
+    dir: WorkDir,
     program: PathBuf,
 }
 

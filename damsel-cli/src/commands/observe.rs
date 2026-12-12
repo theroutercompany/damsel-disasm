@@ -1830,6 +1830,233 @@ mod tests {
         assert_eq!(notes, vec![names_left_out_note(1)]);
     }
 
+    /// A project of functions 0x100 bytes long, one after the other from
+    /// 0x1000, each with the name given (or none). `asked` counts the
+    /// questions it was asked; `fail` makes every one an error.
+    struct Table {
+        names: Vec<Option<String>>,
+        fail: bool,
+        asked: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl super::FunctionSource for Table {
+        fn start_of(&self, address: u64) -> Result<Option<u64>, String> {
+            self.asked.set(self.asked.get() + 1);
+            if self.fail {
+                return Err("the store cannot be read".to_string());
+            }
+            let index = address.checked_sub(0x1000).map(|offset| offset / 0x100);
+            Ok(index
+                .filter(|index| (*index as usize) < self.names.len())
+                .map(|index| 0x1000 + index * 0x100))
+        }
+
+        fn name_of(&self, start: u64) -> Result<Option<String>, String> {
+            Ok(self.names[((start - 0x1000) / 0x100) as usize].clone())
+        }
+
+        fn name_len_of(&self, start: u64) -> Result<Option<u64>, String> {
+            Ok(self.name_of(start)?.map(|name| name.len() as u64))
+        }
+    }
+
+    fn module(path: &str) -> damsel_observe::ModuleReport {
+        damsel_observe::ModuleReport {
+            path: path.to_string(),
+            start: 0x7000,
+            end: 0x8000,
+            mapped_bytes: 0x1000,
+            mappings: 1,
+            file: damsel_observe::FileState::Same,
+            opened_at: Some(path.to_string()),
+            image: true,
+            load_biases: vec![0x7000],
+            build_id: None,
+            symbols: 0,
+            detail: None,
+            project: None,
+        }
+    }
+
+    /// A thread waiting at static address `address` of `module`.
+    fn thread_in(tid: u32, module: &str, address: u64) -> damsel_observe::ThreadReport {
+        let mut thread = threads_at(1, 1, 0, None).remove(0);
+        thread.tid = tid;
+        let place = thread.place.as_mut().expect("a place");
+        place.module = Some(module.to_string());
+        place.static_address = Some(address);
+        thread
+    }
+
+    fn uses_project(path: &str) -> damsel_observe::ProjectUse {
+        damsel_observe::ProjectUse {
+            path: path.to_string(),
+            used: true,
+            identity: super::IDENTITY_UNVERIFIED,
+            detail: None,
+        }
+    }
+
+    /// What `name_modules` makes of `modules` and `threads` when every
+    /// module uses the one project `table` (opened `opened` times).
+    fn name_with_one_project(
+        modules: &mut [damsel_observe::ModuleReport],
+        threads: &mut [damsel_observe::ThreadReport],
+        table: Table,
+    ) -> (Vec<String>, usize) {
+        let mut notes = Vec::new();
+        let mut table = Some(table);
+        let mut opened = 0;
+        super::name_modules(
+            modules,
+            threads,
+            &mut notes,
+            |_| Some(uses_project("/p/app.damsel")),
+            |_| {
+                opened += 1;
+                Ok(super::OpenedProject::new(
+                    table.take().expect("the project is opened once"),
+                ))
+            },
+        );
+        (notes, opened)
+    }
+
+    fn table(names: &[Option<usize>], fail: bool) -> (Table, std::rc::Rc<std::cell::Cell<usize>>) {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let table = Table {
+            names: names
+                .iter()
+                .map(|bytes| bytes.map(|bytes| "n".repeat(bytes)))
+                .collect(),
+            fail,
+            asked: asked.clone(),
+        };
+        (table, asked)
+    }
+
+    #[test]
+    fn the_module_loop_opens_a_project_once_names_every_module_and_tells_what_was_left_out() {
+        // 65 threads at 65 addresses of one function with a name of
+        // 1 MiB, in two modules of one project: the project is opened
+        // once, the budget of 64 MiB is shared by both modules and
+        // starts with what the threads hold, and the one name left out
+        // is told once.
+        let mut modules = vec![module("/opt/a"), module("/opt/b")];
+        let mut threads: Vec<_> = (0..65)
+            .map(|tid| {
+                thread_in(
+                    tid,
+                    if tid < 30 { "/opt/a" } else { "/opt/b" },
+                    0x1000 + u64::from(tid),
+                )
+            })
+            .collect();
+        let (table, _) = table(&[Some(MIB)], false);
+        let (notes, opened) = name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(opened, 1);
+        assert_eq!(names_held(&threads), (64, 1, 64 * MIB as u64));
+        assert_eq!(notes, vec![damsel_observe::names_left_out_note(1)]);
+        assert!(
+            modules
+                .iter()
+                .all(|module| module.project.as_ref().is_some_and(|project| project.used))
+        );
+    }
+
+    #[test]
+    fn an_address_two_modules_name_is_asked_of_the_project_once() {
+        let mut modules = vec![module("/opt/a"), module("/opt/b")];
+        let mut threads = vec![
+            thread_in(1, "/opt/a", 0x1010),
+            thread_in(2, "/opt/b", 0x1010),
+        ];
+        let (table, asked) = table(&[Some(5)], false);
+        name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(names_held(&threads), (2, 0, 10));
+    }
+
+    #[test]
+    fn two_threads_in_a_function_the_project_has_no_name_for_are_not_left_out() {
+        let mut modules = vec![module("/opt/a")];
+        let mut threads = vec![
+            thread_in(1, "/opt/a", 0x1010),
+            thread_in(2, "/opt/a", 0x1020),
+        ];
+        let (table, _) = table(&[None], false);
+        let (notes, _) = name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(names_held(&threads), (0, 0, 0));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(
+            threads
+                .iter()
+                .all(|thread| function_of(thread).source == damsel_observe::NameSource::Project)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_of_a_project_is_not_asked_again_for_the_next_module() {
+        let mut modules = vec![module("/opt/a"), module("/opt/b"), module("/opt/c")];
+        let mut threads = vec![
+            thread_in(1, "/opt/a", 0x1010),
+            thread_in(2, "/opt/b", 0x1020),
+            thread_in(3, "/opt/c", 0x1030),
+        ];
+        let (table, asked) = table(&[Some(5)], true);
+        let (_, opened) = name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(opened, 1);
+        assert_eq!(asked.get(), 1, "times the failed project was asked");
+        for module in &modules {
+            let project = module.project.as_ref().expect("a project");
+            assert!(!project.used);
+            assert!(
+                project
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cannot be read")),
+                "{:?}",
+                project.detail
+            );
+        }
+    }
+
+    #[test]
+    fn the_names_kept_at_the_limit_do_not_depend_on_the_order_of_the_modules() {
+        // Two functions of 40 MiB: one of them fits in the budget.
+        let run = |order: [&str; 2]| {
+            let mut modules: Vec<_> = order.iter().map(|path| module(path)).collect();
+            let mut threads = vec![
+                thread_in(1, "/opt/a", 0x1010),
+                thread_in(2, "/opt/b", 0x1110),
+            ];
+            let (table, _) = table(&[Some(40 * MIB), Some(40 * MIB)], false);
+            name_with_one_project(&mut modules, &mut threads, table);
+            let held: Vec<bool> = threads
+                .iter()
+                .map(|thread| function_of(thread).name.is_some())
+                .collect();
+            held
+        };
+        assert_eq!(run(["/opt/a", "/opt/b"]), run(["/opt/b", "/opt/a"]));
+    }
+
+    #[test]
+    fn a_note_is_replaced_only_when_it_is_exactly_the_note_that_was_told() {
+        use damsel_observe::names_left_out_note;
+        let near = names_left_out_note(1).replace("1 function", "11 function");
+        let mut notes = vec![near.clone(), names_left_out_note(1)];
+        super::NameBudget::holding(damsel_observe::FUNCTION_NAME_BUDGET, 0, 1).finish_with(
+            &mut notes,
+            2,
+            names_left_out_note,
+        );
+        assert_eq!(notes, vec![near, names_left_out_note(2)]);
+        // The wording of the count of one.
+        assert!(names_left_out_note(1).contains("that thread shows"));
+        assert!(names_left_out_note(2).contains("those threads show"));
+    }
+
     #[test]
     fn the_text_says_when_a_name_was_left_out() {
         let mut threads = threads_at(2, 2, 1, Some("parse"));
