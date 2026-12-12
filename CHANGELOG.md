@@ -460,6 +460,12 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Mach-O: an image whose undefined symbols use the special two-level
+  library ordinals (`-undefined dynamic_lookup`, a bundle linked with
+  `-bundle_loader`, or ordinal 0) now loads. Its imports name the library
+  `flat-lookup`, `main-executable` or `self`, the same names the bind
+  streams use, instead of failing the load with `import table parse error`
+  (#535).
 - Undoing a rename of a C++ function, or renaming a function to a C++
   name, keeps the navigation index fresh with the readable name. Before,
   it left the index stale, and the web UI and single-function lookups
