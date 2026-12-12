@@ -36,6 +36,9 @@ Fixture inventory (checked in under `fixtures/bin`):
   `-undefined dynamic_lookup` (ordinal 0xfe); `dual-slot-plugin` is a
   bundle linked with `-bundle_loader` (ordinal 0xff for the host symbols,
   0xfe for `dyld_stub_binder`).
+- `dual-slot-flat`: the `dual-slot-lookup` source linked with
+  `-flat_namespace -undefined suppress`: a flat-namespace image (no
+  `MH_TWOLEVEL`), so its symbols carry no library ordinal.
 - `chained-many-libs`: arm64 executable with chained fixups linked against
   200 dylibs (`-undefined dynamic_lookup`), importing from libraries 1,
   130 and 200 and one symbol by flat lookup: the library ordinals of its

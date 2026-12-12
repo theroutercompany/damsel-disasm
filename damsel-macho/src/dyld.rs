@@ -1083,6 +1083,29 @@ fn read_u64(data: &[u8], offset: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chained_ordinal_8_thresholds_match_dyld() {
+        assert_eq!(chained_ordinal_8(0), 0);
+        assert_eq!(chained_ordinal_8(1), 1);
+        assert_eq!(chained_ordinal_8(0x80), 0x80);
+        assert_eq!(chained_ordinal_8(0xf0), 240);
+        assert_eq!(chained_ordinal_8(0xf1), -15);
+        assert_eq!(chained_ordinal_8(0xfd), -3);
+        assert_eq!(chained_ordinal_8(0xfe), -2);
+        assert_eq!(chained_ordinal_8(0xff), -1);
+    }
+
+    #[test]
+    fn chained_ordinal_16_thresholds_match_dyld() {
+        assert_eq!(chained_ordinal_16(0x100), 0x100);
+        assert_eq!(chained_ordinal_16(0x8000), 0x8000);
+        assert_eq!(chained_ordinal_16(0xfff0), 0xfff0);
+        assert_eq!(chained_ordinal_16(0xfff1), -15);
+        assert_eq!(chained_ordinal_16(0xfffd), -3);
+        assert_eq!(chained_ordinal_16(0xfffe), -2);
+        assert_eq!(chained_ordinal_16(0xffff), -1);
+    }
     use std::fs;
     use std::path::{Path, PathBuf};
 

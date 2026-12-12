@@ -95,3 +95,18 @@ fn bundle_loader_symbol_with_two_slots_loads_cleanly() {
             .any(|import| import.name == "_dual_host_var" && import.dylib == "main-executable")
     );
 }
+
+#[test]
+fn flat_namespace_symbol_with_two_slots_loads_cleanly() {
+    // No MH_TWOLEVEL: the symbols carry no library ordinal, so the indirect
+    // symbol lookup has no library to match and collapses the rows of one
+    // library. Before the change this image was rejected as ambiguous.
+    let image = load("dual-slot-flat");
+    assert_clean(&image, "dual-slot-flat", "_dual_fn", "flat-lookup");
+    assert!(
+        image
+            .imports()
+            .iter()
+            .any(|import| import.name == "_dual_var" && import.dylib == "flat-lookup")
+    );
+}

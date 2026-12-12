@@ -86,6 +86,7 @@ ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-samp
 958806d709a1b550b953885a30faa4185fee5c90d07fa2edf74c7075faf94c1e dual-slot-lookup
 021aaeec691319623c6a260fe5bddaf4d0f624c91eb1c70cda2e93e7bf662e20 dual-slot-plugin
 248ef0618ac40bb06916889c63c0e845b74d79fdbc10ee0bb8a6e73af2ea5bbe chained-many-libs
+65bbbdba21454f748cff40637e4bc0180391e5fe9dbe07900f88d15f6a961611 dual-slot-flat
 155b3a9a1e3eccce85fcd38a6405ef41446ed8e6a31cd57102b6c040a2d340c8 classic-many-libs
 EOF
 }
@@ -352,7 +353,8 @@ build_elf_fixtures() {
 # classic bind opcodes and with chained fixups) and bundle-loader-plugin
 # (`-bundle -bundle_loader`, ordinal 0xff, chained fixups), plus
 # dual-slot-lookup and dual-slot-plugin (classic binds; one symbol is both
-# called and stored in data, so it has two bind slots), chained-many-libs
+# called and stored in data, so it has two bind slots; dual-slot-flat is the
+# same source linked `-flat_namespace`), chained-many-libs
 # (200 libraries, chained fixups) and classic-many-libs (254 libraries,
 # classic binds). No SDK is
 # needed: the sources name no library. Like the ELF fixtures they are
@@ -400,6 +402,7 @@ build_lld_macho_fixtures() {
     && lm_link -bundle -bundle_loader "$lm_tmp/host" -fixup_chains -o "$lm_tmp/bundle-loader-plugin" "$lm_tmp/plugin.o" \
     && "$lm_clang" --target="$lm_triple" -c dual-slot-lookup.c -o "$lm_tmp/ds.o" \
     && lm_link -undefined dynamic_lookup -no_fixup_chains -e _main -o "$lm_tmp/dual-slot-lookup" "$lm_tmp/ds.o" \
+    && lm_link -flat_namespace -undefined suppress -no_fixup_chains -e _main -o "$lm_tmp/dual-slot-flat" "$lm_tmp/ds.o" \
     && "$lm_clang" --target="$lm_triple" -c dual-slot-host.c -o "$lm_tmp/dsh.o" \
     && lm_link -undefined dynamic_lookup -export_dynamic -no_fixup_chains -e _main -o "$lm_tmp/dual-slot-host" "$lm_tmp/dsh.o" \
     && "$lm_clang" --target="$lm_triple" -c dual-slot-plugin.c -o "$lm_tmp/dsp.o" \
@@ -418,7 +421,7 @@ build_lld_macho_fixtures() {
     return 0
   fi
   lm_status=0
-  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin chained-many-libs classic-many-libs; do
+  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin dual-slot-flat chained-many-libs classic-many-libs; do
     mv "$lm_tmp/$lm_name" "$BIN/$lm_name"
     expected_hash="$(print_manifest | awk -v n="$lm_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$lm_name")"
