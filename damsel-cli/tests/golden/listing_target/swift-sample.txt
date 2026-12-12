@@ -15,13 +15,13 @@ strings: 1
 $ --format json strings <project> 
 status: 0
 --- stdout
-{"command":"strings","count":1,"strings":[{"address":"0x100000bac","bytes":6,"class":null,"encoding":"utf8","value":"swift-"}],"truncated":false,"values_available":true}
+{"command":"strings","count":1,"strings":[{"address":"0x100000bac","byte_len":6,"bytes":6,"class":null,"encoding":"utf8","value":"swift-"}],"truncated":false,"values_available":true}
 --- stderr
 ===
 $ --format json strings <project> --limit 5
 status: 0
 --- stdout
-{"command":"strings","count":1,"strings":[{"address":"0x100000bac","bytes":6,"class":null,"encoding":"utf8","value":"swift-"}],"truncated":false,"values_available":true}
+{"command":"strings","count":1,"strings":[{"address":"0x100000bac","byte_len":6,"bytes":6,"class":null,"encoding":"utf8","value":"swift-"}],"truncated":false,"values_available":true}
 --- stderr
 ===
 $ strings <project> --name a

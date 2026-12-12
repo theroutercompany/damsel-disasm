@@ -605,6 +605,34 @@ fn is_image(opened: &Option<OpenedValues>) -> bool {
     )
 }
 
+/// Whether a string fact's encoding is UTF-16 little-endian, whose
+/// recorded length counts 16-bit units.
+pub(crate) fn is_utf16le(encoding: &str) -> bool {
+    encoding == "utf16le"
+}
+
+/// The length of a string fact in bytes: its recorded length is in bytes
+/// for `utf8` and in 16-bit units for `utf16le`.
+pub(crate) fn string_byte_len(encoding: &str, len: u64) -> u64 {
+    if is_utf16le(encoding) {
+        len.saturating_mul(2)
+    } else {
+        len
+    }
+}
+
+/// UTF-16LE text from `bytes`, a trailing odd byte ignored and unpaired
+/// surrogates shown as U+FFFD.
+pub(crate) fn utf16le_text(bytes: &[u8]) -> String {
+    char::decode_utf16(
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+    )
+    .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect()
+}
+
 /// The string values of a project's target, for the listings that print or
 /// search them. The target is opened when the first value is asked for and
 /// not before, so a listing that needs no value never reads it.
@@ -634,6 +662,28 @@ impl StringValues {
             OpenedValues::MachO(reader) => reader.read_c_string(address, len),
             OpenedValues::Image(image) => image.read_c_string_at_address(address, len),
         }
+    }
+
+    /// The text of a string fact: `len` is its recorded length, in bytes
+    /// for `utf8` and in 16-bit units for `utf16le`, and `encoding` is the
+    /// fact's own. A UTF-16 string is read from `len` units at `address`
+    /// (an ELF target has none), with unpaired surrogates shown as
+    /// U+FFFD and the same filter as for utf8 text (no control characters,
+    /// not blank); any other encoding is read as [`Self::value`] does.
+    pub(crate) fn text(&self, address: u64, encoding: &str, len: usize) -> Option<String> {
+        if !is_utf16le(encoding) {
+            return self.value(address, len);
+        }
+        let wanted = len.checked_mul(2).filter(|wanted| *wanted > 0)?;
+        let bytes = match self.opened().as_ref()? {
+            OpenedValues::Elf(_) => return None,
+            OpenedValues::MachO(reader) => reader.read_bytes(address, wanted)?,
+            OpenedValues::Image(image) => image
+                .bytes_for_virtual_range(address, wanted)
+                .map(|(_, data)| data.to_vec())?,
+        };
+        let text = utf16le_text(&bytes);
+        damsel_core::is_reader_string(&text).then_some(text)
     }
 
     /// Whether the target gave a Mach-O or shared-cache image, or `None`

@@ -25,13 +25,13 @@ strings: 7
 $ --format json strings <project> 
 status: 0
 --- stdout
-{"command":"strings","count":7,"strings":[{"address":"0xf8","bytes":21,"class":null,"encoding":"utf8","value":null},{"address":"0x16f","bytes":13,"class":null,"encoding":"utf8","value":null},{"address":"0x17d","bytes":6,"class":null,"encoding":"utf8","value":null},{"address":"0x184","bytes":12,"class":null,"encoding":"utf8","value":null},{"address":"0x191","bytes":9,"class":null,"encoding":"utf8","value":null},{"address":"0x19b","bytes":11,"class":null,"encoding":"utf8","value":null},{"address":"0x1a7","bytes":8,"class":null,"encoding":"utf8","value":null}],"truncated":false,"values_available":true}
+{"command":"strings","count":7,"strings":[{"address":"0xf8","byte_len":21,"bytes":21,"class":null,"encoding":"utf8","value":null},{"address":"0x16f","byte_len":13,"bytes":13,"class":null,"encoding":"utf8","value":null},{"address":"0x17d","byte_len":6,"bytes":6,"class":null,"encoding":"utf8","value":null},{"address":"0x184","byte_len":12,"bytes":12,"class":null,"encoding":"utf8","value":null},{"address":"0x191","byte_len":9,"bytes":9,"class":null,"encoding":"utf8","value":null},{"address":"0x19b","byte_len":11,"bytes":11,"class":null,"encoding":"utf8","value":null},{"address":"0x1a7","byte_len":8,"bytes":8,"class":null,"encoding":"utf8","value":null}],"truncated":false,"values_available":true}
 --- stderr
 ===
 $ --format json strings <project> --limit 5
 status: 0
 --- stdout
-{"command":"strings","count":7,"strings":[{"address":"0xf8","bytes":21,"class":null,"encoding":"utf8","value":null},{"address":"0x16f","bytes":13,"class":null,"encoding":"utf8","value":null},{"address":"0x17d","bytes":6,"class":null,"encoding":"utf8","value":null},{"address":"0x184","bytes":12,"class":null,"encoding":"utf8","value":null},{"address":"0x191","bytes":9,"class":null,"encoding":"utf8","value":null}],"truncated":true,"values_available":true}
+{"command":"strings","count":7,"strings":[{"address":"0xf8","byte_len":21,"bytes":21,"class":null,"encoding":"utf8","value":null},{"address":"0x16f","byte_len":13,"bytes":13,"class":null,"encoding":"utf8","value":null},{"address":"0x17d","byte_len":6,"bytes":6,"class":null,"encoding":"utf8","value":null},{"address":"0x184","byte_len":12,"bytes":12,"class":null,"encoding":"utf8","value":null},{"address":"0x191","byte_len":9,"bytes":9,"class":null,"encoding":"utf8","value":null}],"truncated":true,"values_available":true}
 --- stderr
 ===
 $ strings <project> --name a

@@ -1,6 +1,6 @@
 use super::common::{
-    AnalysisProjectMetaShim, CliRunError, analyzer_version, load_image, map_store_error,
-    project_json, resolve_project_dir,
+    AnalysisProjectMetaShim, CliRunError, analyzer_version, is_utf16le, load_image,
+    map_store_error, project_json, resolve_project_dir, utf16le_text,
 };
 use crate::output;
 use clap::Args;
@@ -465,7 +465,7 @@ fn strings_per_function(
     };
 
     // String addresses (object key) → length.
-    let mut string_addrs: std::collections::BTreeMap<u64, usize> = Default::default();
+    let mut string_addrs: std::collections::BTreeMap<u64, (bool, usize)> = Default::default();
     // Xref: instruction address → data target address.
     let mut data_xrefs: Vec<(u64, u64)> = Vec::new();
     // Function bounds: address → (start, end).
@@ -477,13 +477,10 @@ fn strings_per_function(
             "string" => {
                 if let Some(key) = &key {
                     if let Ok(addr) = u64::from_str_radix(key.trim_start_matches("0x"), 16) {
-                        let len = fact
-                            .payload
-                            .split("len=")
-                            .nth(1)
-                            .and_then(|l| l.parse::<usize>().ok())
-                            .unwrap_or(0);
-                        string_addrs.insert(addr, len);
+                        let (encoding, len) =
+                            fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+                        let len = len.parse::<usize>().unwrap_or(0);
+                        string_addrs.insert(addr, (is_utf16le(encoding), len));
                     }
                 }
             }
@@ -529,7 +526,7 @@ fn strings_per_function(
     let mut result: std::collections::BTreeMap<u64, Vec<String>> = Default::default();
     for (src_addr, dst_addr) in &data_xrefs {
         // Is the target a string?
-        let Some(&len) = string_addrs.get(dst_addr) else {
+        let Some(&(utf16, len)) = string_addrs.get(dst_addr) else {
             continue;
         };
         if len == 0 || len > 256 {
@@ -543,8 +540,14 @@ fn strings_per_function(
             continue;
         };
         // Read the string text from the image.
-        if let Some(bytes) = image.read_at_vaddr(*dst_addr, len) {
-            let text = String::from_utf8_lossy(bytes);
+        // A UTF-16 string's length counts 16-bit units.
+        let wanted = if utf16 { len * 2 } else { len };
+        if let Some(bytes) = image.read_at_vaddr(*dst_addr, wanted) {
+            let text = if utf16 {
+                utf16le_text(bytes)
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            };
             let text = text.trim_end_matches('\0').to_string();
             if text.len() >= 4 && text.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
                 result.entry(*fn_addr).or_default().push(text);
