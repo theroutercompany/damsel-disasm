@@ -10,8 +10,10 @@ const section = (name, extra = {}) => ({
   name,
   segment: "__TEXT",
   address: "0x100000000",
-  size: 0x1000,
-  fileSize: 0x1000,
+  size: "0x1000",
+  fileSize: "0x1000",
+  fileBacked: "file",
+  note: null,
   read: true,
   write: false,
   execute: true,
@@ -29,27 +31,79 @@ test("sections_request_names_the_image_route", async () => {
 
 test("sections_answer_is_checked_and_kept_as_the_server_sent_it", async () => {
   const { sectionsAnswer } = await loadApp();
-  const file = { size: 100, entropy: 4.2, sampled: false };
+  const file = { size: "0x64", entropy: 4.2, sampled: false };
 
   const answer = sectionsAnswer({ sections: [section("__text")], file });
   assert.equal(answer.sections.length, 1);
   assert.equal(answer.sections[0].name, "__text");
-  assert.deepEqual(answer.file, file);
+  assert.deepEqual(answer.file, { size: 100n, entropy: 4.2, sampled: false });
+  assert.equal(answer.sections[0].size, 0x1000n);
+  assert.equal(answer.sections[0].fileBacked, "file");
+  assert.equal(answer.skipped, 0);
 
-  for (const bad of [
-    null,
-    "x",
-    {},
-    { sections: {} },
-    { sections: [null], file },
-    { sections: [section("a", { address: 4096 })], file },
-    { sections: [section("a", { size: "4096" })], file },
-    { sections: [section("", {})], file },
-  ]) {
+  // What is not an answer at all.
+  for (const bad of [null, "x", {}, { sections: {} }]) {
     assert.equal(sectionsAnswer(bad), null, JSON.stringify(bad));
+  }
+  // A bad row is skipped and counted; the others are kept.
+  for (const badRow of [
+    null,
+    section("a", { address: 4096 }),
+    section("a", { size: "4096" }),
+    section("a", { size: 4096 }),
+    section("a", { size: "0x" }),
+    section("a", { size: "0x10000000000000000" }),
+    section("a", { fileSize: -1 }),
+    section("", {}),
+  ]) {
+    const kept = sectionsAnswer({ sections: [section("one"), badRow, section("two")], file });
+    assert.deepEqual(
+      kept.sections.map((entry) => entry.name),
+      ["one", "two"],
+      JSON.stringify(badRow),
+    );
+    assert.equal(kept.skipped, 1);
   }
   // The whole-file figures may be absent.
   assert.equal(sectionsAnswer({ sections: [section("a")] })?.file, null);
+});
+
+test("a_size_past_two_to_the_53_is_kept_exactly_and_does_not_blank_the_panel", async () => {
+  const { sectionsAnswer, sectionSizeText, sectionRangeText } = await loadApp();
+
+  const huge = "0x1000000000000001";
+  const answer = sectionsAnswer({
+    sections: [section("big", { size: huge, fileSize: "0x0", fileBacked: "unreadable" }), section("ok")],
+    file: { size: huge, entropy: null, sampled: false },
+  });
+  assert.equal(answer.sections.length, 2);
+  assert.equal(answer.sections[0].size, 0x1000000000000001n);
+  assert.equal(answer.file.size, 0x1000000000000001n);
+  assert.equal(sectionSizeText(0x1000000000000001n), "1.0 EiB");
+  assert.equal(sectionRangeText("0x1000", 0x1000000000000001n), "0x1000–0x1000000000001001");
+});
+
+test("a_section_says_how_its_bytes_are_backed", async () => {
+  const { sectionsAnswer, sectionBackingText } = await loadApp();
+
+  const answer = sectionsAnswer({
+    sections: [
+      section("a"),
+      section("b", { fileBacked: "zero-fill", fileSize: "0x0", entropy: null }),
+      section("c", { fileBacked: "unreadable", fileSize: "0x0", entropy: null }),
+      section("d", { fileBacked: "something new" }),
+      section("e", { note: "read-only after relocation" }),
+    ],
+  });
+  assert.deepEqual(
+    answer.sections.map((entry) => entry.fileBacked),
+    ["file", "zero-fill", "unreadable", "file", "file"],
+  );
+  assert.equal(answer.sections[4].note, "read-only after relocation");
+  assert.equal(sectionBackingText(answer.sections[0]), "4.0 KiB in file");
+  assert.equal(sectionBackingText(answer.sections[1]), "zero-fill, no file bytes");
+  assert.equal(sectionBackingText(answer.sections[2]), "bytes not readable from the file");
+  assert.notEqual(sectionBackingText(answer.sections[1]), sectionBackingText(answer.sections[2]));
 });
 
 test("section_flags_read_rwx_with_a_dash_for_each_missing_one", async () => {
@@ -93,12 +147,12 @@ test("entropy_text_is_a_number_or_a_dash_and_a_sample_says_so", async () => {
 test("section_range_and_size_texts", async () => {
   const { sectionRangeText, sectionSizeText } = await loadApp();
 
-  assert.equal(sectionRangeText("0x1000", 0x20), "0x1000–0x1020");
-  assert.equal(sectionRangeText("0x1000", 0), "0x1000");
-  assert.equal(sectionSizeText(0), "0");
-  assert.equal(sectionSizeText(512), "512 B");
-  assert.equal(sectionSizeText(0x1800), "6.0 KiB");
-  assert.equal(sectionSizeText(3 * 1024 * 1024), "3.0 MiB");
+  assert.equal(sectionRangeText("0x1000", 0x20n), "0x1000–0x1020");
+  assert.equal(sectionRangeText("0x1000", 0n), "0x1000");
+  assert.equal(sectionSizeText(0n), "0");
+  assert.equal(sectionSizeText(512n), "512 B");
+  assert.equal(sectionSizeText(0x1800n), "6.0 KiB");
+  assert.equal(sectionSizeText(3n * 1024n * 1024n), "3.0 MiB");
 });
 
 test("sections_status_text_counts_sections_and_packed_ones", async () => {
@@ -108,8 +162,16 @@ test("sections_status_text_counts_sections_and_packed_ones", async () => {
   assert.equal(sectionsStatusText({ sections: [], file: null }), "The image has no sections.");
   const two = { sections: [section("a"), section("b", { entropy: 7.9 })], file: null };
   assert.equal(sectionsStatusText(two), "2 sections · 1 likely compressed or encrypted");
-  const one = { sections: [section("a")], file: { size: 10, entropy: 2, sampled: false } };
+  const one = { sections: [section("a")], file: { size: 10n, entropy: 2, sampled: false } };
   assert.equal(sectionsStatusText(one), "1 section · file 2.00 bits per byte");
+});
+
+test("skipped_rows_are_counted_in_the_status_line", async () => {
+  const { sectionsStatusText } = await loadApp();
+
+  const answer = { sections: [section("a")], file: null, skipped: 2 };
+  assert.equal(sectionsStatusText(answer), "1 section · 2 rows not shown");
+  assert.equal(sectionsStatusText({ sections: [], file: null, skipped: 1 }), "No section could be shown · 1 row not shown");
 });
 
 test("sections_command_is_on_e_and_needs_an_image", async () => {
