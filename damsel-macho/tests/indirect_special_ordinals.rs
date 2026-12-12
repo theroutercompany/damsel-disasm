@@ -115,8 +115,10 @@ fn flat_namespace_symbol_with_two_slots_loads_cleanly() {
 /// classic binds into a symbol of the image itself (ordinal 0), in both
 /// places that hold it: the high byte of `n_desc` of the undefined symbols
 /// (0xfe to 0) and the special-ordinal bind opcode of the bind and lazy
-/// bind streams (`BIND_OPCODE_SET_DYLIB_SPECIAL_IMM` -2 to 0). The offsets
-/// of the slots are multiples of 8, so no ULEB byte can be taken for 0x3e.
+/// bind streams (`BIND_OPCODE_SET_DYLIB_SPECIAL_IMM` -2 to 0). The scan
+/// rewrites every byte 0x3e it finds in the streams, and it is only safe
+/// for the fixture it is used on, `dual-slot-lookup`, where the test
+/// asserts the result; it does not parse the opcodes.
 /// Returns the number of patched symbols and opcodes.
 fn make_lookups_self(image: &mut [u8]) -> (usize, usize) {
     fn u32_at(image: &[u8], at: usize) -> usize {

@@ -113,7 +113,11 @@ fn load_from_source(
         &goblin_mach.segments,
         if goblin_mach.is_64 { 8 } else { 4 },
     );
-    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut diagnostics)?;
+    // The dyld tables are named after the import table in the diagnostics,
+    // so theirs are kept apart until the imports are read.
+    let mut dyld_diagnostics = Vec::new();
+    let mut dyld =
+        collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut dyld_diagnostics)?;
     // The bind rows and the chained imports both say whether a symbol is
     // looked up dynamically; the ambiguous ordinal 0xfe is decided by them.
     let flat_lookup_names = flat_lookup_only_names(&binds, &dyld);
@@ -124,6 +128,7 @@ fn load_from_source(
         &flat_lookup_names,
         &mut diagnostics,
     )?;
+    diagnostics.append(&mut dyld_diagnostics);
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
     // The indirect symbol table and the stub helpers add to the metadata a
@@ -138,6 +143,7 @@ fn load_from_source(
         &goblin_mach,
         &binds,
         &imports,
+        &flat_lookup_names,
         &mut dyld.metadata,
         &mut diagnostics,
     ) {
@@ -1012,6 +1018,7 @@ fn augment_dysymtab_bindings_and_stubs(
     macho: &goblin::mach::MachO<'_>,
     binds: &[BindRecord<'_>],
     imports: &[Import],
+    flat_lookup_names: &HashSet<String>,
     dyld: &mut DyldMetadata,
     diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<()> {
@@ -1060,7 +1067,7 @@ fn augment_dysymtab_bindings_and_stubs(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
+    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho, flat_lookup_names);
 
     let mut pointer_slots_by_symbol_index = BTreeMap::<u32, Vec<PointerSlotMetadata>>::new();
     for section in macho_file.sections() {
@@ -1755,7 +1762,7 @@ mod tests {
         let mut bytes = std::fs::read(path).expect("read fixture");
         let metadata_dylibs = |bytes: &[u8]| {
             let macho = goblin::mach::MachO::parse(bytes, 0).expect("parse");
-            super::build_indirect_symbol_metadata(&macho)
+            super::build_indirect_symbol_metadata(&macho, &Default::default())
                 .into_values()
                 .map(|entry| (entry.ordinal, entry.dylib))
                 .collect::<Vec<_>>()
@@ -2000,8 +2007,11 @@ mod tests {
     }
 }
 
+/// `flat_lookup_names` are the exact names that stand for dynamic lookup and
+/// not for the 254th library when the ordinal is the ambiguous 0xfe.
 fn build_indirect_symbol_metadata(
     macho: &goblin::mach::MachO<'_>,
+    flat_lookup_names: &HashSet<String>,
 ) -> BTreeMap<usize, IndirectSymbolMetadata> {
     let mut result = BTreeMap::new();
     let twolevel = macho.header.flags & object::macho::MH_TWOLEVEL.0 != 0;
@@ -2044,7 +2054,14 @@ fn build_indirect_symbol_metadata(
         // A flat-namespace image carries no library ordinal in n_desc; the
         // symbol table reader (`dysymtab_symbols`) agrees.
         let dylib = if twolevel {
-            resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal)
+            if ordinal == crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL as u32
+                && flat_lookup_names.contains(name)
+            {
+                // The exact name decides, as it does for the import rows.
+                Some(FLAT_LOOKUP_DYLIB.to_string())
+            } else {
+                resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal)
+            }
         } else {
             None
         };
