@@ -14,7 +14,7 @@ use damsel_core::{
 };
 use object::macho::DyldCacheHeader;
 use object::read::macho::{DyldCache, MachHeader, MachOFile64};
-use object::read::{Export, Object, ObjectSegment, ObjectSymbol};
+use object::read::{Object, ObjectSegment, ObjectSymbol};
 use object::{Architecture as ObjectArchitecture, Endianness as ObjectEndianness, FileKind};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -579,17 +579,16 @@ impl SharedCacheSession {
             let object_file = dyld_image.parse_object().map_err(|error: object::Error| {
                 MachoError::MalformedSharedCache(error.to_string())
             })?;
-            let mut candidates = object_file
-                .exports()
-                .map_err(|error: object::Error| {
-                    MachoError::MalformedSharedCache(error.to_string())
-                })?
+            let mut candidates = crate::dysymtab_symbols::exports_of_file(&object_file)
+                .map_err(MachoError::MalformedSharedCache)?
                 .into_iter()
-                .map(|export: Export<'_>| RealSymbolCandidate {
-                    name: String::from_utf8_lossy(export.name()).into_owned(),
-                    cache_vmaddr: export.address(),
-                    source: CacheSymbolSource::Export,
-                })
+                .map(
+                    |export: crate::dysymtab_symbols::SymbolExport<'_>| RealSymbolCandidate {
+                        name: String::from_utf8_lossy(export.name()).into_owned(),
+                        cache_vmaddr: export.address(),
+                        source: CacheSymbolSource::Export,
+                    },
+                )
                 .collect::<Vec<_>>();
             if self.cache.header().has_local_symbols || include_nearest_candidates {
                 for symbol in object_file.symbols() {
@@ -800,9 +799,9 @@ impl SharedCacheSession {
                 let mut dependency_counts = BTreeMap::<String, usize>::new();
                 let mut seen_edges = BTreeMap::<String, ()>::new();
 
-                for import in object_file.imports().map_err(|error: object::Error| {
-                    MachoError::MalformedSharedCache(error.to_string())
-                })? {
+                for import in crate::dysymtab_symbols::imports_of_file(&object_file)
+                    .map_err(MachoError::MalformedSharedCache)?
+                {
                     let dylib_name = String::from_utf8_lossy(import.library()).into_owned();
                     let symbol_name = String::from_utf8_lossy(import.name()).into_owned();
                     *dependency_counts.entry(dylib_name.clone()).or_insert(0) += 1;
@@ -911,9 +910,9 @@ impl SharedCacheSession {
                 MachoError::MalformedSharedCache(error.to_string())
             })?;
             let mut dependency_counts = BTreeMap::<String, usize>::new();
-            for import in object_file.imports().map_err(|error: object::Error| {
-                MachoError::MalformedSharedCache(error.to_string())
-            })? {
+            for import in crate::dysymtab_symbols::imports_of_file(&object_file)
+                .map_err(MachoError::MalformedSharedCache)?
+            {
                 let dylib_name = String::from_utf8_lossy(import.library()).into_owned();
                 *dependency_counts.entry(dylib_name).or_insert(0) += 1;
             }
@@ -962,9 +961,9 @@ impl SharedCacheSession {
                 let object_file = dyld_image.parse_object().map_err(|error: object::Error| {
                     MachoError::MalformedSharedCache(error.to_string())
                 })?;
-                for export in object_file.exports().map_err(|error: object::Error| {
-                    MachoError::MalformedSharedCache(error.to_string())
-                })? {
+                for export in crate::dysymtab_symbols::exports_of_file(&object_file)
+                    .map_err(MachoError::MalformedSharedCache)?
+                {
                     if String::from_utf8_lossy(export.name()).as_ref() != symbol_name {
                         continue;
                     }

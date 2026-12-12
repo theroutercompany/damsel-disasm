@@ -20,7 +20,7 @@ struct ControlPane: View {
                 .padding(18)
             }
             if store.project != nil {
-                // The functions or the strings of the open project
+                // The functions, the strings or the name search of the open project
                 // (MAC-F27). The controls above keep their own scrolling.
                 Divider()
                 ProjectNavigatorPane(store: store)

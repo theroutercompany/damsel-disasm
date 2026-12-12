@@ -710,6 +710,7 @@ final class DamselWorkbenchApplication: NSObject, NSApplicationDelegate, NSMenuD
         menu.addItem(commandMenuItem(.followSelection, action: #selector(toggleFollowSelection(_:))))
         menu.addItem(.separator())
         menu.addItem(commandMenuItem(.showStrings, action: #selector(showStrings(_:))))
+        menu.addItem(commandMenuItem(.searchNames, action: #selector(searchNames(_:))))
         return menu
     }
 
@@ -969,6 +970,19 @@ extension DamselWorkbenchApplication {
             return
         }
         Task { await store.showReferencesToSelectedString() }
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension DamselWorkbenchApplication {
+    @objc private func searchNames(_ sender: Any?) {
+        guard store.commandAvailability(for: .searchNames).isEnabled else {
+            NSSound.beep()
+            return
+        }
+        openMainWindow()
+        Task { await store.showSearch() }
     }
 }
 
