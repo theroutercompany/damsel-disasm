@@ -401,7 +401,11 @@ final class FunctionSummaryTests: XCTestCase {
         // The other project is asked for its own function.
         await store.openProject(URL(fileURLWithPath: otherSummaryProjectPath))
         XCTAssertEqual(store.project?.id, otherSummaryProjectPath)
-        await store.functionSummarySyncTask?.value
+        // A sync started during the open may already be asking; a later
+        // one then finds the request on its way and returns at once. So
+        // wait for the answer, not for the last sync.
+        let answered = await summaryWaitUntil { store.functionSummary.load == .loaded }
+        XCTAssertTrue(answered)
         XCTAssertEqual(store.functionSummary.summary?.name, "from_other_project")
         await client.release()
         await first.value
