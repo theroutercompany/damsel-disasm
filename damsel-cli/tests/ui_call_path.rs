@@ -1014,3 +1014,56 @@ fn other_routes_answer_while_the_index_is_being_built() {
     let answer = server.call_path_ok(&image, &query);
     assert_eq!(answer["found"], true);
 }
+
+// --- A Mach-O dylib or bundle: its exports are entry points.
+
+#[test]
+fn the_export_of_a_bundle_is_an_entry_point_at_its_real_address() {
+    let server = UiServer::spawn();
+    // `_plugin_entry` is at 0x348 (the export trie, the exports route);
+    // the dyld listing shifts it by the image base it guesses.
+    let image = server.open("bundle-loader-plugin");
+    let target = server.call_path_ok(&image, "?from=entry&to=0x348");
+    assert_eq!(target["target_is"], "export");
+    assert_eq!(target["found"], false);
+    assert_eq!(target["complete"], true);
+    // From the export to the stub it calls: _plugin_entry -> _host_symbol.
+    let forward = server.call_path_ok(&image, "?from=entry&to=0x360");
+    assert_eq!(paths(&forward).len(), 1, "{forward}");
+    let path = &paths(&forward)[0];
+    assert_eq!(path["origin"], "export");
+    assert_eq!(
+        steps(path),
+        [
+            hop("_plugin_entry", Some("0x350")),
+            hop("_host_symbol", None)
+        ]
+    );
+    let reverse = server.call_path_ok(&image, "?to=0x360&reverse=1");
+    assert_eq!(paths(&reverse).len(), 1, "{reverse}");
+    assert_eq!(paths(&reverse)[0]["origin"], "export");
+    assert_eq!(paths(&reverse)[0]["steps"][0]["address"], "0x348");
+}
+
+#[test]
+fn an_executable_macho_still_has_no_export_entry_points() {
+    let server = UiServer::spawn();
+    let image = server.open("arm64-symbolized");
+    // _exported_sum (0x1000004a0) is exported, but the image has an entry.
+    let answer = server.call_path_ok(&image, "?from=entry&to=0x1000004a0");
+    assert_eq!(answer["target_is"], Value::Null);
+}
+
+// --- Functions of a stripped image start where the unwind table says.
+
+#[test]
+fn a_stripped_elf_has_the_functions_its_unwind_table_lists() {
+    let server = UiServer::spawn();
+    let image = server.open("elf-x86_64-dynamic-stripped");
+    // main (0x118a, no symbol, no caller) calls the function at 0x1169,
+    // which calls sqrt@plt (0x1070): the nearest origin is main.
+    let answer = server.call_path_ok(&image, "?to=0x1070&reverse=1");
+    let path = &paths(&answer)[0];
+    assert_eq!(path["steps"][0]["address"], "0x118a", "{answer}");
+    assert_eq!(path["length"], 2);
+}

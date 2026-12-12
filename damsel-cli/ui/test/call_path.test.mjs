@@ -289,3 +289,84 @@ test("the_hint_says_a_linear_sweep_may_read_data_in_code_as_calls", async () => 
   const hint = page.match(/id="call-path-hint">([^]*?)<\/p>/)?.[1] ?? "";
   assert.match(hint, /data in code|data inside code|data in the code/i);
 });
+
+// --- Second round: a server that does not progress, long paths, wording.
+
+test("call_path_round_gives_up_on_a_server_whose_progress_is_not_real", async () => {
+  const { callPathRound, callPathAnswer } = await loadApp();
+  assert.equal(typeof callPathRound, "function", "the page weighs each answer");
+  const at = (done, total = 100) => callPathAnswer(building({}, { done, total }));
+  const run = (dones, total) => {
+    let tally;
+    const verdicts = [];
+    for (const done of dones) {
+      tally = callPathRound(tally, at(done, total));
+      verdicts.push(tally.stop);
+    }
+    return verdicts;
+  };
+  // A real climb goes on.
+  assert.deepEqual(run([10, 20, 30, 40], 100), [null, null, null, null]);
+  // `done` that rises past `total` is no progress: three of them stop it.
+  assert.deepEqual(run([90, 101, 102, 103, 104], 100), [null, null, null, "stalled", "stalled"]);
+  // `done` that alternates never beats its highest: it stalls too.
+  assert.deepEqual(run([50, 10, 50, 10, 50, 10], 100), [null, null, null, "stalled", "stalled", "stalled"]);
+  assert.deepEqual(run([40, 50, 40, 60, 40, 70, 40], 100).slice(0, 6), [null, null, null, null, null, null]);
+});
+
+test("call_path_round_caps_the_asks_even_when_each_answer_moves", async () => {
+  const { callPathRound, callPathAnswer, callPathContinues } = await loadApp();
+  assert.equal(typeof callPathRound, "function");
+  let tally;
+  let verdict = null;
+  let asked = 0;
+  while (verdict === null && asked < 1000) {
+    asked += 1;
+    tally = callPathRound(tally, callPathAnswer(building({}, { done: asked, total: 1000000 })));
+    verdict = tally.stop;
+  }
+  assert.equal(verdict, "rounds");
+  assert.equal(asked, 200);
+  const now = { ticket: 4, current: 4, image: "7", shown: "7", stalls: 0 };
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 199 }), true);
+  assert.equal(callPathContinues(callPathAnswer(building()), { ...now, rounds: 200 }), false);
+});
+
+test("a_path_longer_than_the_cap_is_drawn_with_an_elision", async () => {
+  const { callPathVisibleSteps } = await loadApp();
+  assert.equal(typeof callPathVisibleSteps, "function");
+  const steps = (count) => Array.from({ length: count }, (_, at) => step(`0x${at + 1}`, "f", `0x${at + 1}`));
+  const few = callPathVisibleSteps(steps(200));
+  assert.equal(few.hidden, 0);
+  assert.equal(few.head.length + few.tail.length, 200);
+  const many = callPathVisibleSteps(steps(1000));
+  assert.equal(many.head.length + many.tail.length, 200);
+  assert.equal(many.hidden, 800);
+  // Both ends stay: the origin and the target.
+  assert.equal(many.head[0].address, "0x1");
+  assert.equal(many.tail.at(-1).address, "0x3e8");
+  assert.equal(callPathVisibleSteps(steps(3)).hidden, 0);
+  const { callPathElisionText } = await loadApp();
+  assert.equal(callPathElisionText(800), "… 800 more calls");
+  assert.equal(callPathElisionText(1), "… 1 more call");
+});
+
+test("the_index_budget_does_not_promise_shorter_paths_when_the_shortest_has_no_calls", async () => {
+  const { callPathAnswer, callPathStatusText } = await loadApp();
+  const none = path([step("0x1", "a", null)]);
+  const one = path([step("0x1", "a", "0x5"), step("0x2", "b", null)]);
+  const cut = { complete: false, stopped: "index_budget" };
+  const zero = callPathStatusText(callPathAnswer(answer([none], cut)));
+  assert.doesNotMatch(zero, /shorter/);
+  assert.match(zero, /other paths may exist/);
+  assert.match(callPathStatusText(callPathAnswer(answer([one], cut))), /shorter paths may exist/);
+  // With no path at all nothing is "shorter" either.
+  const nothing = callPathStatusText(callPathAnswer(answer([], { ...cut, found: false })));
+  assert.doesNotMatch(nothing, /shorter/);
+  assert.match(nothing, /only in part/);
+  // The search cut says "other paths" as well.
+  assert.match(
+    callPathStatusText(callPathAnswer(answer([none], { complete: false, stopped: "budget" }))),
+    /other paths may exist/,
+  );
+});

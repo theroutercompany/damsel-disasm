@@ -1462,6 +1462,52 @@ mod tests {
     }
 
     #[test]
+    fn the_unwind_table_gives_the_functions_of_a_stripped_image_their_starts() {
+        // No symbols: `main` at 0x118a is called by nothing, so only the
+        // `.eh_frame` FDE says it starts there. Without it the calls of
+        // `main` belong to the function below it, 0x1169.
+        let image = fixture("elf-x86_64-dynamic-stripped");
+        let index = CallIndex::build(&image, MAX_INDEX_INSTRUCTIONS);
+        assert!(index.nodes.contains(&0x118a), "{:x?}", index.nodes);
+        assert!(index.nodes.contains(&0x1169));
+        // main -> the function at 0x1169.
+        let main = index.nodes.binary_search(&0x118a).expect("main") as u32;
+        let helper = index.nodes.binary_search(&0x1169).expect("helper") as u32;
+        assert!(
+            index.calls(main).any(|at| index.out_node[at] == helper),
+            "main calls the function at 0x1169"
+        );
+    }
+
+    /// The fixture with the file's `.init_array` zeroed, as `lld` leaves it:
+    /// the constructor is in the `R_X86_64_RELATIVE` addend only.
+    fn relocated_constructors() -> ServedImage {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("fixtures/bin/elf-x86_64-dynamic-stripped");
+        let mut bytes = std::fs::read(path).expect("fixture");
+        // `.init_array` is at file offset 0x2d90 and holds 0x1160, 0x1120.
+        assert_eq!(&bytes[0x2d90..0x2d94], &[0x60, 0x11, 0, 0]);
+        bytes[0x2d90..0x2da0].fill(0);
+        ServedImage::from_bytes("zeroed".into(), bytes).expect("load")
+    }
+
+    #[test]
+    fn a_constructor_that_is_only_in_a_relative_relocation_is_found() {
+        let index = CallIndex::build(&relocated_constructors(), MAX_INDEX_INSTRUCTIONS);
+        let init = |address: u64| {
+            index
+                .nodes
+                .binary_search(&address)
+                .ok()
+                .is_some_and(|node| index.flags[node] & INIT != 0)
+        };
+        assert!(init(0x1160), "{:x?}", index.nodes);
+        assert!(init(0x1120));
+    }
+
+    #[test]
     fn the_request_is_read_with_its_defaults_and_refusals() {
         let query = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
             pairs
