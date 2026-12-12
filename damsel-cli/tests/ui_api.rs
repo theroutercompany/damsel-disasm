@@ -1896,6 +1896,74 @@ fn ui_project_xrefs_answer_in_every_index_state_elf() {
     );
 }
 
+/// The index of `dir` held by another connection, as a process that is
+/// stopped in the middle of a build holds it.
+fn hold_index(dir: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(dir.join("nav.db")).expect("open index");
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         SELECT count(*) FROM sqlite_master;",
+    )
+    .expect("hold index");
+    conn
+}
+
+/// An index that another process holds past the reader's wait is `503`
+/// with the code `index_busy` on every route that reads it, the substring
+/// search included; it is never an answer from the facts.
+#[test]
+fn ui_project_routes_answer_index_busy_while_the_index_is_held() {
+    let server = UiServer::spawn();
+    let project = XrefProject::new(
+        "busy",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let routes = ["xrefs?to=0x1000004a0", "search?q=main"];
+    for route in routes {
+        let _ = project.get(&server, route);
+    }
+    let _held = hold_index(&project.dir);
+    for route in routes {
+        let response = server
+            .client()
+            .get(project.url(&server, route))
+            .send()
+            .expect("project request");
+        assert_eq!(response.status().as_u16(), 503, "{route}");
+        let body = parse_json(response);
+        assert_eq!(body["code"], "index_busy", "{route}: {body}");
+    }
+}
+
+/// An index that is fresh but damaged (a table is gone) is an error that
+/// says the index is damaged and how to rebuild it.
+#[test]
+fn ui_project_damaged_index_names_the_rebuild() {
+    let server = UiServer::spawn();
+    let project = XrefProject::new(
+        "damaged",
+        "arm64-symbolized",
+        &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
+    );
+    let conn = rusqlite::Connection::open(project.index_file()).expect("open index");
+    conn.execute_batch("DROP TABLE nav_function").expect("drop table");
+    drop(conn);
+    let response = server
+        .client()
+        .get(project.url(&server, "search?q=main"))
+        .send()
+        .expect("project request");
+    assert_eq!(response.status().as_u16(), 500);
+    let body = parse_json(response);
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("damaged") && message.contains("damsel index --force"),
+        "{body}"
+    );
+}
+
 /// `analyze --refresh` replaces a project the server has answered from,
 /// once the server is gone, and the next server reads the new project.
 #[test]

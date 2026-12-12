@@ -406,7 +406,9 @@ fn damaged_index_is_an_error(table: &str, read_by_decompile: bool) {
         failed += 1;
         assert_eq!(damaged.code, Some(1), "{label}: {damaged:?}");
         assert!(
-            damaged.stderr.contains("store_error") && damaged.stderr.contains(table),
+            damaged.stderr.contains("store_error")
+                && damaged.stderr.contains(table)
+                && damaged.stderr.contains("damsel index --force"),
             "{label}: {damaged:?}"
         );
     }
