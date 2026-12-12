@@ -43,8 +43,19 @@ protocol WorkbenchAPIClient: AnyObject {
     /// with an offset, and the function, segment and section that hold it
     /// (issue 432).
     func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution
+    /// What the analysis found in the function that starts at `function`
+    /// (issue 518).
+    func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary
     /// The names of a project that a text matches, best first (issue 489).
     func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse
+    /// The sections of a project with what the analysis recovered in each (issue 531).
+    func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse
+    /// One section cut into `buckets` buckets (issue 531).
+    func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse
 }
 
 extension WorkbenchAPIClient {
@@ -127,6 +138,16 @@ extension WorkbenchAPIClient {
     }
 }
 
+// MARK: - Function summary (issue 518)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no summary route refuses, as for the calls
+    /// route above.
+    func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary {
+        throw DamselClientError.invalidResponse
+    }
+}
+
 // MARK: - Go to a name or an offset (issue 432)
 
 extension WorkbenchAPIClient {
@@ -163,6 +184,17 @@ extension DamselClientError {
         default:
             return false
         }
+    }
+}
+
+extension DamselClientError {
+    /// Whether the server answered `409 file_changed`: the file of an
+    /// image that was opened by its path changed on disk, or is gone.
+    var isFileChanged: Bool {
+        guard case let .httpStatus(status, error) = self else {
+            return false
+        }
+        return status == 409 && error?.code == "file_changed"
     }
 }
 
@@ -652,6 +684,27 @@ extension DamselAPIClient {
     }
 }
 
+// MARK: - Function summary (issue 518)
+
+extension DamselAPIClient {
+    public func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary {
+        let url = try apiURL(Self.projectSummaryPath(projectId: projectId, function: function))
+        return try await send(URLRequest(url: url), as: ProjectFunctionSummaryResponse.self).summary
+    }
+
+    /// The path of the summary route, relative to the server URL. The
+    /// function is sent by its start address, because two functions can
+    /// have one name, and the route reads `0x` and hex digits as an
+    /// address.
+    static func projectSummaryPath(projectId: String, function: UInt64) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/summary/\(AddressValue(function).requestString)"
+    }
+}
+
 // MARK: - Search the names of a project (issue 489)
 
 extension DamselAPIClient {
@@ -674,5 +727,58 @@ extension DamselAPIClient {
             throw DamselClientError.invalidURL("project id")
         }
         return "api/projects/\(project)/search?mode=fuzzy&q=\(uriComponent(query.text))&limit=\(query.limit)"
+    }
+}
+
+// MARK: - Coverage navigator (issue 531)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no coverage route refuses, as for the project
+    /// routes above.
+    func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse {
+        throw DamselClientError.invalidResponse
+    }
+
+    func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse {
+        let url = try apiURL(Self.projectCoveragePath(projectId: projectId, section: nil, buckets: nil))
+        return try await send(URLRequest(url: url), as: ProjectCoverageResponse.self)
+    }
+
+    public func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse {
+        let url = try apiURL(Self.projectCoveragePath(projectId: projectId, section: section, buckets: buckets))
+        return try await send(URLRequest(url: url), as: ProjectCoverageSectionResponse.self)
+    }
+
+    /// The path and the query of the coverage route, relative to the
+    /// server URL. The project id is one path segment. The name of a
+    /// section has a colon in a Mach-O, so it is escaped.
+    static func projectCoveragePath(projectId: String, section: String?, buckets: Int?) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        var items: [String] = []
+        if let section {
+            items.append("section=\(uriComponent(section))")
+        }
+        if let buckets {
+            items.append("buckets=\(buckets)")
+        }
+        let path = "api/projects/\(project)/coverage"
+        return items.isEmpty ? path : "\(path)?\(items.joined(separator: "&"))"
     }
 }

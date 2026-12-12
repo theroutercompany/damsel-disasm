@@ -18,10 +18,23 @@ GitHub prerelease conventions:
   `printf(...)` instead of `sub_10d0()`. An entry with no matching
   relocation stays unnamed. The undefined symbols of an object file are
   reported as stub references the same way. The scan decodes at most
-  `(bindings + 4) * 32` bytes of PLT code once per image, whatever the
-  section headers claim; pointer-authenticated aarch64 entries are named;
-  the stub kind is non-lazy when the image binds at load (`DT_BIND_NOW`,
+  `(relocations + 4) * 32` bytes of PLT code (at most 8 MiB) once per
+  image, whatever the section headers claim; pointer-authenticated aarch64
+  entries are named; the stub kind is non-lazy when the image binds at load (`DT_BIND_NOW`,
   `DF_BIND_NOW`, `DF_1_NOW`); one slot bound twice to one name keeps it.
+- Decompiler: a direct call to an imported function that never returns
+  (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
+  `__chk_fail`, `__fortify_fail`, `__longjmp_chk`, `__assert_rtn`,
+  `__assert_fail`, `__cxa_throw`, `__cxa_rethrow`, `__cxa_pure_virtual`,
+  `_Unwind_Resume`, `objc_terminate`, `objc_exception_throw`,
+  `pthread_exit`, `longjmp`, `siglongjmp`, `err`, `errx`, `verr`, `verrx`,
+  `swift_unexpectedError`, `std::terminate`) now ends its block, on arm64
+  and x86_64. The call still renders, followed by `// does not return`;
+  the bytes after it start a block of their own instead of reading as
+  running after the call. Only an import counts, matched by exact C name
+  (one Mach-O leading underscore removed); a function defined in the image
+  or a name the user gave never ends a path. That covers the Mach-O stub
+  imports and, with the ELF PLT names (#515), the ELF PLT calls.
 - Annotations in bulk. `annotate <project> --at <place> --comment|--tag`
   puts a comment or tag on any address inside the image that the place
   resolver accepts
