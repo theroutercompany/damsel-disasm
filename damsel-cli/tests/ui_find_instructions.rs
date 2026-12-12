@@ -681,7 +681,10 @@ fn all_pages(server: &UiServer, image: &str, q: &str, limit: u32) -> (Vec<u64>, 
 }
 
 fn assert_found_once_in_order(found: &[u64], expected: &[u64]) {
-    assert_eq!(found, expected, "the union of the pages is the whole answer");
+    assert_eq!(
+        found, expected,
+        "the union of the pages is the whole answer"
+    );
     let mut sorted = found.to_vec();
     sorted.dedup();
     assert_eq!(sorted.len(), found.len(), "no address twice");
@@ -739,16 +742,24 @@ fn matches_across_budget_stops_are_all_found_once() {
     // `ret` once and in order.
     let server = UiServer::spawn();
     let mut code = vec![0x90u8; 300_000];
-    let at = [5usize, 99_999, 100_000, 100_001, 150_000, 199_999, 200_000, 299_999];
+    let at = [
+        5usize, 99_999, 100_000, 100_001, 150_000, 199_999, 200_000, 299_999,
+    ];
     for position in at {
         code[position] = 0xc3;
     }
     let image = image_id(&server.upload("budget.elf", elf_with_loads(&[(0x400000, &code)])));
-    let expected: Vec<u64> = at.iter().map(|position| 0x400000 + *position as u64).collect();
+    let expected: Vec<u64> = at
+        .iter()
+        .map(|position| 0x400000 + *position as u64)
+        .collect();
     for limit in [1, 3, 1000] {
         let (found, budget_stops) = all_pages(&server, &image, "ret", limit);
         assert_found_once_in_order(&found, &expected);
-        assert!(budget_stops >= 1, "limit {limit}: {budget_stops} budget stops");
+        assert!(
+            budget_stops >= 1,
+            "limit {limit}: {budget_stops} budget stops"
+        );
     }
 }
 
@@ -758,18 +769,26 @@ fn matches_across_budget_stops_are_all_found_once_on_arm64() {
     let nop = 0xd503_201fu32.to_le_bytes();
     let ret = 0xd65f_03c0u32.to_le_bytes();
     let count = 300_000usize;
-    let at = [5usize, 99_999, 100_000, 100_001, 150_000, 199_999, 200_000, 299_999];
+    let at = [
+        5usize, 99_999, 100_000, 100_001, 150_000, 199_999, 200_000, 299_999,
+    ];
     let mut code = Vec::with_capacity(count * 4);
     for index in 0..count {
         code.extend_from_slice(if at.contains(&index) { &ret } else { &nop });
     }
     let file = elf_with_loads_for(183, &[(0x400000, &code)]);
     let image = image_id(&server.upload("budget-arm64.elf", file));
-    let expected: Vec<u64> = at.iter().map(|index| 0x400000 + 4 * *index as u64).collect();
+    let expected: Vec<u64> = at
+        .iter()
+        .map(|index| 0x400000 + 4 * *index as u64)
+        .collect();
     for limit in [1, 3, 1000] {
         let (found, budget_stops) = all_pages(&server, &image, "ret", limit);
         assert_found_once_in_order(&found, &expected);
-        assert!(budget_stops >= 1, "limit {limit}: {budget_stops} budget stops");
+        assert!(
+            budget_stops >= 1,
+            "limit {limit}: {budget_stops} budget stops"
+        );
     }
 }
 
@@ -789,7 +808,10 @@ fn undecodable_x86_bytes_do_not_hide_or_repeat_the_matches_around_them() {
         code[position] = 0xc3;
     }
     let image = image_id(&server.upload("bad.elf", elf_with_loads(&[(0x400000, &code)])));
-    let expected: Vec<u64> = at.iter().map(|position| 0x400000 + *position as u64).collect();
+    let expected: Vec<u64> = at
+        .iter()
+        .map(|position| 0x400000 + *position as u64)
+        .collect();
     for limit in [2, 1000] {
         let (found, _) = all_pages(&server, &image, "ret", limit);
         assert_found_once_in_order(&found, &expected);
@@ -802,7 +824,14 @@ fn a_mnemonic_with_no_space_before_the_operands_is_read_as_if_it_had_one() {
     // `nop [rax]` (0f 1f 00) and `ret`.
     let code: [u8; 4] = [0x0f, 0x1f, 0x00, 0xc3];
     let image = image_id(&server.upload("nopmem.elf", elf_with_loads(&[(0x400000, &code)])));
-    for q in ["nop [rax]", "nop[rax]", "NOP[RAX]", "nop *[rax]", "nop*[rax]", "nop[*]"] {
+    for q in [
+        "nop [rax]",
+        "nop[rax]",
+        "NOP[RAX]",
+        "nop *[rax]",
+        "nop*[rax]",
+        "nop[*]",
+    ] {
         let answer = server.find_ok(&image, q, "");
         assert_eq!(addresses(&answer), [0x400000], "{q}: {answer}");
     }

@@ -12,7 +12,15 @@
 //! - the mnemonic matches whole (`b` is not `bl`; `b*` is both) and so do
 //!   the operands (`bl 0x1000004` is not `bl 0x1000004a0`; end the query
 //!   with `*` for a part). A query with no operand text matches any
-//!   operands.
+//!   operands;
+//! - operands may follow the mnemonic with no space where they begin with
+//!   `[`, `#`, `{`, `(` or `,` (`nop[rax]` is `nop [rax]`).
+//!
+//! An x86 prefix is part of the decoder's mnemonic (`rep stosq`,
+//! `lock cmpxchg`), with a space in it. A query finds such an instruction by
+//! the whole mnemonic (`rep stosq`), by one word of it with no operand text
+//! (`rep`, `lock` and `stosq` each find it), and by its last word with the
+//! operands as for any other mnemonic (`stosq *`, `cmpxchg [rdi], rcx`).
 //!
 //! The text matched is the text of the listing: the mnemonic and
 //! [`DecodedInstruction::render`], from the decoder that the listing routes
@@ -128,8 +136,17 @@ impl InstructionQuery {
                 "the query has {wildcards} wildcards (*); at most {MAX_WILDCARDS} are allowed"
             ));
         }
-        let (mnemonic, rest) = match text.split_once(char::is_whitespace) {
-            Some((mnemonic, rest)) => (mnemonic, without_whitespace(rest)),
+        // The mnemonic ends at the first whitespace or where operands begin
+        // that need no space before them; text that starts with such a
+        // character has no mnemonic to split off.
+        let split = text
+            .char_indices()
+            .find(|(at, char)| {
+                char.is_whitespace() || (*at > 0 && matches!(char, '[' | '#' | '{' | '(' | ','))
+            })
+            .map(|(at, _)| at);
+        let (mnemonic, rest) = match split {
+            Some(at) => (&text[..at], without_whitespace(&text[at..])),
             None => (text, String::new()),
         };
         Ok(Self {
@@ -142,25 +159,41 @@ impl InstructionQuery {
     /// Does `instruction` match: its mnemonic and then its operands as
     /// the listing shows them.
     pub(super) fn matches(&self, instruction: &DecodedInstruction) -> bool {
+        let shown = || -> String {
+            instruction
+                .operands
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let operands_match = |operands: &Option<Glob>| match operands {
+            None => true,
+            Some(operands) => operands.is_match(&without_whitespace(&shown())),
+        };
         if instruction.mnemonic.contains(char::is_whitespace) {
-            // A prefix is part of the mnemonic: match the whole text.
+            // A prefix is part of the mnemonic (`rep stosq`): the query
+            // matches the whole text, the whole mnemonic, one word of the
+            // mnemonic when it has no operands, or the last word with the
+            // operands as usual.
+            let mnemonic = without_whitespace(&instruction.mnemonic);
+            let last = instruction
+                .mnemonic
+                .split_whitespace()
+                .next_back()
+                .unwrap_or_default();
             return self
                 .whole
-                .is_match(&without_whitespace(&instruction.render()));
+                .is_match(&without_whitespace(&instruction.render()))
+                || self.whole.is_match(&mnemonic)
+                || (self.operands.is_none()
+                    && instruction
+                        .mnemonic
+                        .split_whitespace()
+                        .any(|word| self.mnemonic.is_match(word)))
+                || (self.mnemonic.is_match(last) && operands_match(&self.operands));
         }
-        if !self.mnemonic.is_match(&instruction.mnemonic) {
-            return false;
-        }
-        let Some(operands) = &self.operands else {
-            return true;
-        };
-        let shown: String = instruction
-            .operands
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        operands.is_match(&without_whitespace(&shown))
+        self.mnemonic.is_match(&instruction.mnemonic) && operands_match(&self.operands)
     }
 }
 
@@ -410,6 +443,7 @@ pub(super) async fn image_find_instructions(
         .map(|(index, address, size)| SearchSection {
             name: &listed[index].0,
             address,
+            section_address: listed[index].1,
             bytes: image.bytes_at(address, size),
         })
         .collect();
@@ -498,6 +532,26 @@ mod tests {
         assert_eq!(query.operands, Some(Glob::new("*tpidr_el0")));
         let bare = InstructionQuery::parse("svc").expect("a query");
         assert_eq!(bare.operands, None);
+    }
+
+    #[test]
+    fn operands_that_start_with_a_bracket_need_no_space_before_them() {
+        for (text, mnemonic, operands) in [
+            ("nop[rax]", "nop", Some("[rax]")),
+            ("nop [rax]", "nop", Some("[rax]")),
+            ("ldr x0,[x1]", "ldr", Some("x0,[x1]")),
+            ("mov#1", "mov", Some("#1")),
+            ("nop*[rax]", "nop*", Some("[rax]")),
+            ("rep stosq", "rep", Some("stosq")),
+            ("ret", "ret", None),
+        ] {
+            let query = InstructionQuery::parse(text).expect(text);
+            assert_eq!(query.mnemonic, Glob::new(mnemonic), "{text}");
+            assert_eq!(query.operands, operands.map(Glob::new), "{text}");
+        }
+        // Text that starts with such a character has no mnemonic to split off.
+        let bare = InstructionQuery::parse("[rax]").expect("a query");
+        assert_eq!(bare.mnemonic, Glob::new("[rax]"));
     }
 
     #[test]
