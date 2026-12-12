@@ -55,7 +55,17 @@
 //! names. One that names `sp`, or `fp` while the frame pointer is
 //! tracked, cannot be placed, so the function folds nothing. A copy of
 //! `sp` that goes through memory (`str x9, [sp, #16]` then a load) is not
-//! followed.
+//! followed. The x86 sub-register names (`eax`, `ax`, `al`, `spl`, `r8d`)
+//! count as the 64-bit register they belong to.
+//!
+//! x86 `lea rbp, [rsp+n]` counts as a frame-pointer setup, like `mov rbp,
+//! rsp`. The setup is recognised only in the entry block, once; a frame
+//! pointer set from `sp` anywhere else makes the function fold nothing.
+//!
+//! The renderer keeps a block label on a visible address: a label whose
+//! block starts with a folded instruction takes the first source address of
+//! the block's first body line, so no label names an address that is in
+//! `elided`. The label text and its `block_address` do not change.
 
 use crate::ir::{
     IrBinOp, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator, IrValue,
@@ -138,10 +148,15 @@ enum SpEvent {
 fn canon(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "sp" | "x31" | "rsp" | "wsp" | "esp" => return "sp".into(),
+        "sp" | "x31" | "rsp" | "wsp" | "esp" | "spl" => return "sp".into(),
         "fp" | "x29" | "w29" | "rbp" | "ebp" | "bp" | "bpl" => return "fp".into(),
         "lr" | "x30" | "w30" => return "lr".into(),
         "rbx" | "ebx" | "bx" | "bl" | "bh" => return "rbx".into(),
+        "rax" | "eax" | "ax" | "al" | "ah" => return "rax".into(),
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => return "rcx".into(),
+        "rdx" | "edx" | "dx" | "dl" | "dh" => return "rdx".into(),
+        "rsi" | "esi" | "si" | "sil" => return "rsi".into(),
+        "rdi" | "edi" | "di" | "dil" => return "rdi".into(),
         _ => {}
     }
     // arm64 `w19` is the low half of `x19`; x86 `r12d`, `r12w`, `r12b`.
@@ -614,6 +629,10 @@ fn walk(
                             fp = Some(position);
                             touch(ctx, id, "fp", is_entry);
                         }
+                        // A frame pointer set from `sp` anywhere else (another
+                        // block, or a second time) is a frame address the
+                        // pass does not track.
+                        Some(_) => return None,
                         _ => {
                             scan(ctx, id, expression, true, offset, fp, is_entry)?;
                             // The frame pointer set from a copy of `sp` is
