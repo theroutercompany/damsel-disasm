@@ -578,6 +578,11 @@ the owner states.
   honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
   never read the facts when the index is unusable and do not take `off`.
 
+- Mach-O stubs and indirect-symbol bindings keep the exact name of their
+  symbol when several imports of one library fold to the same name (`_exit`,
+  `__exit`, `_Exit`, or `_F9` and `__f9` from dynamic lookup). They took the
+  name of the first of them, so `decompile` showed one callee for different
+  functions; the import rows were right (#586).
 - Every command that builds or reads the navigation index now checks, before
   it returns, that the project store it read is still there. A project that
   is deleted (or emptied) while a command runs makes the command fail with
