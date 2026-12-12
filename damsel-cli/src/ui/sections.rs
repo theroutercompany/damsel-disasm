@@ -1,11 +1,14 @@
 //! `GET /api/images/{id}/sections` (#527): the sections of an image with
 //! their permissions, sizes and entropy, for the sections panel of the page.
 //!
-//! The server answers one request at a time, so the entropy of a section is
-//! one pass over its file bytes with a 256-bucket histogram, and a section
-//! over `SAMPLE_CAP` bytes is read as evenly spaced chunks that add up to
-//! the cap (`sampled: true`). The answer is measured once per stored image
-//! and kept with it (`StoredImageHandle::sections`).
+//! The server answers one request at a time, so the entropy work of a
+//! request is bounded as a whole: the file and every section share one byte
+//! budget (`SAMPLE_CAP`). The smallest ranges are read whole and what they
+//! leave is shared out evenly among the larger ones, which are read as evenly
+//! spaced chunks (`sampled: true`). A range that is the same as one already
+//! measured (loaders accept sections that overlap in the file) is not read
+//! again. The answer is measured once per stored image and kept with it
+//! (`StoredImageHandle::sections`).
 
 use super::image::{ServedImage, elf_bytes, elf_regions};
 use super::{ApiError, AppState, lookup_image};
@@ -17,8 +20,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// The most bytes of one section (or of the whole file) that are read for
-/// its entropy.
+/// The most bytes read for the entropy of all the sections and the file of
+/// one image together.
 const SAMPLE_CAP: usize = 64 << 20;
 /// The chunks a sampled section is read in.
 const SAMPLE_CHUNKS: usize = 256;
@@ -74,12 +77,22 @@ fn histogram_entropy(histogram: &[u64; 256], total: u64) -> f64 {
 
 /// The entropy of `bytes`, one pass over them, or over `cap` bytes of them
 /// in evenly spaced chunks when there are more.
+#[cfg(test)]
 fn measure_with_cap(bytes: &[u8], cap: usize) -> Entropy {
+    measure_counting(bytes, cap).0
+}
+
+/// The entropy of `bytes` from at most `cap` of them (see
+/// `sample_ranges`), and how many bytes were read.
+fn measure_counting(bytes: &[u8], cap: usize) -> (Entropy, u64) {
     if bytes.is_empty() {
-        return Entropy {
-            bits: None,
-            sampled: false,
-        };
+        return (
+            Entropy {
+                bits: None,
+                sampled: false,
+            },
+            0,
+        );
     }
     let mut histogram = [0u64; 256];
     let mut total = 0u64;
@@ -90,14 +103,76 @@ fn measure_with_cap(bytes: &[u8], cap: usize) -> Entropy {
             histogram[usize::from(*byte)] += 1;
         }
     }
-    Entropy {
-        bits: Some(histogram_entropy(&histogram, total)),
-        sampled: total < bytes.len() as u64,
-    }
+    (
+        Entropy {
+            bits: Some(histogram_entropy(&histogram, total)),
+            sampled: total < bytes.len() as u64,
+        },
+        total,
+    )
 }
 
-fn measure(bytes: &[u8]) -> Entropy {
-    measure_with_cap(bytes, SAMPLE_CAP)
+/// The entropy of each of `ranges`, reading at most about `budget` bytes in
+/// all (a range is read for at least one byte). Ranges are taken from the
+/// smallest up; each gets the smaller of its length and an even share of
+/// what is left for the ranges not yet measured, so a small section is
+/// read whole and a large one still gets a fair sample. A range with the
+/// same bytes (same place, same length) as one already measured costs
+/// nothing. Answers in the order of `ranges`; also how many bytes were read.
+fn measure_all(ranges: &[&[u8]], budget: u64) -> (Vec<Entropy>, u64) {
+    let mut answers = vec![
+        Entropy {
+            bits: None,
+            sampled: false
+        };
+        ranges.len()
+    ];
+    let mut order: Vec<usize> = (0..ranges.len())
+        .filter(|index| !ranges[*index].is_empty())
+        .collect();
+    order.sort_by_key(|index| ranges[*index].len());
+    let mut left = budget;
+    let mut read = 0u64;
+    let mut waiting = order.len() as u64;
+    let mut known: HashMap<(usize, usize), Entropy> = HashMap::new();
+    for index in order {
+        let bytes = ranges[index];
+        let key = (bytes.as_ptr() as usize, bytes.len());
+        if let Some(entropy) = known.get(&key) {
+            answers[index] = *entropy;
+        } else {
+            let share = usize::try_from(left / waiting.max(1)).unwrap_or(usize::MAX);
+            let (entropy, used) = measure_counting(bytes, share.min(bytes.len()));
+            left = left.saturating_sub(used);
+            read += used;
+            known.insert(key, entropy);
+            answers[index] = entropy;
+        }
+        waiting -= 1;
+    }
+    (answers, read)
+}
+
+/// How a section's bytes are held by the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backing {
+    /// The file holds them (all or part).
+    File,
+    /// The image maps zeros: no bytes in the file by design (`.bss`).
+    ZeroFill,
+    /// The image says the section has bytes but they cannot be read from
+    /// the file: outside it, or outside every segment that maps them.
+    Unreadable,
+}
+
+impl Backing {
+    fn name(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::ZeroFill => "zero-fill",
+            Self::Unreadable => "unreadable",
+        }
+    }
 }
 
 /// One section as the page lists it.
@@ -110,46 +185,94 @@ struct SectionRow {
     size: u64,
     /// The bytes the file holds for it: 0 for zero-fill.
     file_size: u64,
+    backing: Backing,
+    /// Something to say about the permissions.
+    note: Option<&'static str>,
     read: Option<bool>,
     write: Option<bool>,
     execute: Option<bool>,
-    entropy: Entropy,
 }
 
 impl SectionRow {
-    fn to_json(&self) -> serde_json::Value {
+    fn to_json(&self, entropy: Entropy) -> serde_json::Value {
         json!({
             "name": self.name,
             "segment": self.segment,
             "address": format!("{:#x}", self.address),
-            "size": self.size,
-            "fileSize": self.file_size,
+            // Hex text, like the address: a size can be past 2^53.
+            "size": format!("{:#x}", self.size),
+            "fileSize": format!("{:#x}", self.file_size),
+            "fileBacked": self.backing.name(),
+            "note": self.note,
             "read": self.read,
             "write": self.write,
             "execute": self.execute,
-            "entropy": self.entropy.bits,
-            "sampled": self.entropy.sampled,
+            "entropy": entropy.bits,
+            "sampled": entropy.sampled,
         })
     }
 }
 
-/// The protections a segment is mapped with (`initprot`), by segment name,
-/// read from the 64-bit load commands of the slice. The model keeps `maxprot`
-/// (the most the segment can ever have), which says `rw-` for `__DATA_CONST`,
-/// mapped read-only once dyld has bound it. Empty for what is not a
-/// little-endian 64-bit Mach-O.
-fn initial_protections(slice: &[u8]) -> HashMap<String, (bool, bool, bool)> {
+/// What the segment commands of a Mach-O slice say about protections.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MachoProtections {
+    /// `MH_OBJECT`: one unnamed segment holds all the sections, whatever
+    /// their `segname`.
+    object: bool,
+    /// By segment name (the first of that name): the protections the
+    /// segment is mapped with (`initprot`) and `SG_READ_ONLY`.
+    segments: Vec<(String, Protection)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Protection {
+    read: bool,
+    write: bool,
+    execute: bool,
+    /// `SG_READ_ONLY`: dyld makes the segment read-only once it has applied
+    /// the fixups (`__DATA_CONST`), so it is mapped writable first.
+    read_only_after_fixups: bool,
+}
+
+impl Protection {
+    /// Read, write and execute as the section shows them: what is
+    /// writable only until the fixups are applied is read-only.
+    fn shown(self) -> (bool, bool, bool) {
+        (
+            self.read,
+            self.write && !self.read_only_after_fixups,
+            self.execute,
+        )
+    }
+
+    fn note(self) -> Option<&'static str> {
+        (self.write && self.read_only_after_fixups).then_some("read-only once dyld has bound it")
+    }
+}
+
+/// The protections of the segments of a little-endian 64-bit Mach-O slice,
+/// read from its load commands: `initprot` (the model keeps `maxprot`, the
+/// most a segment can ever have) and the `SG_READ_ONLY` flag of
+/// `segment_command_64`. Reads stay inside the slice and the load commands;
+/// empty for what is not a little-endian 64-bit Mach-O.
+fn macho_protections(slice: &[u8]) -> MachoProtections {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_OBJECT: u32 = 1;
     const LC_SEGMENT_64: u32 = 0x19;
+    const SG_READ_ONLY: u32 = 0x10;
     const HEADER: usize = 32;
+    // Offsets in `segment_command_64`.
     const INITPROT: usize = 60;
+    const FLAGS: usize = 68;
+    const COMMAND: usize = 72;
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(slice.get(at..at + 4)?.try_into().ok()?))
     };
-    let mut found = HashMap::new();
+    let mut found = MachoProtections::default();
     if word(0) != Some(MH_MAGIC_64) {
         return found;
     }
+    found.object = word(12) == Some(MH_OBJECT);
     let (Some(count), Some(total)) = (word(16), word(20)) else {
         return found;
     };
@@ -163,15 +286,25 @@ fn initial_protections(slice: &[u8]) -> HashMap<String, (bool, bool, bool)> {
         if size < 8 || at.saturating_add(size) > end {
             break;
         }
-        if command == LC_SEGMENT_64 && size >= INITPROT + 4 {
+        if command == LC_SEGMENT_64 && size >= COMMAND {
             let name = &slice[at + 8..at + 24];
             let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
-            if let (Ok(name), Some(protection)) = (std::str::from_utf8(name), word(at + INITPROT)) {
-                found.entry(name.to_string()).or_insert((
-                    protection & 1 != 0,
-                    protection & 2 != 0,
-                    protection & 4 != 0,
-                ));
+            if let (Ok(name), Some(init), Some(flags)) = (
+                std::str::from_utf8(name),
+                word(at + INITPROT),
+                word(at + FLAGS),
+            ) {
+                if !found.segments.iter().any(|(known, _)| known == name) {
+                    found.segments.push((
+                        name.to_string(),
+                        Protection {
+                            read: init & 1 != 0,
+                            write: init & 2 != 0,
+                            execute: init & 4 != 0,
+                            read_only_after_fixups: flags & SG_READ_ONLY != 0,
+                        },
+                    ));
+                }
             }
         }
         at += size;
@@ -179,49 +312,90 @@ fn initial_protections(slice: &[u8]) -> HashMap<String, (bool, bool, bool)> {
     found
 }
 
-fn macho_rows(image: &BinaryImage) -> Vec<SectionRow> {
-    let initial = initial_protections(image.slice_bytes());
+impl MachoProtections {
+    /// The protections of the segment `name`; in an object file the one
+    /// segment, whatever the name.
+    fn of(&self, name: &str) -> Option<Protection> {
+        if self.object {
+            return match self.segments.as_slice() {
+                [(_, only)] => Some(*only),
+                _ => None,
+            };
+        }
+        self.segments
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, protection)| *protection)
+    }
+}
+
+fn macho_rows(image: &BinaryImage) -> Vec<(SectionRow, &[u8])> {
+    let protections = macho_protections(image.slice_bytes());
     image
         .sections()
         .iter()
         .map(|section| {
-            let bytes = if section.file_size == 0 {
-                None
+            let wanted = section.file_size.min(section.size);
+            let bytes = section
+                .file_offset
+                .filter(|_| wanted > 0)
+                .and_then(|offset| image.bytes_for_file_range(offset, wanted));
+            let backing = if bytes.is_some() || section.size == 0 {
+                Backing::File
+            } else if wanted == 0 {
+                Backing::ZeroFill
             } else {
-                section.file_offset.and_then(|offset| {
-                    image.bytes_for_file_range(offset, section.file_size.min(section.size))
-                })
-            }
-            .unwrap_or(&[]);
+                Backing::Unreadable
+            };
+            let bytes = bytes.unwrap_or(&[]);
             let segment = image
                 .segments()
                 .iter()
                 .find(|segment| segment.name == section.segment_name);
             // The protections the segment is mapped with, else the most it can have.
-            let protection = initial.get(&section.segment_name).copied().or_else(|| {
+            let protection = protections.of(&section.segment_name);
+            let shown = protection.map(Protection::shown).or_else(|| {
                 segment.map(|segment| (segment.readable, segment.writable, segment.executable))
             });
-            SectionRow {
-                name: section.name.clone(),
-                segment: Some(section.segment_name.clone()),
-                address: section.address,
-                size: section.size,
-                file_size: bytes.len() as u64,
-                read: protection.map(|(read, _, _)| read),
-                write: protection.map(|(_, write, _)| write),
-                execute: protection.map(|(_, _, execute)| execute),
-                entropy: measure(bytes),
-            }
+            (
+                SectionRow {
+                    name: section.name.clone(),
+                    segment: Some(section.segment_name.clone()),
+                    address: section.address,
+                    size: section.size,
+                    file_size: bytes.len() as u64,
+                    backing,
+                    note: protection.and_then(Protection::note),
+                    read: shown.map(|(read, _, _)| read),
+                    write: shown.map(|(_, write, _)| write),
+                    execute: shown.map(|(_, _, execute)| execute),
+                },
+                bytes,
+            )
         })
         .collect()
 }
 
-fn elf_rows(image: &ElfImage) -> Vec<SectionRow> {
+fn elf_rows(image: &ElfImage) -> Vec<(SectionRow, &[u8])> {
+    let relro: Vec<Range<u64>> = image
+        .segments
+        .iter()
+        .filter(|segment| segment.kind == "gnu_relro")
+        .map(|segment| segment.address..segment.address.saturating_add(segment.size))
+        .collect();
     elf_regions(image)
         .into_iter()
         .map(|region| {
             let wanted = usize::try_from(region.size).unwrap_or(usize::MAX);
             let bytes = elf_bytes(image, region.address, wanted);
+            let end = region.address.saturating_add(region.size);
+            let in_load = |address: u64| {
+                image.segments.iter().any(|segment| {
+                    segment.kind == "load"
+                        && (segment.address..segment.address.saturating_add(segment.size))
+                            .contains(&address)
+                })
+            };
             // The segment that maps the section says whether it is writable;
             // an image with no program headers does not say.
             let write = (!image.segments.is_empty()).then(|| {
@@ -232,18 +406,39 @@ fn elf_rows(image: &ElfImage) -> Vec<SectionRow> {
                             .contains(&region.address)
                 })
             });
-            SectionRow {
-                name: region.name.to_string(),
-                segment: None,
-                address: region.address,
-                size: region.size,
-                file_size: bytes.len() as u64,
-                // Every part of the loaded image can be read.
-                read: Some(true),
-                write,
-                execute: Some(region.executable),
-                entropy: measure(bytes),
-            }
+            // Part of the section the file does not hold: zeros where a
+            // segment maps it, else bytes that are not there.
+            let backing = if !bytes.is_empty() {
+                Backing::File
+            } else if image.segments.iter().all(|segment| segment.kind != "load")
+                || in_load(region.address)
+            {
+                Backing::ZeroFill
+            } else {
+                Backing::Unreadable
+            };
+            // Mapped writable for the dynamic linker, read-only after it
+            // has relocated (`PT_GNU_RELRO`).
+            let relro_only = write == Some(true)
+                && relro
+                    .iter()
+                    .any(|range| region.address >= range.start && end <= range.end);
+            (
+                SectionRow {
+                    name: region.name.to_string(),
+                    segment: None,
+                    address: region.address,
+                    size: region.size,
+                    file_size: bytes.len() as u64,
+                    backing,
+                    note: relro_only.then_some("read-only after relocation"),
+                    // Every part of the loaded image can be read.
+                    read: Some(true),
+                    write: if relro_only { Some(false) } else { write },
+                    execute: Some(region.executable),
+                },
+                bytes,
+            )
         })
         .collect()
 }
@@ -255,13 +450,20 @@ fn sections_answer(image: &ServedImage) -> serde_json::Value {
         ServedImage::Elf(image) => elf_rows(image),
     };
     let file = image.file_bytes();
-    let entropy = measure(file);
+    let mut ranges: Vec<&[u8]> = rows.iter().map(|(_, bytes)| *bytes).collect();
+    ranges.push(file);
+    let (entropies, _) = measure_all(&ranges, SAMPLE_CAP as u64);
+    let file_entropy = entropies[rows.len()];
     json!({
-        "sections": rows.iter().map(SectionRow::to_json).collect::<Vec<_>>(),
+        "sections": rows
+            .iter()
+            .zip(&entropies)
+            .map(|((row, _), entropy)| row.to_json(*entropy))
+            .collect::<Vec<_>>(),
         "file": {
-            "size": file.len(),
-            "entropy": entropy.bits,
-            "sampled": entropy.sampled,
+            "size": format!("{:#x}", file.len()),
+            "entropy": file_entropy.bits,
+            "sampled": file_entropy.sampled,
         },
     })
 }
@@ -270,19 +472,28 @@ fn sections_answer(image: &ServedImage) -> serde_json::Value {
 ///
 /// ```json
 /// { "sections": [{ "name": "__text", "segment": "__TEXT",
-///                  "address": "0x1000005b8", "size": 296, "fileSize": 296,
+///                  "address": "0x1000005b8", "size": "0x128",
+///                  "fileSize": "0x128", "fileBacked": "file", "note": null,
 ///                  "read": true, "write": false, "execute": true,
 ///                  "entropy": 5.2, "sampled": false }],
-///   "file": { "size": 50360, "entropy": 3.1, "sampled": false } }
+///   "file": { "size": "0xc4b8", "entropy": 3.1, "sampled": false } }
 /// ```
 ///
 /// `size` is the size in memory and `fileSize` the bytes the file holds for
-/// the section, 0 for zero-fill (`.bss`, `__bss`). `entropy` is Shannon
-/// entropy in bits per byte over those bytes, `null` when there are none;
-/// `sampled` says that only evenly spaced chunks of a large section were
-/// read. `segment` is null for an ELF; a permission is null where the image
-/// does not say. The sections are those of the image summary. The answer is
-/// measured by the first request and kept with the image.
+/// the section, both as hex text (a size can be past 2^53). `fileBacked` is
+/// `"file"`, `"zero-fill"` (no bytes in the file by design: `.bss`,
+/// `__bss`) or `"unreadable"` (the image says the section has bytes the
+/// file cannot give: outside the file, or an ELF section outside every
+/// `PT_LOAD`). `entropy` is Shannon entropy in bits per byte over the file
+/// bytes, `null` when there are none; `sampled` says that only evenly
+/// spaced chunks were read. All the entropy of one request is read within
+/// one byte budget (`SAMPLE_CAP`), and sections over the same bytes are
+/// read once. `segment` is null for an ELF; a permission is null where the
+/// image does not say. `note` explains a permission: a Mach-O segment with
+/// `SG_READ_ONLY` (`__DATA_CONST`) and an ELF section inside `PT_GNU_RELRO`
+/// are shown read-only, as they are once the loader has done its work. The
+/// sections are those of the image summary. The answer is measured by the
+/// first request and kept with the image.
 pub(super) async fn image_sections(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
@@ -298,30 +509,136 @@ pub(super) async fn image_sections(
 mod tests {
     use super::*;
 
+    fn measure(bytes: &[u8]) -> Entropy {
+        measure_with_cap(bytes, SAMPLE_CAP)
+    }
+
     fn bits(bytes: &[u8]) -> f64 {
         measure(bytes).bits.expect("some bytes")
     }
 
-    #[test]
-    fn initial_protections_are_read_from_the_segment_commands() {
+    /// A 64-bit Mach-O of the given file type with one segment command per
+    /// `(name, maxprot, initprot, flags)`.
+    fn macho(file_type: u32, segments: &[(&str, u32, u32, u32)]) -> Vec<u8> {
         let mut slice = vec![0u8; 32];
         slice[..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
-        let mut command = vec![0u8; 72];
-        command[..4].copy_from_slice(&0x19u32.to_le_bytes());
-        command[4..8].copy_from_slice(&72u32.to_le_bytes());
-        command[8..14].copy_from_slice(b"__DATA");
-        command[56..60].copy_from_slice(&7u32.to_le_bytes());
-        command[60..64].copy_from_slice(&1u32.to_le_bytes());
-        slice.extend_from_slice(&command);
-        slice[16..20].copy_from_slice(&1u32.to_le_bytes());
-        slice[20..24].copy_from_slice(&72u32.to_le_bytes());
+        slice[12..16].copy_from_slice(&file_type.to_le_bytes());
+        slice[16..20].copy_from_slice(&(segments.len() as u32).to_le_bytes());
+        slice[20..24].copy_from_slice(&(72 * segments.len() as u32).to_le_bytes());
+        for (name, max, init, flags) in segments {
+            let mut command = vec![0u8; 72];
+            command[..4].copy_from_slice(&0x19u32.to_le_bytes());
+            command[4..8].copy_from_slice(&72u32.to_le_bytes());
+            command[8..8 + name.len()].copy_from_slice(name.as_bytes());
+            command[56..60].copy_from_slice(&max.to_le_bytes());
+            command[60..64].copy_from_slice(&init.to_le_bytes());
+            command[68..72].copy_from_slice(&flags.to_le_bytes());
+            slice.extend_from_slice(&command);
+        }
+        slice
+    }
+
+    #[test]
+    fn initprot_is_read_where_it_differs_from_maxprot() {
+        // maxprot rwx, initprot r-- : the segment is mapped read-only.
+        let slice = macho(2, &[("__DATA", 7, 1, 0)]);
+        let found = macho_protections(&slice);
         assert_eq!(
-            initial_protections(&slice).get("__DATA"),
-            Some(&(true, false, false))
+            found.of("__DATA").map(Protection::shown),
+            Some((true, false, false))
         );
+        assert_eq!(found.of("__DATA").and_then(Protection::note), None);
+        assert!(found.of("__OTHER").is_none());
+        // The same segment with initprot rw- is writable.
+        let slice = macho(2, &[("__DATA", 7, 3, 0)]);
+        assert_eq!(
+            macho_protections(&slice)
+                .of("__DATA")
+                .map(Protection::shown),
+            Some((true, true, false))
+        );
+    }
+
+    #[test]
+    fn a_segment_read_only_after_fixups_shows_read_only_with_a_note() {
+        // __DATA_CONST: rw- while dyld binds, SG_READ_ONLY (0x10) after.
+        let slice = macho(2, &[("__DATA_CONST", 3, 3, 0x10), ("__DATA", 3, 3, 0)]);
+        let found = macho_protections(&slice);
+        let constant = found.of("__DATA_CONST").expect("segment");
+        assert_eq!(constant.shown(), (true, false, false));
+        assert!(constant.note().expect("a note").contains("dyld"));
+        let data = found.of("__DATA").expect("segment");
+        assert_eq!(data.shown(), (true, true, false));
+        assert_eq!(data.note(), None);
+    }
+
+    #[test]
+    fn an_object_file_uses_its_one_unnamed_segment() {
+        let slice = macho(1, &[("", 7, 7, 0)]);
+        let found = macho_protections(&slice);
+        assert_eq!(
+            found.of("__TEXT").map(Protection::shown),
+            Some((true, true, true))
+        );
+        assert_eq!(
+            found.of("__DATA").map(Protection::shown),
+            Some((true, true, true))
+        );
+        // More than one segment in an object file says nothing certain.
+        let slice = macho(1, &[("", 7, 7, 0), ("x", 7, 5, 0)]);
+        assert!(macho_protections(&slice).of("__TEXT").is_none());
+    }
+
+    #[test]
+    fn the_protection_parser_stays_inside_its_input() {
+        let slice = macho(2, &[("__DATA", 7, 1, 0)]);
         // A truncated command list is not read past its end.
-        assert!(initial_protections(&slice[..80]).is_empty());
-        assert!(initial_protections(&[]).is_empty());
+        assert!(macho_protections(&slice[..80]).segments.is_empty());
+        assert!(macho_protections(&[]).segments.is_empty());
+        // A command that claims more than the load commands hold is not read.
+        let mut long = slice.clone();
+        long[36..40].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
+        assert!(macho_protections(&long).segments.is_empty());
+        // A command too short to hold the flags is skipped.
+        let mut short = slice;
+        short[36..40].copy_from_slice(&68u32.to_le_bytes());
+        short[20..24].copy_from_slice(&68u32.to_le_bytes());
+        assert!(macho_protections(&short).segments.is_empty());
+    }
+
+    #[test]
+    fn the_budget_is_shared_by_all_ranges_and_equal_ranges_cost_once() {
+        // 1,000 equal ranges over one buffer: read once.
+        let data: Vec<u8> = (0..100_000).map(|at| (at * 7 % 253) as u8).collect();
+        let same: Vec<&[u8]> = (0..1000).map(|_| &data[..]).collect();
+        let (answers, read) = measure_all(&same, 1 << 30);
+        assert_eq!(read, data.len() as u64);
+        assert!(
+            answers
+                .iter()
+                .all(|entropy| *entropy == answers[0] && !entropy.sampled)
+        );
+
+        // Many different large ranges: the total stays near the budget and
+        // every one gets some sample.
+        let big = vec![3u8; 1 << 20];
+        let distinct: Vec<&[u8]> = (0..200).map(|at| &big[at..]).collect();
+        let budget = 1 << 18;
+        let (answers, read) = measure_all(&distinct, budget);
+        assert!(read <= budget + 200 * 256, "read {read}");
+        assert!(
+            answers
+                .iter()
+                .all(|entropy| entropy.bits.is_some() && entropy.sampled)
+        );
+
+        // Small ranges are read whole and leave their share to the large one.
+        let small = [1u8; 100];
+        let large = vec![9u8; 100_000];
+        let (answers, _) = measure_all(&[&large, &small, &[]], 10_000);
+        assert!(!answers[1].sampled);
+        assert!(answers[0].sampled && answers[0].bits.is_some());
+        assert_eq!(answers[2].bits, None);
     }
 
     #[test]
