@@ -168,6 +168,20 @@ fn put_all(
     Ok(stored)
 }
 
+/// In a debug build with `DAMSEL_DEBUG_FAIL_ANNOTATION_ACTOR` set to an
+/// actor: every annotation write of that actor fails, so that a test can
+/// make a later write of a batch fail. A release build has no such hook.
+fn fail_for_actor_if_asked(actor: &str) -> Result<(), StoreError> {
+    #[cfg(debug_assertions)]
+    if std::env::var("DAMSEL_DEBUG_FAIL_ANNOTATION_ACTOR").is_ok_and(|asked| asked == actor) {
+        return Err(StoreError::Io(std::io::Error::other(
+            "annotation write failed (debug hook)",
+        )));
+    }
+    let _ = actor;
+    Ok(())
+}
+
 fn put_annotation_rows(
     store: &mut SqliteStore,
     object_id: &ObjectId,
@@ -175,6 +189,7 @@ fn put_annotation_rows(
     value: &str,
     actor: &str,
 ) -> Result<StoredAnnotation, StoreError> {
+    fail_for_actor_if_asked(actor)?;
     // The lowest source that owns the object; else the lowest source.
     let source_id = match store.source_for_object(object_id)? {
         Some(id) => id,
