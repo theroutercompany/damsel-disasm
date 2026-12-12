@@ -5,6 +5,7 @@
 //! by the CLI from a real Mach-O fixture, with notes written by the CLI (as
 //! other actors) and through the server's own annotation routes.
 
+use damsel_project::{AnnotationKind, NewAnnotation, ObjectId};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
@@ -36,9 +37,14 @@ impl Drop for UiServer {
 
 impl UiServer {
     fn spawn(extra: &[&std::ffi::OsStr]) -> Self {
+        Self::spawn_with(extra, &[])
+    }
+
+    fn spawn_with(extra: &[&std::ffi::OsStr], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
             .args(["ui", "--no-open", "--port", "0"])
             .args(extra)
+            .envs(env.iter().copied())
             .env_remove("DAMSEL_ACTOR")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -196,6 +202,35 @@ impl Project {
 
     fn serve(&self) -> UiServer {
         UiServer::spawn(&["--project".as_ref(), self.dir.as_os_str()])
+    }
+
+    fn serve_with(&self, env: &[(&str, &str)]) -> UiServer {
+        UiServer::spawn_with(&["--project".as_ref(), self.dir.as_os_str()], env)
+    }
+
+    /// Writes notes straight into the project's store, as another process
+    /// would (the CLI writes one note per process, too slow for thousands).
+    fn put_notes(&self, actor: &str, notes: &[(String, AnnotationKind, String)]) {
+        let meta = damsel_project::AnalysisProjectMeta {
+            project_id: damsel_project::ProjectId::new("test"),
+            name: String::new(),
+            analyzer_version: String::new(),
+        };
+        let mut store = damsel_project::open_store(
+            &self.dir.join("project.db"),
+            damsel_project::Create::Existing,
+            &meta,
+        )
+        .expect("open the project store");
+        let items: Vec<_> = notes
+            .iter()
+            .map(|(object, kind, value)| NewAnnotation {
+                object_id: ObjectId::parse(object.as_str()).expect("object id"),
+                kind: *kind,
+                value: value.clone(),
+            })
+            .collect();
+        damsel_project::put_annotations(&mut store, &items, actor).expect("write the notes");
     }
 }
 
@@ -524,4 +559,207 @@ fn the_route_wants_the_session_token() {
         server.base_url
     )));
     assert_eq!(status, 401);
+}
+
+fn note_at<'a>(answer: &'a Value, address: &str, kind: &str) -> &'a Value {
+    answer["annotations"]
+        .as_array()
+        .expect("annotations")
+        .iter()
+        .find(|row| row["address"] == address && row["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} at {address}: {answer}"))
+}
+
+// B1: Delete is offered only for a note the add route writes again exactly.
+#[test]
+fn a_note_the_add_route_would_refuse_is_not_deletable() {
+    let project = Project::new("restorable");
+    // Written by the server's own actor, by the CLI.
+    project.cli(
+        Some("ui"),
+        &["annotate", "--at", "_main+0x10", "--comment", "mid function note"],
+    );
+    project.cli(
+        Some("ui"),
+        &["annotate", "--function", "_helper", "--comment", "at the start"],
+    );
+    project.put_notes(
+        "ui",
+        &[
+            ("function:0x1000004a0".to_string(),
+                AnnotationKind::Comment,
+                "hidden\u{202E}order".to_string(),
+            ),
+            ("function:0x100000460".to_string(),
+                AnnotationKind::Comment,
+                "x".repeat(5000),
+            ),
+        ],
+    );
+    let server = project.serve();
+    let (image, _) = server.bound_image();
+    let answer = list(&server, &image, "?limit=1000");
+    assert_eq!(answer["total"], 4, "{answer}");
+
+    let start = note_at(&answer, "0x1000004a0", "comment");
+    let starts: Vec<_> = answer["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["value"] == "at the start")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["deletable"], true, "{start}");
+    assert_eq!(starts[0]["blocked"], Value::Null, "{start}");
+
+    let mid = note_at(&answer, "0x1000004c8", "comment");
+    assert_eq!(mid["actor"], "ui");
+    assert_eq!(mid["deletable"], false, "{mid}");
+    assert!(
+        mid["blocked"].as_str().is_some_and(|text| !text.is_empty()),
+        "a reason is given: {mid}"
+    );
+    for row in answer["annotations"].as_array().unwrap() {
+        let writable = row["value"] == "at the start";
+        assert_eq!(
+            row["deletable"], writable,
+            "only a note the add route accepts is deletable: {row}"
+        );
+        assert_eq!(row["blocked"].is_null(), writable, "{row}");
+    }
+}
+
+// B1: a row of another actor says why it cannot be deleted from the page.
+#[test]
+fn a_note_of_another_actor_says_who_wrote_it() {
+    let (_project, server, image, _id) = served_project("foreign");
+    let answer = list(&server, &image, "");
+    let foreign = note_at(&answer, "0x100000460", "rename");
+    assert_eq!(foreign["deletable"], false);
+    let reason = foreign["blocked"].as_str().expect("a reason");
+    assert!(reason.contains("bob"), "{reason}");
+    assert_eq!(note_at(&answer, "0x1000004b8", "rename")["blocked"], Value::Null);
+}
+
+// NB5: only a `function` object with a canonical address names an address.
+#[test]
+fn only_a_function_object_with_a_canonical_address_names_one() {
+    let project = Project::new("objects");
+    project.put_notes(
+        "ui",
+        &[
+            ("function:0x0000000100000460".to_string(), AnnotationKind::Comment, "padded".into()),
+            ("function:0X1000004A0".to_string(), AnnotationKind::Comment, "upper".into()),
+            ("function:0x1000004b8".to_string(), AnnotationKind::Comment, "canonical".into()),
+        ],
+    );
+    let server = project.serve();
+    let (image, _) = server.bound_image();
+    let answer = list(&server, &image, "");
+    let by_value = |value: &str| {
+        answer["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == value)
+            .unwrap_or_else(|| panic!("no {value}: {answer}"))
+            .clone()
+    };
+    for value in ["padded", "upper"] {
+        let row = by_value(value);
+        assert_eq!(row["address"], Value::Null, "{row}");
+        assert_eq!(row["deletable"], false, "{row}");
+    }
+    assert_eq!(by_value("canonical")["address"], "0x1000004b8");
+    assert_eq!(by_value("canonical")["deletable"], true);
+}
+
+// NB6: a note past the end of the function before it has no holder.
+#[test]
+fn a_note_outside_every_function_has_no_holder() {
+    let project = Project::new("holder");
+    project.put_notes(
+        "ui",
+        &[
+            ("function:0x1000004c0".to_string(), AnnotationKind::Comment, "inside".into()),
+            ("function:0x100000700".to_string(), AnnotationKind::Comment, "far past".into()),
+        ],
+    );
+    let server = project.serve();
+    let (image, _) = server.bound_image();
+    let answer = list(&server, &image, "");
+    assert_eq!(note_at(&answer, "0x1000004c0", "comment")["functionAddress"], "0x1000004b8");
+    let far = note_at(&answer, "0x100000700", "comment");
+    assert_eq!(far["functionAddress"], Value::Null, "{far}");
+    assert_eq!(far["functionName"], Value::Null, "{far}");
+}
+
+// NB3: a project with more notes than the cap says so.
+#[test]
+fn a_project_over_the_cap_is_listed_truncated() {
+    let project = Project::new("cap");
+    project.write_cli_notes();
+    let server = project.serve_with(&[("DAMSEL_UI_ANNOTATIONS_CAP", "3")]);
+    let (image, _) = server.bound_image();
+    let answer = list(&server, &image, "");
+    assert_eq!(answer["total"], 3, "{answer}");
+    assert_eq!(answer["truncated"], true, "{answer}");
+
+    let whole = project.serve();
+    let (image, _) = whole.bound_image();
+    let answer = list(&whole, &image, "");
+    assert_eq!(answer["total"], 4, "{answer}");
+    assert_eq!(answer["truncated"], false, "{answer}");
+}
+
+fn many_notes(count: usize) -> Vec<(String, AnnotationKind, String)> {
+    (0..count)
+        .map(|index| {
+            // Distinct addresses, most of them outside any function.
+            (
+                format!("function:{:#x}", 0x1_0000_0000u64 + index as u64 * 4),
+                AnnotationKind::Comment,
+                format!("note {index}"),
+            )
+        })
+        .collect()
+}
+
+// B3: the sorted rows are kept; a new note shows at once.
+#[test]
+fn a_large_project_answers_a_page_fast_and_a_new_note_shows() {
+    let project = Project::new("large");
+    project.put_notes("cli", &many_notes(20_000));
+    let server = project.serve();
+    let (image, id) = server.bound_image();
+    let first = list(&server, &image, "?limit=100");
+    assert_eq!(first["total"], 20_000);
+
+    let started = Instant::now();
+    let page = list(&server, &image, "?limit=100&offset=5000");
+    let took = started.elapsed();
+    assert_eq!(page["total"], 20_000);
+    assert!(took < Duration::from_millis(500), "a cached page took {took:?}");
+
+    write_note(&server, &id, "_main", "comment", "brand new");
+    let after = list(&server, &image, "?q=brand%20new");
+    assert_eq!(after["total"], 1, "{after}");
+    let again = list(&server, &image, "?limit=100");
+    assert_eq!(again["total"], 20_001, "the cached rows are not stale");
+
+    // One request reads the whole list for an export.
+    let started = Instant::now();
+    let all = list(&server, &image, "?limit=all");
+    assert_eq!(all["annotations"].as_array().unwrap().len(), 20_001);
+    assert_eq!(all["total"], 20_001);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn limit_all_answers_every_match_once() {
+    let (_project, server, image, _id) = served_project("limit-all");
+    let all = list(&server, &image, "?limit=all");
+    assert_eq!(rows(&all), all_rows(), "{all}");
+    let some = list(&server, &image, "?limit=all&kind=rename");
+    assert_eq!(some["annotations"].as_array().unwrap().len(), 3);
 }
