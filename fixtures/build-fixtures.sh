@@ -86,6 +86,7 @@ ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-samp
 958806d709a1b550b953885a30faa4185fee5c90d07fa2edf74c7075faf94c1e dual-slot-lookup
 021aaeec691319623c6a260fe5bddaf4d0f624c91eb1c70cda2e93e7bf662e20 dual-slot-plugin
 248ef0618ac40bb06916889c63c0e845b74d79fdbc10ee0bb8a6e73af2ea5bbe chained-many-libs
+155b3a9a1e3eccce85fcd38a6405ef41446ed8e6a31cd57102b6c040a2d340c8 classic-many-libs
 EOF
 }
 
@@ -351,7 +352,9 @@ build_elf_fixtures() {
 # classic bind opcodes and with chained fixups) and bundle-loader-plugin
 # (`-bundle -bundle_loader`, ordinal 0xff, chained fixups), plus
 # dual-slot-lookup and dual-slot-plugin (classic binds; one symbol is both
-# called and stored in data, so it has two bind slots). No SDK is
+# called and stored in data, so it has two bind slots), chained-many-libs
+# (200 libraries, chained fixups) and classic-many-libs (254 libraries,
+# classic binds). No SDK is
 # needed: the sources name no library. Like the ELF fixtures they are
 # installed only when clang and ld64.lld have the pinned versions.
 build_lld_macho_fixtures() {
@@ -364,19 +367,28 @@ build_lld_macho_fixtures() {
   lm_tmp="$(mktemp_dir lld-macho-build)"
   lm_triple="arm64-apple-macos13.0"
   lm_link() { "$lm_lld" -arch arm64 -platform_version macos 13.0 13.0 "$@"; }
-  # 200 dylibs, so that the chained import library ordinals reach past 127.
+  # 254 dylibs. The first 200 make the chained import library ordinals reach
+  # past 127 (chained-many-libs); all 254 make the dynamic lookup ordinal
+  # 0xfe ambiguous (classic-many-libs: `_ml_f254` is bound from library 254,
+  # `_ml_missing` by dynamic lookup).
   lm_build_many_libs() {
     lm_libs=""
+    lm_libs200=""
     lm_i=1
-    while [ "$lm_i" -le 200 ]; do
+    while [ "$lm_i" -le 254 ]; do
       "$lm_clang" --target="$lm_triple" -DNAME="ml_f$lm_i" -c many-libs-lib.c -o "$lm_tmp/ml$lm_i.o" \
         && lm_link -dylib -install_name "@rpath/libml$lm_i.dylib" -undefined dynamic_lookup -o "$lm_tmp/libml$lm_i.dylib" "$lm_tmp/ml$lm_i.o" \
         || return 1
       lm_libs="$lm_libs -lml$lm_i"
+      if [ "$lm_i" -le 200 ]; then
+        lm_libs200="$lm_libs"
+      fi
       lm_i=$((lm_i + 1))
     done
     "$lm_clang" --target="$lm_triple" -c many-libs.c -o "$lm_tmp/ml.o" \
-      && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/chained-many-libs" "$lm_tmp/ml.o"
+      && lm_link -fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs200 -o "$lm_tmp/chained-many-libs" "$lm_tmp/ml.o" \
+      && "$lm_clang" --target="$lm_triple" -c many-libs-254.c -o "$lm_tmp/ml254.o" \
+      && lm_link -no_fixup_chains -undefined dynamic_lookup -e _main -L"$lm_tmp" $lm_libs -o "$lm_tmp/classic-many-libs" "$lm_tmp/ml254.o"
   }
   if ! ( cd "$SRC" \
     && "$lm_clang" --target="$lm_triple" -c dynamic-lookup.c -o "$lm_tmp/dl.o" \
@@ -406,7 +418,7 @@ build_lld_macho_fixtures() {
     return 0
   fi
   lm_status=0
-  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin chained-many-libs; do
+  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin dual-slot-lookup dual-slot-plugin chained-many-libs classic-many-libs; do
     mv "$lm_tmp/$lm_name" "$BIN/$lm_name"
     expected_hash="$(print_manifest | awk -v n="$lm_name" '$2 == n { print $1 }')"
     actual_hash="$(sha256_file "$BIN/$lm_name")"
@@ -903,7 +915,7 @@ print_help() {
   cat <<'EOF'
 Usage:
   fixtures/build-fixtures.sh                  Rebuild fixtures (macOS + Xcode only).
-  fixtures/build-fixtures.sh --elf            Rebuild the ELF64 fixtures (clang + ld.lld, any host).
+  fixtures/build-fixtures.sh --elf            Rebuild the ELF64 and lld Mach-O fixtures (clang + ld.lld, any host).
   fixtures/build-fixtures.sh --check          Portable drift check for fixture/corpus hashes.
   fixtures/build-fixtures.sh --manifest       Print fixture hash manifest.
   fixtures/build-fixtures.sh --manifest-corpus

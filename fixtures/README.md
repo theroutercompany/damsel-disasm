@@ -40,6 +40,10 @@ Fixture inventory (checked in under `fixtures/bin`):
   200 dylibs (`-undefined dynamic_lookup`), importing from libraries 1,
   130 and 200 and one symbol by flat lookup: the library ordinals of its
   chained imports pass 127.
+- `classic-many-libs`: arm64 executable with classic bind opcodes linked
+  against 254 dylibs (`-undefined dynamic_lookup`): `_ml_f254` is bound
+  from library 254 and `_ml_missing` by dynamic lookup, and both carry
+  ordinal 0xfe in the symbol table, so the byte alone is ambiguous.
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -71,7 +75,9 @@ Sources:
   `src/many-libs.c` and `src/many-libs-lib.c` build `chained-many-libs`:
   200 dylibs `libmlN.dylib` (`-dylib -install_name @rpath/libmlN.dylib`,
   compiled with `-DNAME=ml_fN`, not checked in), then `-fixup_chains
-  -undefined dynamic_lookup -e _main` against them.
+  -undefined dynamic_lookup -e _main` against them. `src/many-libs-254.c`
+  builds `classic-many-libs` against all 254 dylibs with
+  `-no_fixup_chains`.
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:
