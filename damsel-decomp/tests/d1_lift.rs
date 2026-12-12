@@ -250,10 +250,20 @@ fn lifts_fp_arithmetic_and_accumulate() {
 fn type_hints_refine_addrof_rendering() {
     use damsel_decomp::{StructFieldHint, TypeHints, render_pseudocode_with_types};
 
-    let instructions = disassemble_main();
+    // `_main`'s own stores through (sp + 0x10) and (sp + 0x18) are the
+    // saved fp and lr, which the renderer folds into one line (DEC-F08).
+    // Plain stores to those slots stand in for a struct on the stack:
+    // str x0, [sp, #16]; str x1, [sp, #24]; ldr x2, [sp, #8]; ret.
+    let words: [[u8; 4]; 4] = [
+        [0xe0, 0x0b, 0x00, 0xf9],
+        [0xe1, 0x0f, 0x00, 0xf9],
+        [0xe2, 0x07, 0x40, 0xf9],
+        [0xc0, 0x03, 0x5f, 0xd6],
+    ];
+    let instructions = damsel_core::decode_aarch64(&words.concat(), 0x1000, None).unwrap();
     let function = damsel_decomp::lift_arm64(&instructions);
 
-    // _main's rendering stores through (sp + 0x10) and (sp + 0x18) — bind sp to a
+    // The rendering stores through (sp + 0x10) and (sp + 0x18) — bind sp to a
     // struct with fields at exactly those offsets.
     let untyped = damsel_decomp::render_pseudocode(&function, Some("_main"));
     let untyped_text: Vec<&str> = untyped.lines.iter().map(|l| l.text.as_str()).collect();

@@ -806,7 +806,7 @@ fn search_from_index(index: &Nav, query: &SearchQuery<'_>) -> Result<Vec<Candida
     {
         for string in index.strings(None, None, usize::MAX)? {
             let len = string.len as usize;
-            if let Some(value) = values.value(string.address, len) {
+            if let Some(value) = values.text(string.address, &string.encoding, len) {
                 candidates.push(Candidate {
                     kind_priority: 4,
                     kind: "string",
@@ -900,9 +900,9 @@ fn search_from_facts(
             let Ok(address) = u64::from_str_radix(object.key().trim_start_matches("0x"), 16) else {
                 continue;
             };
-            let (_, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
+            let (encoding, len_part) = fact.payload.split_once("|len=").unwrap_or(("utf8", "0"));
             let len: usize = len_part.parse().unwrap_or(0);
-            if let Some(value) = values.value(address, len) {
+            if let Some(value) = values.text(address, encoding, len) {
                 push(
                     4,
                     "string",
