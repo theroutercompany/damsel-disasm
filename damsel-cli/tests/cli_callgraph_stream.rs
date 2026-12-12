@@ -263,9 +263,13 @@ fn a_big_json_answer_runs_in_a_small_address_space() {
         "tail: {:?}",
         &text[text.len() - 60..]
     );
-    // Every function is expanded once and has `CALLS` callees, so the walk
-    // holds about `FUNCTIONS * CALLS` nodes, far more than a small address
-    // space holds as one value.
+    // Every function is expanded once into `CALLS` children, repeated
+    // ones included, so the tree holds the root and `FUNCTIONS * CALLS`
+    // nodes, and the answer repeats `"depth":` once more for the depth
+    // asked. That is 12 MB, far more than a small address space holds as
+    // one value, and it is not cut.
     let nodes = text.matches("\"depth\":").count();
-    assert!(nodes > FUNCTIONS * CALLS / 2, "{nodes} nodes");
+    assert_eq!(nodes, 1 + 1 + FUNCTIONS * CALLS, "{nodes} nodes");
+    assert!(!text.contains("\"truncated\""), "answer was cut");
+    assert!(text.len() > 10_000_000, "{} bytes", text.len());
 }
