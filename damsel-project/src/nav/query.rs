@@ -1096,6 +1096,7 @@ impl Nav {
 #[cfg(debug_assertions)]
 thread_local! {
     static PROBE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PHRASE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Adds the virtual machine steps `statement` took to this thread's count.
@@ -1105,6 +1106,7 @@ thread_local! {
 fn count_probe_steps(statement: &rusqlite::Statement<'_>) {
     let steps = statement.reset_status(rusqlite::StatementStatus::VmStep);
     PROBE_STEPS.with(|total| total.set(total.get() + u64::try_from(steps).unwrap_or(0)));
+    PHRASE_RUNS.with(|total| total.set(total.get() + 1));
 }
 
 #[cfg(not(debug_assertions))]
@@ -1116,4 +1118,14 @@ fn count_probe_steps(_statement: &rusqlite::Statement<'_>) {}
 #[doc(hidden)]
 pub fn take_probe_steps() -> u64 {
     PROBE_STEPS.with(|total| total.replace(0))
+}
+
+/// The trigram-table phrase statements the name probes of this thread ran
+/// since the last call, and the count back to zero. Debug builds only. The
+/// steps do not see the rows the trigram table examines inside one
+/// statement, so a test that a piece is not run at all counts statements.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_phrase_runs() -> u64 {
+    PHRASE_RUNS.with(|total| total.replace(0))
 }

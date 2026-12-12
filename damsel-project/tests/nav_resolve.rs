@@ -455,10 +455,14 @@ fn an_unusable_index_is_read_around() {
     );
 }
 
-/// A project of `functions` functions `fn_0000000`..., `imports` imports
+#[cfg(debug_assertions)]
+mod probe_work {
+    use super::*;
+
+/// A project of `functions` functions `{prefix}0000000`..., `imports` imports
 /// `_imp_00000`... and `symbols` data symbols `_sym_00000`..., written
 /// through the store.
-fn large_project(dir: &Path, functions: usize, imports: usize, symbols: usize) -> StoreHandle {
+fn large_project(dir: &Path, prefix: &str, functions: usize, imports: usize, symbols: usize) -> StoreHandle {
     let meta = AnalysisProjectMeta {
         project_id: ProjectId::new("01a183ce-ed53-743d-bec2-6451f8ed4bc9"),
         name: "large".to_string(),
@@ -471,7 +475,7 @@ fn large_project(dir: &Path, functions: usize, imports: usize, symbols: usize) -
         let start = 0x1000 + 0x20 * i as u64;
         let object = format!("function:{start:#x}");
         put(&mut store, first, &object, "seed", "function_starts");
-        let seed = format!("symbol_table|name=fn_{i:07}|size=0");
+        let seed = format!("symbol_table|name={prefix}{i:07}|size=0");
         put(&mut store, first, &object, "seed", &seed);
         let bound = format!("{start:#x}-{:#x}|stop=return", start + 0x10);
         put(&mut store, first, &object, "function_bound", &bound);
@@ -538,7 +542,7 @@ fn project_sized(dir: &Path) -> StoreHandle {
     // More imports and symbols than their share (a third of 10,000, and a
     // half of the rest), and enough functions that a probe that walks
     // them is dear.
-    large_project(dir, 30_000, 4_000, 4_000)
+    large_project(dir, "fn_", 30_000, 4_000, 4_000)
 }
 
 /// Steps of the name probes of one pass, above which it reads more than
@@ -547,3 +551,50 @@ fn project_sized(dir: &Path) -> StoreHandle {
 /// 50,000 steps in this project, and over 200,000 when a probe for imports
 /// or symbols walks every function a piece names (30,000 here).
 const STEP_BOUND: u64 = 100_000;
+
+/// Names that share all the trigrams of a piece that no name contains
+/// (`foo_baz` is not in `foo_bar_baz_...`, but every trigram of it is):
+/// the trigram table examines every row to find that out, and the matches
+/// limit of a probe does not bound that, so the steps of the virtual machine
+/// do not see it. A piece is run only when one of its trigrams names few
+/// rows; the statements run are the signal. Names that are near are still
+/// found, by pieces with a rare trigram.
+#[test]
+fn a_piece_made_of_common_trigrams_is_not_looked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    // More functions than the matches of a probe (2,048).
+    let store = large_project(dir.path(), "foo_bar_baz_", 5_000, 50, 50);
+    drop(nav::open(&store).unwrap());
+    let resolver = Resolver::open_indexed(&store).unwrap().unwrap();
+    let _ = nav::take_phrase_runs();
+    for query in ["foo_baz", "foo_bar_bar_baz"] {
+        let _ = nav::take_phrase_runs();
+        match resolver.resolve(query, NameSpace::All) {
+            Err(ResolveError::UnknownName { .. }) => {}
+            other => panic!("{query}: {other:?}"),
+        }
+        let runs = nav::take_phrase_runs();
+        assert_eq!(runs, 0, "{query}: {runs} trigram statements run");
+    }
+    // A typo in a name with a rare part is found, by a piece that is run.
+    for (typo, expected) in [
+        ("xoo_bar_baz_0002500", "foo_bar_baz_0002500"),
+        ("foo_bar_baz_000250x", "foo_bar_baz_0002500"),
+        ("_imp_0003x", "import:_imp_00030"),
+        ("xsym_00030", "_sym_00030"),
+    ] {
+        let _ = nav::take_phrase_runs();
+        match resolver.resolve(typo, NameSpace::All) {
+            Err(ResolveError::UnknownName { suggestions, .. }) => {
+                assert_eq!(
+                    suggestions.first().map(String::as_str),
+                    Some(expected),
+                    "{typo}: {suggestions:?}"
+                );
+            }
+            other => panic!("{typo}: {other:?}"),
+        }
+        assert!(nav::take_phrase_runs() > 0, "{typo}: no piece was run");
+    }
+}
+}
