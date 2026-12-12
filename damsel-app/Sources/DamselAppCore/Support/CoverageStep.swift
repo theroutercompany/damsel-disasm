@@ -41,8 +41,7 @@ enum CoverageStep {
 
     /// The address of the range that comes after `address` and nearest to
     /// it, nil when `gaps` has none. The addresses are those of
-    /// `targetStart(of:alignment:)`, and the comparison is with them, so
-    /// a step from the address of a range goes to the range after it. At
+    /// `targetStart(of:alignment:)`, and the comparison is with them. At
     /// the address of a range, and from inside one, that is the range
     /// after it. The order of `gaps` does not matter.
     static func nextStart(after address: UInt64, in gaps: [ProjectCoverageGap], alignment: UInt64 = 1) -> UInt64? {

@@ -5850,10 +5850,13 @@ extension WorkbenchStore {
     }
 
     /// A click on a range: goes to its first address on the jump path, so
-    /// Back returns. Returns false when the jump did not happen.
+    /// Back returns. On arm64 that is rounded up to an instruction boundary
+    /// inside the range, as the step commands do. Returns false when the
+    /// jump did not happen.
     @discardableResult
     public func openCoverageGap(_ gap: ProjectCoverageGap) async -> Bool {
-        await jumpReportingResult(to: gap.start)
+        let alignment = CoverageStep.alignment(architecture: loadedImage?.architecture)
+        return await jumpReportingResult(to: CoverageStep.targetStart(of: gap, alignment: alignment) ?? gap.start)
     }
 
     /// Empties the Coverage navigator for another image or project. An
