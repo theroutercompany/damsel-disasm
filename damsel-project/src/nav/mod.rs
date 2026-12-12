@@ -1019,6 +1019,23 @@ mod tests {
     }
 
     #[test]
+    fn invalidating_keeps_a_rebuild_of_the_same_state() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        let key = key_of_index(&other);
+        // Another process built the index again from the same project
+        // state: the same key, another build.
+        other
+            .execute(
+                "UPDATE nav_meta SET value = 'another build' WHERE key = 'built'",
+                [],
+            )
+            .unwrap();
+        nav.invalidate();
+        assert_eq!(key_of_index(&other), key, "the fresh build is kept");
+    }
+
+    #[test]
     fn invalidating_behind_a_writer_neither_waits_nor_unlinks() {
         let root = tempfile::tempdir().unwrap();
         let (nav, other) = index_and_other_connection(root.path());
