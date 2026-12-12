@@ -206,15 +206,26 @@ fn check_found_damage(result: Result<String, rusqlite::Error>) -> bool {
 pub struct Nav {
     conn: Connection,
     /// The key of the project state that the index held when this
-    /// connection opened it: what [`Nav::invalidate`] deletes, and only
-    /// that, so that an index another process built since is kept.
+    /// connection opened it, and the token of the build that wrote it:
+    /// [`Nav::invalidate`] deletes that key only while both are unchanged,
+    /// so that an index another process built since is kept, also one
+    /// built again from the same project state.
     key: Option<String>,
+    built: Option<String>,
 }
 
 impl Nav {
     fn over(conn: Connection) -> Self {
         let key = nav_key(&conn).ok().flatten();
-        Nav { conn, key }
+        let built = key.as_ref().and_then(|_| {
+            conn.query_row("SELECT value FROM nav_meta WHERE key = 'built'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+        });
+        Nav { conn, key, built }
     }
 
     /// True when the project has a function under a spelling of its
@@ -249,8 +260,9 @@ impl Nav {
     /// Make the next open of the index build it again, without removing
     /// the file under another connection: the key of the project state is
     /// deleted, so that the index is stale for everyone, but only while it
-    /// still is the key this connection read. Another process that built
-    /// the index again meanwhile wrote a new key, which stays.
+    /// still is the key this connection read, written by the same build.
+    /// Another process that built the index again meanwhile wrote a new
+    /// build token (and maybe a new key), which stays.
     ///
     /// The wait for a busy file is short. A busy index is being written
     /// by a builder, which leaves a fresh index; nothing is unlinked then.
@@ -262,9 +274,11 @@ impl Nav {
             return;
         };
         let _ = self.conn.busy_timeout(INVALIDATE_WAIT);
+        // An index from before build tokens has none: the key alone decides.
         let _ = self.conn.execute(
-            "DELETE FROM nav_meta WHERE key = 'key' AND value = ?1",
-            [key],
+            "DELETE FROM nav_meta WHERE key = 'key' AND value = ?1
+               AND (SELECT value FROM nav_meta WHERE key = 'built') IS ?2",
+            rusqlite::params![key, self.built],
         );
         let _ = self.conn.busy_timeout(BUSY_WAIT);
     }
