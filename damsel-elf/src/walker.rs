@@ -20,7 +20,7 @@ use damsel_core::Architecture;
 /// A raw `Elf64_Phdr` view (little-endian, ELF64).
 #[derive(Debug, Clone, Copy)]
 pub struct RawSegment {
-    pub p_type: u32,
+    pub p_type: object::elf::ProgramType,
     pub p_flags: u32,
     pub p_offset: u64,
     pub p_vaddr: u64,
@@ -46,7 +46,7 @@ pub fn parse_segments(bytes: &[u8], phoff: u64, phnum: u16) -> Option<Vec<RawSeg
             u64::from_le_bytes(buf)
         };
         out.push(RawSegment {
-            p_type: read_u32(base),
+            p_type: object::elf::ProgramType(read_u32(base)),
             p_flags: read_u32(base + 4),
             p_offset: read_u64(base + 8),
             p_vaddr: read_u64(base + 16),
@@ -97,7 +97,7 @@ fn parse_dynamic_entries(bytes: &[u8], segments: &[RawSegment]) -> Option<Vec<Ra
         let tag = u64::from_le_bytes(tag);
         let value = u64::from_le_bytes(value);
         out.push(RawDynamic { tag, value });
-        if tag == object::elf::DT_NULL as u64 {
+        if tag == object::elf::DT_NULL.0 as u64 {
             break;
         }
     }
@@ -250,7 +250,7 @@ fn declared_symbol_count(
     let get = |tag: u64| entries.iter().find(|e| e.tag == tag).map(|e| e.value);
 
     // 1. SysV hash: nbucket, nchain, … — nchain == symbol count.
-    if let Some(hash) = get(object::elf::DT_HASH as u64)
+    if let Some(hash) = get(object::elf::DT_HASH.0 as u64)
         && let Some(offset) = vaddr_to_offset(segments, hash)
         && let Some(header) = bytes_at(bytes, offset as usize, 8)
     {
@@ -260,14 +260,14 @@ fn declared_symbol_count(
     }
 
     // 2. GNU hash walk.
-    let gnu_hash = get(object::elf::DT_GNU_HASH as u64)?;
+    let gnu_hash = get(object::elf::DT_GNU_HASH.0 as u64)?;
     gnu_hash_symbol_count(bytes, segments, gnu_hash)
 }
 
 /// Step 3 in the module docs: the entries between `DT_SYMTAB` and the
 /// nearest dynamic table above it, or `None` when no table follows.
 fn layout_symbol_count(symtab: u64, entries: &[RawDynamic]) -> Option<usize> {
-    const FOLLOWING_TABLES: [i64; 9] = [
+    const FOLLOWING_TABLES: [object::elf::DynamicTag; 9] = [
         object::elf::DT_STRTAB,
         object::elf::DT_HASH,
         object::elf::DT_GNU_HASH,
@@ -280,7 +280,7 @@ fn layout_symbol_count(symtab: u64, entries: &[RawDynamic]) -> Option<usize> {
     ];
     let next = entries
         .iter()
-        .filter(|e| FOLLOWING_TABLES.iter().any(|tag| *tag as u64 == e.tag))
+        .filter(|e| FOLLOWING_TABLES.iter().any(|tag| tag.0 as u64 == e.tag))
         .map(|e| e.value)
         .filter(|address| *address > symtab)
         .min()?;
@@ -347,8 +347,8 @@ pub struct SegmentOnlyDynamic {
 pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnlyDynamic> {
     let entries = parse_dynamic_entries(bytes, segments)?;
     let get = |tag: u64| entries.iter().find(|e| e.tag == tag).map(|e| e.value);
-    let strtab_addr = get(object::elf::DT_STRTAB as u64)?;
-    let strsz = get(object::elf::DT_STRSZ as u64)?;
+    let strtab_addr = get(object::elf::DT_STRTAB.0 as u64)?;
+    let strsz = get(object::elf::DT_STRSZ.0 as u64)?;
     let strtab = read_strtab_bytes(bytes, segments, strtab_addr, strsz)?;
 
     let mut problems = Vec::new();
@@ -362,16 +362,24 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
             object::elf::DT_RUNPATH,
         ]
         .iter()
-        .any(|tag| *tag as u64 == entry.tag);
+        .any(|tag| tag.0 as u64 == entry.tag);
         if !wanted {
             continue;
         }
         let Some(text) = dynamic_budget.string_at(strtab, entry.value, 1) else { continue };
         match entry.tag {
-            t if t == object::elf::DT_NEEDED as u64 => out_entries.push(ElfDynamicEntry::Needed(text)),
-            t if t == object::elf::DT_SONAME as u64 => out_entries.push(ElfDynamicEntry::Soname(text)),
-            t if t == object::elf::DT_RPATH as u64 => out_entries.push(ElfDynamicEntry::Rpath(text)),
-            t if t == object::elf::DT_RUNPATH as u64 => out_entries.push(ElfDynamicEntry::Runpath(text)),
+            t if t == object::elf::DT_NEEDED.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Needed(text))
+            }
+            t if t == object::elf::DT_SONAME.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Soname(text))
+            }
+            t if t == object::elf::DT_RPATH.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Rpath(text))
+            }
+            t if t == object::elf::DT_RUNPATH.0 as u64 => {
+                out_entries.push(ElfDynamicEntry::Runpath(text))
+            }
             _ => {}
         }
     }
@@ -381,7 +389,7 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
     let mut symbols = Vec::new();
     let mut dynsym_by_index = Vec::new();
     let mut budget = NameBudget::for_file("symbol_names", bytes.len());
-    if let Some(symtab_addr) = get(object::elf::DT_SYMTAB as u64) {
+    if let Some(symtab_addr) = get(object::elf::DT_SYMTAB.0 as u64) {
         // Every count is bounded by the entries the file holds before it
         // sizes any allocation. A declared (hash table) count is file data:
         // it is also bounded by the layout, and an excess is recorded.
@@ -447,7 +455,7 @@ pub fn walk_dynamic(bytes: &[u8], segments: &[RawSegment]) -> Option<SegmentOnly
                 // STT_FUNC and STT_GNU_IFUNC seed functions; STT_NOTYPE
                 // (linker markers such as `_end`) does not.
                 let is_code = matches!(
-                    st_info & 0xf,
+                    object::elf::SymbolType(st_info & 0xf),
                     object::elf::STT_FUNC | object::elf::STT_GNU_IFUNC
                 );
                 symbols.push(ElfSymbol {
@@ -490,7 +498,7 @@ fn resolve_versions(
     // Version-index → name map from DT_VERNEED.
     // One copy of each name; the symbols that use it share it.
     let mut by_index: std::collections::BTreeMap<u16, std::sync::Arc<str>> = Default::default();
-    if let Some(verneed_addr) = get(object::elf::DT_VERNEED as u64) {
+    if let Some(verneed_addr) = get(object::elf::DT_VERNEED.0 as u64) {
         if let Some(base) = vaddr_to_offset(segments, verneed_addr) {
             let read_u16 = |off: usize| -> Option<u16> {
                 let b = bytes_at(bytes, off, 2)?;
@@ -538,7 +546,7 @@ fn resolve_versions(
     }
 
     // DT_VERSYM array: one u16 per dynamic symbol (mask the hidden bit).
-    if let Some(versym_addr) = get(object::elf::DT_VERSYM as u64) {
+    if let Some(versym_addr) = get(object::elf::DT_VERSYM.0 as u64) {
         if let Some(base) = vaddr_to_offset(segments, versym_addr) {
             for (index, slot) in out.iter_mut().enumerate() {
                 let Some(b) = (base as usize)
@@ -559,7 +567,10 @@ fn resolve_versions(
 
 /// Kind name of a dynamic relocation type. The type numbers belong to the
 /// machine: 7 is `R_X86_64_JUMP_SLOT` but `R_AARCH64_JUMP_SLOT` is 1026.
-fn relocation_kind(architecture: Architecture, r_type: u32) -> &'static str {
+fn relocation_kind(
+    architecture: Architecture,
+    r_type: object::elf::RelocationType,
+) -> &'static str {
     use object::elf::*;
     match architecture {
         Architecture::X86_64 => match r_type {
@@ -630,7 +641,8 @@ pub fn walk_relocations(
             let addend = read_u64(16) as i64;
             let r_type = (info & 0xffff_ffff) as u32;
             let sym_index = (info >> 32) as usize;
-            let kind = relocation_kind(architecture, r_type).to_string();
+            let kind =
+                relocation_kind(architecture, object::elf::RelocationType(r_type)).to_string();
             let named = (sym_index > 0)
                 .then(|| dynsym.get(sym_index))
                 .flatten()

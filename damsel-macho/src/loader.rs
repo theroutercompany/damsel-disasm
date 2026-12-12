@@ -2,6 +2,7 @@ use crate::bind::{BindRecord, read_binds};
 use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
+use crate::object_compat;
 use damsel_core::{
     Architecture, BinaryFormat, BinaryImage, BinarySource, DyldMetadata, Endianness, Import,
     ImportBindingKind, ImportBindingRecord, ImportBindingSource, LoadDiagnostic, LoadTable,
@@ -50,7 +51,11 @@ fn load_from_source(
     let (slice, mut available_slices) = select_slice(bytes)?;
     let slice_range = checked_range(slice.offset, slice.size, bytes.len() as u64)?;
     let slice_bytes = &bytes[slice_range];
-    let object_file = object::File::parse(slice_bytes).map_err(|error| {
+    // Object 0.41 reads a symbol table's strings while it parses the slice, so a table past
+    // the end fails the parse. The parser gets a copy in which such a table is empty, which
+    // keeps its names unreadable as object 0.39 did.
+    let symbol_strings = crate::symbol_strings::tolerate_symbol_strings(slice_bytes);
+    let object_file = object::File::parse(symbol_strings.as_ref()).map_err(|error| {
         if slice.is_universal {
             MachoError::MalformedFatBinary(format!(
                 "selected arm64 slice object parse error: {error}"
@@ -115,8 +120,9 @@ fn load_from_source(
         dyld.metadata.import_bindings.clone(),
         dyld.metadata.stubs.clone(),
     );
+    // This reads object's view of the slice, so it takes the same copy as the parse above.
     if let Err(error) = augment_dysymtab_bindings_and_stubs(
-        slice_bytes,
+        symbol_strings.as_ref(),
         &goblin_mach,
         &binds,
         &imports,
@@ -283,7 +289,7 @@ pub(crate) fn arm64_candidates<Fat: FatArch>(arches: &[Fat]) -> Vec<(u8, usize, 
         .enumerate()
         .filter(|(_, arch)| arch.architecture() == object::Architecture::Aarch64)
         .map(|(index, arch)| {
-            let subtype = arch.cpusubtype() & !CPU_SUBTYPE_MASK;
+            let subtype = arch.cpusubtype().0 & !CPU_SUBTYPE_MASK;
             (
                 arm64_subtype_rank(subtype),
                 index,
@@ -508,7 +514,7 @@ fn checked_range(offset: u64, size: u64, file_len: u64) -> Result<std::ops::Rang
 }
 
 fn arm64_subtype_rank(subtype: u32) -> u8 {
-    match subtype {
+    match object::macho::CpuSubtypeId(subtype) {
         CPU_SUBTYPE_ARM64E => 2,
         CPU_SUBTYPE_ARM64_ALL => 1,
         _ => 0,
@@ -517,7 +523,10 @@ fn arm64_subtype_rank(subtype: u32) -> u8 {
 
 pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
-    match (cputype, subtype) {
+    match (
+        object::macho::CpuType(cputype),
+        object::macho::CpuSubtypeId(subtype),
+    ) {
         (object::macho::CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => Ok(Architecture::Arm64e),
         (object::macho::CPU_TYPE_ARM64, _) => Ok(Architecture::Arm64),
         _ => Err(MachoError::UnsupportedThinArchitecture {
@@ -530,7 +539,7 @@ pub(crate) fn map_selected_architecture(cputype: u32, cpusubtype: u32) -> Result
 fn map_slice_architecture(kind: object::Architecture, cpusubtype: u32) -> Option<Architecture> {
     let subtype = cpusubtype & !CPU_SUBTYPE_MASK;
     match kind {
-        object::Architecture::Aarch64 => Some(if subtype == CPU_SUBTYPE_ARM64E {
+        object::Architecture::Aarch64 => Some(if subtype == CPU_SUBTYPE_ARM64E.0 {
             Architecture::Arm64e
         } else {
             Architecture::Arm64
@@ -548,7 +557,7 @@ fn collect_fat_slice_descriptors<Fat: FatArch>(
     let mut descriptors = arches
         .iter()
         .filter_map(|arch| {
-            let architecture = map_slice_architecture(arch.architecture(), arch.cpusubtype())?;
+            let architecture = map_slice_architecture(arch.architecture(), arch.cpusubtype().0)?;
             let (offset, size) = arch.file_range();
             if checked_range(offset, size, file_len).is_err() {
                 return None;
@@ -557,14 +566,14 @@ fn collect_fat_slice_descriptors<Fat: FatArch>(
                 offset,
                 size,
                 is_universal: true,
-                cpu_subtype: arch.cpusubtype() & !CPU_SUBTYPE_MASK,
+                cpu_subtype: arch.cpusubtype().0 & !CPU_SUBTYPE_MASK,
                 architecture,
                 // Only an arm64 entry can be the selection; an entry of
                 // another CPU type may name the same range and subtype.
                 selected: arch.architecture() == object::Architecture::Aarch64
                     && offset == selected.offset
                     && size == selected.size
-                    && (arch.cpusubtype() & !CPU_SUBTYPE_MASK) == selected.cpu_subtype,
+                    && (arch.cpusubtype().0 & !CPU_SUBTYPE_MASK) == selected.cpu_subtype,
             })
         })
         .collect::<Vec<_>>();
@@ -651,12 +660,13 @@ fn collect_sections<'a>(
             // has no file bytes. It is never code, whatever its attribute
             // bits say.
             let zerofill = file_range.is_none();
+            let section_kind = object_compat::section_kind(&section);
             let executable = !zerofill
-                && (section.kind() == object::SectionKind::Text
+                && (section_kind == object_compat::SectionKind::Text
                     || matches!(
                         section.flags(),
-                        SectionFlags::MachO { flags }
-                            if flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
+                        SectionFlags::MachO { flags, .. }
+                            if flags.0 & (S_ATTR_PURE_INSTRUCTIONS.0 | S_ATTR_SOME_INSTRUCTIONS.0) != 0
                     ));
 
             Section {
@@ -673,7 +683,7 @@ fn collect_sections<'a>(
                 },
                 file_offset,
                 file_size,
-                kind: format!("{:?}", section.kind()),
+                kind: format!("{:?}", section_kind),
                 executable,
             }
         })
@@ -731,20 +741,24 @@ fn collect_symbols<'a>(file: &object::File<'a, &'a [u8]>) -> Vec<Symbol> {
             .section_index()
             .and_then(|index| file.section_by_index(index).ok())
             .and_then(|section| section.name().ok().map(str::to_string));
-        let fingerprint = (name.clone(), symbol.address(), symbol.is_undefined());
+        // Address, definition and scope follow object 0.39 (see `object_compat`).
+        let address = object_compat::address(&symbol);
+        let undefined = object_compat::is_undefined(&symbol);
+        let fingerprint = (name.clone(), address, undefined);
         if !seen.insert(fingerprint) {
             continue;
         }
 
         collected.push(Symbol {
             name,
-            address: symbol.address(),
-            size: symbol.size(),
-            kind: map_symbol_kind(symbol.kind()),
-            defined: !symbol.is_undefined(),
-            global: symbol.is_global(),
+            address,
+            // object 0.39 gave a Mach-O symbol no size.
+            size: 0,
+            kind: map_symbol_kind(object_compat::symbol_kind(file, &symbol)),
+            defined: !undefined,
+            global: object_compat::is_global(&symbol),
             weak: symbol.is_weak()
-                || matches!(symbol.flags(), SymbolFlags::MachO { n_desc } if n_desc & 0x40 != 0),
+                || matches!(symbol.flags(), SymbolFlags::MachO { n_desc, .. } if n_desc.0 & 0x40 != 0),
             section,
         });
     }
@@ -830,7 +844,7 @@ fn collect_imports<'a>(
     // and a valid linked image can carry one it does not count (flat or
     // dynamic lookup, executable ordinals), so a hard error would refuse
     // images that dyld loads. The symbol names stay a hard error.
-    let file_imports = match file.imports() {
+    let file_imports = match crate::dysymtab_symbols::imports_of_file(file) {
         Ok(file_imports) => file_imports,
         Err(error) => {
             // An unreadable symbol table is not an optional table: it is
@@ -1025,7 +1039,7 @@ fn augment_dysymtab_bindings_and_stubs(
         let entries = raw.indirect_symbols(endian, indirect_symbols)?;
         let (file_offset, _) = section.file_range().unwrap_or((0, 0));
         for (index, raw_symbol) in entries.iter().enumerate() {
-            let symbol_index = raw_symbol.get(endian);
+            let symbol_index = raw_symbol.get(endian).0;
             if is_special_indirect_symbol(symbol_index) {
                 continue;
             }
@@ -1102,7 +1116,7 @@ fn augment_dysymtab_bindings_and_stubs(
         }
         let entries = raw.indirect_symbols(endian, indirect_symbols)?;
         for (index, raw_symbol) in entries.iter().enumerate() {
-            let symbol_index = raw_symbol.get(endian);
+            let symbol_index = raw_symbol.get(endian).0;
             if is_special_indirect_symbol(symbol_index) {
                 continue;
             }
@@ -1229,8 +1243,8 @@ fn augment_dysymtab_bindings_and_stubs(
 }
 
 fn is_special_indirect_symbol(symbol_index: u32) -> bool {
-    symbol_index == INDIRECT_SYMBOL_LOCAL
-        || symbol_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)
+    symbol_index == INDIRECT_SYMBOL_LOCAL.0
+        || symbol_index == (INDIRECT_SYMBOL_LOCAL.0 | INDIRECT_SYMBOL_ABS.0)
 }
 
 fn binding_source_rank(source: ImportBindingSource) -> u8 {
@@ -2065,7 +2079,8 @@ fn collect_relocations<'a>(file: &object::File<'a, &'a [u8]>) -> Result<Vec<Relo
             section.name().unwrap_or_default()
         );
         for (offset, relocation) in section.relocations() {
-            let target = match relocation.target() {
+            let (kind, encoding) = object_compat::relocation_kind_and_encoding(file, &relocation);
+            let target = match object_compat::relocation_target(&relocation) {
                 RelocationTarget::Symbol(index) => file
                     .symbol_by_index(index)
                     .ok()
@@ -2084,8 +2099,8 @@ fn collect_relocations<'a>(file: &object::File<'a, &'a [u8]>) -> Result<Vec<Relo
                 section: section_name.clone(),
                 address: section.address().saturating_add(offset),
                 size: relocation.size(),
-                kind: format!("{:?}", relocation.kind()),
-                encoding: format!("{:?}", relocation.encoding()),
+                kind: format!("{kind:?}"),
+                encoding: format!("{encoding:?}"),
                 target,
                 addend: relocation.addend(),
             });

@@ -698,9 +698,10 @@ fn patch_name(
     if name == old_name {
         return Ok(());
     }
-    // A patch has no display function. In an index that holds readable
-    // names, a name that may be mangled would go without one: leave the
-    // index stale, the next build with the function sets it.
+    // In an index that holds readable names, a name that may be mangled
+    // gets its readable form from the process's patch display when that
+    // agrees with the index's builds. Without one it would go without:
+    // leave the index stale, the next build with the function sets it.
     let shows: Option<String> = nav
         .query_row(
             "SELECT value FROM nav_meta WHERE key = 'display'",
@@ -708,11 +709,17 @@ fn patch_name(
             |r| r.get(0),
         )
         .optional()?;
-    if shows.is_some_and(|id| !id.is_empty()) && name.as_deref().is_some_and(wants_display) {
-        return Err(StoreError::Io(std::io::Error::other(
-            "a patched name would need a display",
-        )));
-    }
+    let display = match (shows.filter(|id| !id.is_empty()), name.as_deref()) {
+        (Some(id), Some(new)) if wants_display(new) => {
+            let Some(patch) = super::patch_display().filter(|patch| patch.id == id) else {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "a patched name would need a display",
+                )));
+            };
+            (patch.render)(new).filter(|text| text != new)
+        }
+        _ => None,
+    };
     // The name index row is addressed by rowid, old text first.
     if let (Some(id), Some(old)) = (name_id, &old_name) {
         let old_display: Option<String> =
@@ -727,15 +734,15 @@ fn patch_name(
     let name_id = match (&name, name_id) {
         (Some(new), Some(id)) => {
             nav.execute(
-                "UPDATE nav_name SET name = ?1, display = NULL WHERE id = ?2",
-                params![new, id],
+                "UPDATE nav_name SET name = ?1, display = ?2 WHERE id = ?3",
+                params![new, display, id],
             )?;
             Some(id)
         }
         (Some(new), None) => {
             nav.execute(
-                "INSERT INTO nav_name (kind, name, addr) VALUES (0, ?1, ?2)",
-                params![new, addr],
+                "INSERT INTO nav_name (kind, name, addr, display) VALUES (0, ?1, ?2, ?3)",
+                params![new, addr, display],
             )?;
             Some(nav.last_insert_rowid())
         }
@@ -747,8 +754,8 @@ fn patch_name(
     };
     if let (Some(id), Some(new)) = (name_id, &name) {
         nav.execute(
-            "INSERT INTO name_fts (rowid, name) VALUES (?1, ?2)",
-            params![id, new],
+            "INSERT INTO name_fts (rowid, name, display) VALUES (?1, ?2, ?3)",
+            params![id, new, display],
         )?;
     }
     nav.execute(

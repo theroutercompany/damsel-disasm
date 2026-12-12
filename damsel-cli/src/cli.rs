@@ -198,6 +198,7 @@ fn restore_default_sigpipe() {
 }
 
 fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcome, CliRunError> {
+    crate::commands::demangle::register_patch_display();
     match cli.command {
         Command::Doctor(args) => return handle_doctor(args, &output_settings),
         Command::Info(args) => handle_info(args, &output_settings)?,

@@ -43,6 +43,8 @@ protocol WorkbenchAPIClient: AnyObject {
     /// with an offset, and the function, segment and section that hold it
     /// (issue 432).
     func projectResolve(projectId: String, expr: String) async throws -> ProjectResolution
+    /// The names of a project that a text matches, best first (issue 489).
+    func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse
 }
 
 extension WorkbenchAPIClient {
@@ -183,6 +185,16 @@ extension WorkbenchAPIClient {
         }
         try await beforeUpload()
         return try await uploadImage(fileURL: url, onProgress: onProgress)
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no search route refuses, as for the resolve
+    /// route above.
+    func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse {
+        throw DamselClientError.invalidResponse
     }
 }
 
@@ -637,5 +649,30 @@ extension DamselAPIClient {
             items.append("after=\(AddressValue(after).requestString)")
         }
         return "api/projects/\(project)/callgraph?\(items.joined(separator: "&"))"
+    }
+}
+
+// MARK: - Search the names of a project (issue 489)
+
+extension DamselAPIClient {
+    public func projectSearch(
+        projectId: String,
+        query: ProjectSearchQuery
+    ) async throws -> ProjectSearchResponse {
+        let url = try apiURL(Self.projectSearchPath(projectId: projectId, query: query))
+        return try await send(URLRequest(url: url), as: ProjectSearchResponse.self)
+    }
+
+    /// The path and the query of the search route, relative to the server
+    /// URL. The project id is one path segment, as on the functions
+    /// route. The text is encoded in full: a space, a `+` and a `/` are
+    /// escaped, and a letter that is not ASCII is sent as UTF-8, which the
+    /// fuzzy mode requires.
+    static func projectSearchPath(projectId: String, query: ProjectSearchQuery) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        return "api/projects/\(project)/search?mode=fuzzy&q=\(uriComponent(query.text))&limit=\(query.limit)"
     }
 }
