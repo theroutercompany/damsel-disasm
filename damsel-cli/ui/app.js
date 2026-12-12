@@ -324,6 +324,8 @@ const elements = !inPage ? {} : {
   callPathToCount: document.getElementById("call-path-to-count"),
   callPathReverse: document.getElementById("call-path-reverse"),
   callPathRun: document.getElementById("call-path-run"),
+  callPathStop: document.getElementById("call-path-stop"),
+  callPathProgress: document.getElementById("call-path-progress"),
   callPathStatus: document.getElementById("call-path-status"),
   callPathMessage: document.getElementById("call-path-message"),
   callPathResults: document.getElementById("call-path-results"),
@@ -11415,7 +11417,11 @@ function installOverviewHandlers() {
 // click on it goes there. The route follows direct calls only.
 
 const CALL_PATH_MAX = 5;
-const CALL_PATH_ORIGINS = ["from", "entry", "export", "root"];
+const CALL_PATH_ORIGINS = ["from", "entry", "main", "init", "export", "root"];
+// While the server builds the call graph of the image, one step at a time,
+// the page asks again by itself; it gives up after this many answers that
+// moved no further (a server that does not progress).
+const CALL_PATH_MAX_STALLS = 3;
 
 // The URL of the route for the image `imageId`: the paths from `from` (an
 // address, or "entry" for any entry point) to `to`; with `reverse`, who reaches
@@ -11455,10 +11461,12 @@ function callPathStep(raw, last) {
 }
 
 // The answer of the call-path route as the panel holds it, or null for an
-// answer of another form: `{ reverse, found, paths, complete, stopped,
-// edgesVisited, index }`, each path `{ length, origin, steps }`. A path that
-// is not well formed is left out.
-function callPathAnswer(payload) {
+// answer of another form: `{ reverse, found, paths, more, targetIs,
+// complete, stopped, edgesVisited, index }`, each path `{ length, origin,
+// steps }`. A path that is not well formed makes the whole answer one of
+// another form: it is no "No path". At most `maxPaths` paths are kept, and
+// `more` says there were more.
+function callPathAnswer(payload, maxPaths = CALL_PATH_MAX) {
   if (
     payload === null ||
     typeof payload !== "object" ||
@@ -11471,11 +11479,11 @@ function callPathAnswer(payload) {
   const paths = [];
   for (const raw of payload.paths) {
     if (raw === null || typeof raw !== "object" || !Array.isArray(raw.steps) || raw.steps.length === 0) {
-      continue;
+      return null;
     }
     const steps = raw.steps.map((step, at) => callPathStep(step, at === raw.steps.length - 1));
     if (steps.includes(null)) {
-      continue;
+      return null;
     }
     paths.push({
       length: steps.length - 1,
@@ -11485,20 +11493,85 @@ function callPathAnswer(payload) {
   }
   const index = payload.index !== null && typeof payload.index === "object" ? payload.index : {};
   const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const shown = paths.slice(0, Math.max(maxPaths, 0));
   return {
     reverse: payload.reverse === true,
-    found: paths.length > 0,
-    paths,
+    found: shown.length > 0,
+    paths: shown,
+    more: payload.more === true || paths.length > shown.length,
+    targetIs: payload.target_is === "entry" || payload.target_is === "export" ? payload.target_is : null,
     complete: payload.complete,
-    stopped: payload.stopped === "budget" || payload.stopped === "index_budget" ? payload.stopped : null,
+    stopped: CALL_PATH_STOPS.includes(payload.stopped) ? payload.stopped : null,
     edgesVisited: count(payload.edges_visited),
     index: {
       functions: count(index.functions),
       edges: count(index.edges),
       decoded: count(index.decoded),
+      done: count(index.done),
+      total: count(index.total),
       complete: index.complete !== false,
     },
   };
+}
+
+const CALL_PATH_STOPS = ["budget", "index_budget", "index_building"];
+
+// Whether the page asks again by itself: the server is still building the
+// call graph, and this request is still the current one (`ticket` against
+// `current`), for the file still shown (`image` against `shown`), and the
+// answers that moved no further (`stalls`) are few.
+function callPathContinues(answer, { ticket, current, image, shown, stalls = 0 } = {}) {
+  return (
+    answer !== null &&
+    typeof answer === "object" &&
+    answer.stopped === "index_building" &&
+    answer.index?.complete === false &&
+    ticket === current &&
+    shown !== null &&
+    shown !== undefined &&
+    image === shown &&
+    stalls < CALL_PATH_MAX_STALLS
+  );
+}
+
+// The line under the status while the graph is built: how much of the code
+// is decoded. It is not a live region: the status line says the same at
+// every request.
+function callPathProgressText(answer) {
+  if (answer === null || typeof answer !== "object" || answer.stopped !== "index_building") {
+    return "";
+  }
+  const { done, total } = answer.index ?? {};
+  if (!Number.isSafeInteger(done) || !Number.isSafeInteger(total) || total <= 0) {
+    return "Indexing the code\u2026";
+  }
+  const percent = Math.min(100, Math.floor((done / total) * 100));
+  return `Indexing the code: ${percent}% (${findInstructionsSize(done)} of ${findInstructionsSize(total)}).`;
+}
+
+// The status line of a search on its way, the same at every request.
+function callPathSearching() {
+  return "Looking for the shortest call paths\u2026";
+}
+
+// What the To field holds: the reader's own target, or (empty, or the label
+// the page offered) the function under the cursor, which follows it.
+function callPathTargetTyped(text, offered) {
+  const typed = String(text ?? "").trim();
+  return typed !== "" && !(offered && typed === offered.label);
+}
+
+// Where a path starts, as the head of the path says it.
+function callPathOriginText(origin) {
+  return (
+    {
+      entry: "from the entry point",
+      main: "from main",
+      init: "from a constructor",
+      export: "from an exported function",
+      root: "from a function nothing calls",
+    }[origin] ?? ""
+  );
 }
 
 // The line under the form: what was found, and what was cut.
@@ -11515,7 +11588,16 @@ function callPathStatusText(answer) {
         ? " The code was decoded only in part, so shorter paths may exist."
         : " The search was cut at the work bound of one request, so more paths may exist.";
   }
+  const itself =
+    answer.targetIs === "export"
+      ? "The target is itself an exported function (an entry point)."
+      : answer.targetIs === "entry"
+        ? "The target is itself an entry point."
+        : "";
   if (count === 0) {
+    if (itself !== "" && answer.complete) {
+      return `${itself} No other entry point reaches it by direct calls. Indirect calls are not followed.`;
+    }
     const none = answer.complete
       ? answer.reverse
         ? "Nothing reaches the target by direct calls."
@@ -11524,10 +11606,11 @@ function callPathStatusText(answer) {
     return `${none}${cut} Indirect calls are not followed.`;
   }
   const nearest = Math.min(...answer.paths.map((path) => path.length));
+  const shown = answer.more ? `${count} of ${count}+` : `${count}`;
   const found = answer.reverse
-    ? `${count} ${count === 1 ? "origin reaches" : "origins reach"} the target, the nearest by ${calls(nearest)}.`
-    : `${count} shortest ${count === 1 ? "path" : "paths"}, ${calls(nearest)} each.`;
-  return `${found}${cut}`;
+    ? `${shown} ${count === 1 && !answer.more ? "origin reaches" : "origins reach"} the target, the nearest by ${calls(nearest)}.`
+    : `${shown} shortest ${count === 1 && !answer.more ? "path" : "paths"}, ${calls(nearest)} each.`;
+  return `${found}${itself === "" ? "" : ` ${itself}`}${cut}`;
 }
 
 // What a step shows as its name: the binary's own text with what would hide
@@ -11553,6 +11636,10 @@ const callPathBox = {
   // label }`, and whether the reader has typed one since.
   offered: null,
   typedTarget: false,
+  // The answer that says the graph is being built, for the progress line,
+  // and whether the reader stopped the search.
+  building: null,
+  stopped: false,
 };
 
 function callPathOpen() {
@@ -11597,10 +11684,19 @@ function renderCallPath() {
   const hasFailure = box.failure !== "";
   elements.callPathMessage.hidden = !hasFailure;
   elements.callPathMessage.textContent = box.failure;
-  elements.callPathStatus.textContent = box.loading
-    ? "Looking for the shortest call paths…"
-    : callPathStatusText(box.answer);
+  // A live region is told only of a change: the line is the same at every
+  // request of a search that goes on by itself.
+  const status = box.loading
+    ? callPathSearching()
+    : box.stopped
+      ? "Stopped."
+      : callPathStatusText(box.answer);
+  if (elements.callPathStatus.textContent !== status) {
+    elements.callPathStatus.textContent = status;
+  }
+  elements.callPathProgress.textContent = box.loading ? callPathProgressText(box.building) : "";
   elements.callPathRun.disabled = box.loading;
+  elements.callPathStop.hidden = !box.loading;
   elements.callPathResults.replaceChildren(
     ...(box.answer && !box.loading
       ? box.answer.paths.map((path, at) => callPathItem(path, at, box.answer))
@@ -11625,16 +11721,10 @@ function callPathItem(path, at, answer) {
   item.className = "call-path-path";
   const head = document.createElement("p");
   head.className = "call-path-head";
-  const origin = {
-    entry: "from the entry point",
-    export: "from an exported function",
-    root: "from a function nothing calls",
-    from: "",
-  }[path.origin];
   head.textContent = [
     `Path ${at + 1}`,
     `${path.length} ${path.length === 1 ? "call" : "calls"}`,
-    answer.reverse ? origin : "",
+    callPathOriginText(path.origin),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -11665,6 +11755,7 @@ function abortCallPath() {
   callPathBox.controller?.abort();
   callPathBox.controller = null;
   callPathBox.loading = false;
+  callPathBox.building = null;
 }
 
 // The address a field names: an address, a symbol (with an offset) or the
@@ -11692,8 +11783,11 @@ async function callPathPlace(text, offered) {
     : { address };
 }
 
-// The Find button: resolves the fields and asks the route. An answer for an
-// older request, or for another image, is dropped.
+// The Find button: resolves the fields and asks the route. The server
+// builds the call graph of the image in steps and says so while it does; the
+// page then asks again by itself, while this request is still the current one
+// (an answer for an older request, or for another image, is dropped; Stop, a
+// new query, closing the panel and another file give it up).
 async function runCallPath() {
   abortCallPath();
   const image = state.imageId;
@@ -11705,7 +11799,11 @@ async function runCallPath() {
   const anyEntry = reverse || elements.callPathAny.checked;
   const controller = typeof AbortController === "undefined" ? null : new AbortController();
   callPathBox.controller = controller;
-  Object.assign(callPathBox, { image, answer: null, failure: "", loading: true });
+  Object.assign(callPathBox, { image, answer: null, failure: "", loading: true, building: null, stopped: false });
+  // An empty To field is the function under the cursor.
+  if (elements.callPathTo.value.trim() === "" && callPathBox.offered) {
+    elements.callPathTo.value = callPathBox.offered.label;
+  }
   renderCallPath();
   const stale = () => ticket !== callPathBox.ticket || image !== state.imageId;
   let answer = null;
@@ -11724,26 +11822,69 @@ async function runCallPath() {
     if (target.error !== undefined || source.error !== undefined) {
       failure = target.error !== undefined ? `To: ${target.error}` : `From: ${source.error}`;
     } else {
-      failure = "The server could not be reached.";
-      const response = await apiFetch(
-        callPathRequest(image, { from: source.address, to: target.address, reverse }),
-        controller ? { signal: controller.signal } : {},
-      );
-      if (response.ok) {
+      const url = callPathRequest(image, { from: source.address, to: target.address, reverse });
+      let stalls = 0;
+      let before = -1;
+      for (;;) {
+        failure = "The server could not be reached.";
+        const response = await apiFetch(url, controller ? { signal: controller.signal } : {});
+        if (stale()) {
+          return;
+        }
+        if (!response.ok) {
+          failure = await refusal(response);
+          break;
+        }
         failure = "The server did not answer with call paths.";
-        answer = callPathAnswer(await response.json());
-      } else {
-        failure = await refusal(response);
+        answer = callPathAnswer(await response.json(), CALL_PATH_MAX);
+        if (stale()) {
+          return;
+        }
+        const done = answer?.index?.done ?? -1;
+        stalls = done > before ? 0 : stalls + 1;
+        before = done;
+        const goesOn = callPathContinues(answer, {
+          ticket,
+          current: callPathBox.ticket,
+          image,
+          shown: state.imageId,
+          stalls,
+        });
+        if (!goesOn) {
+          if (answer?.stopped === "index_building") {
+            // The server did not get on: say so, not "no path".
+            answer = null;
+            failure = "The server did not finish building the call graph of this file.";
+          }
+          break;
+        }
+        callPathBox.building = answer;
+        if (callPathOpen()) {
+          renderCallPath();
+        }
       }
     }
   } catch (error) {
-    // The message says so.
+    answer = null;
   }
   if (stale()) {
     return;
   }
   callPathBox.controller = null;
-  Object.assign(callPathBox, { answer, loading: false, failure: answer ? "" : failure });
+  Object.assign(callPathBox, { answer, loading: false, building: null, failure: answer ? "" : failure });
+  if (callPathOpen()) {
+    renderCallPath();
+  }
+}
+
+// The Stop button: the search ends; the graph the server built stays, and
+// the next search goes on from there.
+function stopCallPath() {
+  if (!callPathBox.loading) {
+    return;
+  }
+  abortCallPath();
+  callPathBox.stopped = true;
   if (callPathOpen()) {
     renderCallPath();
   }
@@ -11789,6 +11930,8 @@ function closeCallPath() {
   const inside = elements.callPathPane.contains(document.activeElement);
   elements.callPathPane.hidden = true;
   elements.callPathButton.setAttribute("aria-pressed", "false");
+  // A search on its way is given up with the panel.
+  abortCallPath();
   suggest.callFrom?.clear();
   suggest.callTo?.clear();
   const opener = callPathBox.opener;
@@ -11825,6 +11968,8 @@ function forgetCallPath() {
     loading: false,
     offered: null,
     typedTarget: false,
+    building: null,
+    stopped: false,
   });
   suggest.callFrom?.clear();
   suggest.callTo?.clear();
@@ -11836,6 +11981,8 @@ function forgetCallPath() {
   elements.callPathResults.replaceChildren();
   elements.callPathResults.scrollTop = 0;
   elements.callPathStatus.textContent = "";
+  elements.callPathProgress.textContent = "";
+  elements.callPathStop.hidden = true;
   elements.callPathMessage.textContent = "";
   elements.callPathMessage.hidden = true;
   elements.callPathRun.disabled = false;
@@ -11844,6 +11991,7 @@ function forgetCallPath() {
 function installCallPathHandlers() {
   elements.callPathButton.addEventListener("click", toggleCallPath);
   elements.callPathClose.addEventListener("click", closeCallPath);
+  elements.callPathStop.addEventListener("click", stopCallPath);
   elements.callPathForm.addEventListener("submit", (event) => {
     event.preventDefault();
     runCallPath();
@@ -11885,7 +12033,8 @@ function installCallPathHandlers() {
   });
   elements.callPathReverse.addEventListener("change", syncCallPathControls);
   elements.callPathTo.addEventListener("input", () => {
-    callPathBox.typedTarget = true;
+    // Cleared, or back to the offered name: the function under the cursor again.
+    callPathBox.typedTarget = callPathTargetTyped(elements.callPathTo.value, callPathBox.offered);
     suggest.callTo.type();
   });
   // A click on a function or on a call site goes there.
@@ -18561,9 +18710,14 @@ export {
   sectionSizeText,
   sectionBackingText,
   callPathAnswer,
+  callPathContinues,
+  callPathOriginText,
+  callPathProgressText,
   callPathRequest,
+  callPathSearching,
   callPathStatusText,
   callPathStepLabel,
+  callPathTargetTyped,
   sectionsAnswer,
   sectionsRequest,
   sectionsStatusText,

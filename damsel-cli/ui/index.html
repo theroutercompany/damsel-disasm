@@ -624,7 +624,7 @@
                       <p class="suggest-count" id="call-path-from-count" role="status"></p>
                     </div>
                   </div>
-                  <label class="checkline call-path-check" title="The image entry point and its exported functions">
+                  <label class="checkline call-path-check" title="The entry point of the image, main and its constructors; its dynamic exports only where those reach nothing">
                     <input id="call-path-any" type="checkbox" checked>
                     <span>Any entry point</span>
                   </label>
@@ -655,9 +655,11 @@
                   <span>Reverse: who reaches the target</span>
                 </label>
                 <button class="tool-button" id="call-path-run" type="submit">Find paths</button>
+                <button class="tool-button" id="call-path-stop" type="button" hidden>Stop</button>
               </form>
-              <p class="find-hint" id="call-path-hint">Direct calls only (<code>bl</code>, <code>call</code>): indirect calls and tail jumps are not followed. Up to five shortest paths; a click on a function or a call goes there.</p>
+              <p class="find-hint" id="call-path-hint">Direct calls only (<code>bl</code>, <code>call</code>): indirect calls and tail jumps are not followed, and a linear sweep of the code may read data in code as calls. Up to five shortest paths; a click on a function or a call goes there. The first search of a file indexes its code in steps.</p>
               <p class="find-status" id="call-path-status" role="status" aria-live="polite"></p>
+              <p class="find-status" id="call-path-progress"></p>
               <p class="find-message" id="call-path-message" role="alert" hidden></p>
               <ol class="call-path-results" id="call-path-results" aria-labelledby="call-path-title"></ol>
             <section class="functions-pane annotations-pane" id="annotations-pane" aria-labelledby="annotations-title" hidden>
