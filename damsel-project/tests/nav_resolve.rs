@@ -598,4 +598,48 @@ fn a_piece_made_of_common_trigrams_is_not_looked_up() {
     }
     assert!(runs > 0, "no piece was run for any typo");
 }
+
+/// Readable forms of the names of [`large_project`] with the prefix
+/// `_ZN3foo3bar10fn_`: `_ZN3foo3bar10fn_0001234` is shown as
+/// `foo::bar::fn_0001234()`. Its trigrams `o::`, `::b` and `:fn` are in
+/// the readable form of every function and in no raw name.
+fn mangled_display(name: &str) -> Option<String> {
+    let number = name.strip_prefix("_ZN3foo3bar10fn_")?;
+    Some(format!("foo::bar::fn_{number}()"))
+}
+
+const MANGLED_SHOWN: nav::NameDisplay<'static> = nav::NameDisplay {
+    id: "resolve-mangled-1",
+    render: &mangled_display,
+};
+
+/// The trigrams of a piece are counted in the readable column too (so that
+/// the limit of the count stops a trigram that only the readable forms
+/// have, which would else be visited in every row that has it). The
+/// counts are not a filter on the answer: a typo of a mangled name in a
+/// project that has readable forms still suggests the near name first.
+/// The cost of the count is not seen by the counters of this module; it is
+/// shown by timing the CLI.
+#[test]
+fn a_typo_of_a_mangled_name_still_suggests_the_near_name_with_readable_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    // More functions than the matches of a probe (2,048).
+    let store = large_project(dir.path(), "_ZN3foo3bar10fn_", 5_000, 50, 50);
+    drop(nav::open_with(&store, &MANGLED_SHOWN).unwrap());
+    let resolver = Resolver::open_indexed(&store).unwrap().unwrap();
+    let cases = [
+        ("_ZN3foo3bar10fn_0001x234", "_ZN3foo3bar10fn_0001234"),
+        ("xN3foo3bar10fn_0001234", "_ZN3foo3bar10fn_0001234"),
+        ("_ZN3foo3bar10fn_0001234x", "_ZN3foo3bar10fn_0001234"),
+    ];
+    for (typo, expected) in cases {
+        let (suggestions, steps) = suggestions_and_work(&resolver, typo);
+        assert_eq!(
+            suggestions.first().map(String::as_str),
+            Some(expected),
+            "{typo}: {suggestions:?}"
+        );
+        assert!(steps < STEP_BOUND, "{typo}: {steps} steps");
+    }
+}
 }

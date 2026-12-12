@@ -951,10 +951,14 @@ pub const MAX_PIECE_ROWS: usize = 512;
 /// kind, in row order (the rows of functions come first). A piece that names
 /// more is common in the project; names of the kind asked for that come
 /// after that many matches of other kinds are not seen. A piece is also
-/// run only if one of its trigrams names at most this many rows, so that
-/// the rows the table examines for a piece that nothing contains do not
-/// grow with the project: with this limit the work of a statement is the
-/// matches it is asked for and the rows of its rarest trigram.
+/// run only if one of its trigrams names at most this many rows. The rows
+/// of a trigram are counted in the whole table (the `name` and the
+/// `display` column), so the limit of the count bounds the rows the table
+/// visits, whatever column they match in. A count over both columns is at
+/// least the count in `name`, so "at most this many" still bounds the
+/// phrase probe in `name`. What stays in step with the project is the
+/// rows of a rare trigram, and the work of a probe is then the matches it
+/// is asked for and the rows of its rarest trigram.
 pub const MAX_PIECE_MATCHES: usize = 2048;
 /// The longest query that is looked up whole.
 const MAX_WHOLE: usize = 8;
@@ -1055,8 +1059,10 @@ impl Nav {
     }
 
     /// Whether a piece can be looked up for a cost that is bounded: at
-    /// least one of its trigrams names at most [`MAX_PIECE_MATCHES`] rows,
-    /// and none names no row (then nothing contains the piece). The
+    /// least one of its trigrams names at most [`MAX_PIECE_MATCHES`] rows
+    /// (in either column of the table), and none names no row (then no
+    /// name contains the piece, as a name that does has every trigram of
+    /// it, and the count is at least the count in `name`). The
     /// trigram table finds the matches of a phrase from its rarest
     /// trigram only when it has one; when every trigram of the piece is
     /// common and the piece itself is not, it examines every row that has
@@ -1087,9 +1093,18 @@ impl Nav {
         Ok(selective)
     }
 
-    /// How many rows contain `trigram`, counted up to `limit`.
+    /// How many rows contain `trigram` in `name` or in `display`, counted
+    /// up to `limit`. The column is not named in the match, on purpose: a
+    /// trigram that is only in `display` (a readable form of a mangled
+    /// name) would else be visited in every row that has it and dropped by
+    /// column, and the limit would never be reached. The result is at
+    /// least the count in `name`: 0 means no name has the trigram, and a
+    /// count below `limit` means no more names than that have it. A
+    /// trigram that few names but many readable forms have counts as common
+    /// and a piece made of such trigrams is not run: a miss, as for the
+    /// other common pieces.
     fn rows_named_up_to(&self, trigram: &str, limit: usize) -> Result<usize, StoreError> {
-        let query = format!("name : \"{}\"", trigram.replace('"', "\"\""));
+        let query = format!("\"{}\"", trigram.replace('"', "\"\""));
         let mut statement = self.conn.prepare_cached(
             "SELECT count(*) FROM
                (SELECT rowid FROM name_fts WHERE name_fts MATCH ?1 LIMIT ?2)",
