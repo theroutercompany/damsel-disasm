@@ -110,7 +110,7 @@ test("subsequence_match_scores_the_better_match_higher", async () => {
 test("command_table_has_one_entry_per_command", async () => {
   const { SHORTCUTS } = await loadApp();
 
-  assert.equal(SHORTCUTS.length, 34);
+  assert.equal(SHORTCUTS.length, 35);
   assert.equal(new Set(SHORTCUTS.map((command) => command.action)).size, SHORTCUTS.length);
   for (const command of SHORTCUTS) {
     assert.equal(typeof command.action, "string");
@@ -511,9 +511,9 @@ test("help_overlay_and_palette_read_one_table", async () => {
     HELP_BEFORE,
   );
   // The other additions are the graph command, the function list, the imports, the sections, the
-  // byte search (`b`) and the instruction search (`a`), both taken out above, the two export commands (copy as text, the export menu), then
-  // the palette's own key.
-  assert.equal(rows.length, HELP_BEFORE.length + 10);
+  // image overview, the byte search (`b`) and the instruction search (`a`), both taken out above, the two
+  // export commands (copy as text, the export menu), then the palette's own key.
+  assert.equal(rows.length, HELP_BEFORE.length + 11);
   assert.equal(rows[rows.length - 1][0], "Ctrl K");
   assert.match(rows[rows.length - 1][1], /palette/i);
 

@@ -240,6 +240,15 @@
               >Sections</button>
               <button
                 class="tool-button"
+                id="overview-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="overview-pane"
+                title="The format, entry point, libraries and more of the image (o)"
+                hidden
+              >Overview</button>
+              <button
+                class="tool-button"
                 id="calls-button"
                 type="button"
                 aria-pressed="false"
@@ -569,6 +578,19 @@
                   <tbody id="sections-rows"></tbody>
                 </table>
               </div>
+            </section>
+            <section class="functions-pane overview-pane" id="overview-pane" aria-labelledby="overview-title" hidden>
+              <div class="section-head functions-head">
+                <p class="micro-label">Image</p>
+                <h2 id="overview-title">Image overview</h2>
+                <button class="bookmark-remove functions-close" id="overview-close" type="button" title="Close the overview (Esc)" aria-label="Close the overview">×</button>
+              </div>
+              <div class="functions-bar">
+                <p class="functions-status" id="overview-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="overview-retry" type="button" hidden>Try again</button>
+              </div>
+              <p class="functions-message" id="overview-message" role="alert" hidden></p>
+              <div class="functions-list overview-list" id="overview-list" tabindex="0" hidden></div>
             </section>
             <header class="pane-header">
               <div>
