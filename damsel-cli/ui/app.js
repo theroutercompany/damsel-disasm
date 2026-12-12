@@ -1794,7 +1794,7 @@ function renderDisasm() {
 
   elements.resultTitle.textContent = data.target;
   const analysisMeta = renderResultAnalysisMeta(data.analysis);
-  elements.resultMeta.textContent = `${data.instruction_count} rows · ${data.stop_reason}${analysisMeta}`;
+  elements.resultMeta.textContent = `${data.instruction_count} rows · ${stopReasonLabel(data.stop_reason)}${analysisMeta}`;
   elements.instructionRows.innerHTML = "";
 
   const kept = filterInstructions(data.instructions, state.filter, state.sections);
@@ -18558,6 +18558,7 @@ if (inPage) {
 
 // Pure helpers, for the tests in ui/test/. The page imports nothing from here.
 export {
+  stopReasonLabel,
   cstringPreview,
   dataBytes,
   dataEndianness,
@@ -18869,3 +18870,15 @@ export {
   shortcutAction,
   shortcutKeys,
 };
+
+// The server names why a listing stopped with an identifier such as
+// `InstructionLimitReached`; the header shows it as words.
+function stopReasonLabel(reason) {
+  const known = {
+    InstructionLimitReached: "row limit reached",
+    TargetRangeEnd: "end of range",
+  };
+  if (!reason) return "";
+  if (known[reason]) return known[reason];
+  return String(reason).replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+}
