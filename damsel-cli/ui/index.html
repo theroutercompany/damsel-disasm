@@ -496,6 +496,13 @@
               <p class="inspector-empty">
                 Select an instruction to inspect references and recovered values.
               </p>
+              <section class="inspector-block data-inspector" id="data-inspector" aria-label="Data" hidden>
+                <h3>Data</h3>
+                <button class="data-endian" id="data-endian" type="button" aria-pressed="false"
+                  title="Read the bytes as little-endian or big-endian">little-endian</button>
+                <p class="data-status" id="data-status" role="status"></p>
+                <div class="detail-list" id="data-rows"></div>
+              </section>
             </div>
           </aside>
         </main>
@@ -578,6 +585,7 @@
       </form>
     </div>
     <div class="copy-menu" id="copy-menu" role="menu" aria-label="Copy from the selected row" hidden></div>
+    <div class="copy-menu" id="export-menu" role="menu" aria-label="Export the listing of the function" hidden></div>
     <div class="palette-overlay" id="palette-overlay" hidden>
       <div class="palette-panel" id="palette-panel" role="dialog" aria-modal="true" aria-label="Command palette">
         <input

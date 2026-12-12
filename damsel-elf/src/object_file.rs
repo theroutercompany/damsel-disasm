@@ -108,7 +108,7 @@ impl ObjectLayout {
         let mut cursor = LAYOUT_BASE;
         for (index, section) in table.iter().enumerate().skip(1) {
             let size = section.sh_size(endian);
-            if section.sh_flags(endian) & u64::from(object::elf::SHF_ALLOC) == 0 || size == 0 {
+            if section.sh_flags(endian).0 & object::elf::SHF_ALLOC.0 == 0 || size == 0 {
                 continue;
             }
             let align = section.sh_addralign(endian).max(1);
@@ -365,7 +365,10 @@ impl Field {
 /// The width in bytes of the field of relocation type `r_type`, and how
 /// the loader writes it (`None`: it does not). `None` for a relocation
 /// with no field (`R_*_NONE`).
-fn field_of(architecture: Architecture, r_type: u32) -> Option<(u64, Option<Field>)> {
+fn field_of(
+    architecture: Architecture,
+    r_type: object::elf::RelocationType,
+) -> Option<(u64, Option<Field>)> {
     use object::elf::*;
     let branch = |bits| Some(Field::Branch { bits, lsb: 5 });
     Some(match architecture {
@@ -381,7 +384,7 @@ fn field_of(architecture: Architecture, r_type: u32) -> Option<(u64, Option<Fiel
         },
         Architecture::Arm64 | Architecture::Arm64e => match r_type {
             // R_AARCH64_NONE is 0, and 256 in the AArch64 ELF ABI too.
-            R_AARCH64_NONE | 256 => return None,
+            R_AARCH64_NONE | object::elf::RelocationType(256) => return None,
             R_AARCH64_PREL32 => (4, Some(Field::Word32)),
             R_AARCH64_CALL26 | R_AARCH64_JUMP26 => (4, Some(Field::Branch { bits: 26, lsb: 0 })),
             R_AARCH64_CONDBR19 => (4, branch(19)),

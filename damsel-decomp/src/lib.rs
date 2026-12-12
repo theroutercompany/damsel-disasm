@@ -11,6 +11,7 @@ mod diff;
 mod emulate;
 mod ir;
 mod pseudodiff;
+mod prototypes;
 mod recon;
 mod registers;
 mod render;
@@ -33,6 +34,7 @@ pub use ir::{
     IrBinOp, IrBlock, IrCallTarget, IrCondition, IrExpr, IrFunction, IrStatement, IrTerminator,
     IrValue, MemAccess, lift_arm64, lift_x86_64,
 };
+pub use prototypes::is_noreturn_function;
 pub use pseudodiff::{PseudocodeDiff, PseudocodeDiffLine, diff_lines, diff_pseudocode};
 pub use recon::{
     AntiAnalysisIndicator, FlatteningIndicator, PackerSignature, ReconReport, SectionEntropy,

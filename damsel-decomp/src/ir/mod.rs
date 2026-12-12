@@ -185,6 +185,64 @@ pub(crate) fn direct_call_target(
     }
 }
 
+/// Whether the statement is a direct call to an import that never returns
+/// (see `prototypes`). The lift ends the block after it.
+///
+/// Only an import counts: the callee must be named by a stub reference of
+/// the instruction, and no other name (a symbol of the image, a name the
+/// user gave) may stand at the same address. A function defined in the
+/// image that happens to be called `err` returns as far as anyone knows.
+pub(crate) fn is_noreturn_call(
+    statement: &IrStatement,
+    instruction: &damsel_core::DecodedInstruction,
+) -> bool {
+    match statement {
+        IrStatement::Call {
+            target: IrCallTarget::Named { address, .. },
+            ..
+        } => is_noreturn_import(instruction, *address),
+        _ => false,
+    }
+}
+
+fn is_noreturn_import(instruction: &damsel_core::DecodedInstruction, address: u64) -> bool {
+    let Some((import, mach_o)) = instruction.references.iter().find_map(|r| match r {
+        damsel_core::Reference::Stub {
+            stub_address,
+            section,
+            name: Some(name),
+            ..
+        } if *stub_address == address => Some((
+            name.as_str(),
+            section.as_deref().is_some_and(|s| s.starts_with("__")),
+        )),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let renamed = instruction.annotations.iter().any(|a| {
+        matches!(
+            a,
+            damsel_core::Annotation::TargetSymbol { address: symbol_address, name }
+                if *symbol_address == address && name != import
+        )
+    });
+    if renamed {
+        return false;
+    }
+    crate::prototypes::is_noreturn_function(c_name(import, mach_o))
+}
+
+/// The C name of an import: Mach-O prefixes every C symbol with exactly
+/// one underscore; ELF symbols are the C names.
+fn c_name(import: &str, mach_o: bool) -> &str {
+    if mach_o {
+        import.strip_prefix('_').unwrap_or(import)
+    } else {
+        import
+    }
+}
+
 fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> Option<String> {
     let stub = instruction.references.iter().find_map(|r| match r {
         damsel_core::Reference::Stub {
