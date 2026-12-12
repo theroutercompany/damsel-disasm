@@ -1502,6 +1502,33 @@ fn alarms_that_need_no_history_still_come_after_the_replay_stopped() {
 }
 
 #[test]
+fn a_followed_huge_mapping_keeps_its_huge_length_once_the_replay_stopped() {
+    // The call is one the replay can follow (the size is known), so its
+    // alarm names the whole huge page, as it does before the work ran
+    // out. A size no kernel has is a call not followed, and the length
+    // the call gave is the one named for it.
+    let mut log = ranges_that_never_join(3_200, 3_200);
+    let huge = log.call(
+        "mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|21<<MAP_HUGE_SHIFT, -1, 0) = 0x7e0000400000",
+    );
+    let odd = log.call(
+        "mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB|63<<MAP_HUGE_SHIFT, -1, 0) = 0x7e0000800000",
+    );
+    let report = log.report();
+    assert!(report["replay_stopped_at"].is_u64(), "the replay stops");
+    let found = report["alarms"].as_array().expect("alarms");
+    let length_at = |event: usize| {
+        found
+            .iter()
+            .find(|alarm| alarm["event"] == event)
+            .unwrap_or_else(|| panic!("no alarm for event {event}: {found:?}"))["length"]
+            .as_u64()
+    };
+    assert_eq!(length_at(huge), Some(0x20_0000));
+    assert_eq!(length_at(odd), Some(4096));
+}
+
+#[test]
 fn the_call_at_which_the_replay_stops_still_raises_the_alarm_it_tells_alone() {
     // The same log twice: the second time the call the replay stopped
     // at asks for writable and executable pages. The work for it runs

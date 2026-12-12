@@ -7,16 +7,17 @@
 
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use assert_cmd::Command;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use support::WorkDir;
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn alone() -> MutexGuard<'static, ()> {
@@ -25,19 +26,8 @@ fn alone() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn work_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "damsel-observe-followups-{name}-{}-{nanos}-{}",
-        std::process::id(),
-        DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create work dir");
-    set_mode(&dir, 0o755);
-    dir.canonicalize().expect("real path of the work dir")
+fn work_dir(name: &str) -> WorkDir {
+    support::work_dir("damsel-observe-followups", name)
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -57,7 +47,7 @@ fn strace_present() -> bool {
     });
     if !found {
         assert!(
-            std::env::var_os("CI").is_none(),
+            !support::in_ci(),
             "strace is not on PATH; CI installs strace for these tests"
         );
         eprintln!("skipped: strace is not on PATH");
@@ -938,8 +928,12 @@ fn a_signal_while_the_directory_is_removed_leaves_nothing() {
     wait_for("the program", Duration::from_secs(30), || {
         number_in(&done).is_some()
     });
-    // The analysis takes well under a second; the removal then waits.
-    std::thread::sleep(Duration::from_millis(1800));
+    // The removal has begun when the outer strace has the first
+    // `unlinkat` in its log; it then waits three seconds for the call.
+    let outer_log = work.join("outer");
+    wait_for("the first unlinkat", Duration::from_secs(30), || {
+        std::fs::read_to_string(&outer_log).is_ok_and(|log| log.contains("unlinkat("))
+    });
     let outer_id = outer.id();
     let damsel_id: i32 =
         std::fs::read_to_string(format!("/proc/{outer_id}/task/{outer_id}/children"))
@@ -1077,4 +1071,171 @@ fn the_libdw_hint_is_for_saved_logs_not_for_a_run() {
         !run.contains(hint),
         "the run has a hint it cannot follow: {run}"
     );
+}
+
+#[test]
+fn keep_with_a_parent_step_is_refused_before_anything_is_made() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("keep-dotdot");
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--keep"])
+        .arg(work.join("new").join(".."))
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("trace_unwritable"), "{text}");
+    assert!(
+        !work.join("new").exists(),
+        "a directory was made: {:?}",
+        logs_left(&work)
+    );
+}
+
+/// A path that is not UTF-8 is carried as text and opened from that
+/// text, so `observe trace` refuses it as `observe snapshot` does.
+#[test]
+fn a_project_path_that_is_not_utf8_is_a_typed_error_for_a_trace() {
+    use std::os::unix::ffi::OsStrExt;
+    let work = work_dir("odd-project");
+    let project = work.join(std::ffi::OsStr::from_bytes(b"app\xff.damsel"));
+    std::fs::create_dir_all(&project).expect("project directory");
+    std::fs::write(project.join("project.db"), b"").expect("store");
+    std::fs::write(
+        work.join("trace.1"),
+        "1900000000.000100 getpid() = 1 <0.000010>\n",
+    )
+    .expect("write log");
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--import"])
+        .arg(work.join("trace"))
+        .arg("--project")
+        .arg(&project)
+        .output()
+        .expect("run damsel-cli");
+    assert_eq!(output.status.code(), Some(1), "{}", shown(&output));
+    assert!(output.stdout.is_empty(), "{}", shown(&output));
+    let error: Value = serde_json::from_slice(&output.stderr).expect("JSON on stderr");
+    assert_eq!(error["data"]["code"], "project_not_found");
+    assert!(
+        error["data"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("UTF-8"),
+        "{error}"
+    );
+}
+
+/// A `..` in the part of `--keep` that exists makes nothing and is
+/// judged by its real path, as before.
+#[test]
+fn keep_with_a_parent_step_in_the_part_that_exists_is_taken() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("keep-up");
+    let sub = work.join("sub");
+    std::fs::create_dir(&sub).expect("sub");
+    let output = damsel()
+        .current_dir(&sub)
+        .args(["observe", "trace", "--format", "json", "--keep"])
+        .arg("../logs")
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        !logs_left(&work.join("logs")).is_empty(),
+        "no logs kept in ../logs: {text}"
+    );
+}
+
+/// A `..` after a directory that is still to be made is refused, with
+/// the directory not made, also when the part before it is `..`.
+#[test]
+fn keep_with_a_parent_step_after_a_directory_to_make_is_refused_from_below() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("keep-up-new");
+    let sub = work.join("sub");
+    std::fs::create_dir(&sub).expect("sub");
+    let output = damsel()
+        .current_dir(&sub)
+        .args(["observe", "trace", "--format", "json", "--keep"])
+        .arg("../new/../logs")
+        .args(["--", "/bin/true"])
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("trace_unwritable"), "{text}");
+    assert!(!work.join("new").exists() && !work.join("logs").exists());
+}
+
+/// What `observe trace` was asked to run, as a program that leaves a
+/// mark: a program must not run when a project it was given is bad.
+fn marking_program(work: &Path) -> (PathBuf, Vec<String>) {
+    let mark = work.join("ran");
+    (
+        mark.clone(),
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("touch {}", mark.display()),
+        ],
+    )
+}
+
+#[test]
+fn a_project_that_is_missing_is_refused_before_the_program_runs() {
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("project-missing");
+    let (mark, program) = marking_program(&work);
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--project"])
+        .arg(work.join("none.damsel"))
+        .arg("--")
+        .args(&program)
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("project_not_found"), "{text}");
+    assert!(!mark.exists(), "the program ran: {text}");
+}
+
+#[test]
+fn a_project_path_that_is_not_utf8_is_refused_before_the_program_runs() {
+    use std::os::unix::ffi::OsStrExt;
+    let _alone = alone();
+    if !strace_present() {
+        return;
+    }
+    let work = work_dir("project-odd-run");
+    let project = work.join(std::ffi::OsStr::from_bytes(b"app\xff.damsel"));
+    std::fs::create_dir_all(&project).expect("project directory");
+    std::fs::write(project.join("project.db"), b"").expect("store");
+    let (mark, program) = marking_program(&work);
+    let output = damsel()
+        .args(["observe", "trace", "--format", "json", "--project"])
+        .arg(&project)
+        .arg("--")
+        .args(&program)
+        .output()
+        .expect("run damsel-cli");
+    let text = shown(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("project_not_found"), "{text}");
+    assert!(!mark.exists(), "the program ran: {text}");
 }
