@@ -134,6 +134,9 @@ impl ElfStringReader {
         if !linked
             || !known_machine
             || count == object::elf::PN_XNUM
+            // No table whatever the count says: the loader maps nothing,
+            // and the bytes at 0 are the ELF header.
+            || (offset == 0 && count > 0)
             || u64::from(header.e_phentsize(endian)) != PROGRAM_HEADER_LEN
         {
             return Ok(None);
@@ -152,7 +155,8 @@ impl ElfStringReader {
             // The table runs past the end of the file.
             return Ok(None);
         }
-        // The same parse and the same filter as the loader's.
+        // The loader's table (an extended count and `e_phoff` 0 went to it
+        // above) and its filter.
         let Some(segments) = crate::walker::parse_segments(&prefix, offset, count) else {
             return Ok(None);
         };

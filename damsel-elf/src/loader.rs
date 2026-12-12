@@ -344,19 +344,7 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
     // One table feeds the segment list, the address map and the dynamic
     // walks. `object` resolves an extended header count (PN_XNUM, the real
     // count in `sh_info` of section 0) and a missing table (`e_phoff` 0).
-    let raw_segments: Vec<crate::walker::RawSegment> = header
-        .program_headers(endian, bytes.as_slice())
-        .map_err(|e| ElfError::Malformed(e.to_string()))?
-        .iter()
-        .map(|ph| crate::walker::RawSegment {
-            p_type: ph.p_type(endian),
-            p_flags: ph.p_flags(endian).0,
-            p_offset: ph.p_offset(endian),
-            p_vaddr: ph.p_vaddr(endian),
-            p_filesz: ph.p_filesz(endian),
-            p_memsz: ph.p_memsz(endian),
-        })
-        .collect();
+    let raw_segments = raw_program_headers(header, endian, bytes.as_slice())?;
     let bind_now = crate::walker::dynamic_binds_now(bytes.as_slice(), &raw_segments);
     let segments = segments_from_program_headers(&raw_segments);
     let relocations = crate::walker::walk_relocations(
@@ -464,6 +452,28 @@ fn segments_from_program_headers(raw: &[crate::walker::RawSegment]) -> Vec<ElfSe
         .collect()
 }
 
+/// The program header table, with an extended count (PN_XNUM, the real count
+/// in `sh_info` of section 0) resolved and an empty table for `e_phoff` 0.
+fn raw_program_headers(
+    header: &Header,
+    endian: <Header as FileHeader>::Endian,
+    bytes: &[u8],
+) -> Result<Vec<crate::walker::RawSegment>> {
+    Ok(header
+        .program_headers(endian, bytes)
+        .map_err(|e| ElfError::Malformed(e.to_string()))?
+        .iter()
+        .map(|ph| crate::walker::RawSegment {
+            p_type: ph.p_type(endian),
+            p_flags: ph.p_flags(endian).0,
+            p_offset: ph.p_offset(endian),
+            p_vaddr: ph.p_vaddr(endian),
+            p_filesz: ph.p_filesz(endian),
+            p_memsz: ph.p_memsz(endian),
+        })
+        .collect())
+}
+
 fn build_segment_only(
     label: Option<String>,
     architecture: Architecture,
@@ -473,10 +483,7 @@ fn build_segment_only(
     header: &Header,
     endian: <Header as FileHeader>::Endian,
 ) -> Result<ElfImage> {
-    let phoff = header.e_phoff(endian);
-    let phnum = header.e_phnum(endian);
-    let raw = crate::walker::parse_segments(bytes, phoff, phnum)
-        .ok_or_else(|| ElfError::Malformed("program headers out of range".to_string()))?;
+    let raw = raw_program_headers(header, endian, bytes)?;
 
     let segments = segments_from_program_headers(&raw);
 

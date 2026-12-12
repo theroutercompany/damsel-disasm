@@ -361,7 +361,8 @@ pub struct SegmentOnlyDynamic {
 
 /// The names of the `DT_FLAGS_1` bits that are set, as `readelf -d` writes
 /// them (`NOW PIE`), separated by spaces, lowest bit first. A bit with no
-/// name is its number in hex (`0x40000000`). `None` when no bit is set.
+/// name is its number in hex (`0x80000000`; `readelf` prints the unnamed bits
+/// together as one number without the prefix). `None` when no bit is set.
 pub(crate) fn flags_1_text(value: u64) -> Option<String> {
     const NAMES: [(u64, &str); 31] = [
         (0x1, "NOW"),
@@ -800,4 +801,25 @@ pub fn walk_build_id(bytes: &[u8], segments: &[RawSegment]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod flags_1_tests {
+    use super::flags_1_text;
+
+    #[test]
+    fn named_bits_come_lowest_first_and_unknown_bits_are_hex_each() {
+        assert_eq!(flags_1_text(0), None);
+        assert_eq!(flags_1_text(0x0800_0001).as_deref(), Some("NOW PIE"));
+        assert_eq!(flags_1_text(0x4000_0000).as_deref(), Some("NOCOMMON"));
+        // Bit 31 and bit 63 have no name.
+        assert_eq!(
+            flags_1_text(0x1 | 0x8000_0000).as_deref(),
+            Some("NOW 0x80000000")
+        );
+        assert_eq!(
+            flags_1_text(0x8000_0000_0000_0000 | 0x8000_0000 | 0x8000000).as_deref(),
+            Some("PIE 0x80000000 0x8000000000000000")
+        );
+    }
 }
