@@ -22,6 +22,7 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 
 #[cfg(test)]
 mod annotation_index_tests;
+mod annotations_list;
 mod call_path;
 mod coverage;
 mod exports;
@@ -826,6 +827,10 @@ async fn run_async(
         .route(
             "/api/projects/{project_id}/cfg/{function}",
             get(project_cfg),
+        )
+        .route(
+            "/api/images/{image_id}/annotations",
+            get(annotations_list::image_annotations),
         )
         .route("/api/images/{image_id}/hex", get(image_hex))
         .route(
@@ -3266,6 +3271,14 @@ fn annotation_entry(
     })
 }
 
+/// The address an object key spells as `{address:#x}` does, and no other
+/// spelling of it (no padding, no upper case).
+fn canonical_address(key: &str) -> Option<u64> {
+    key.strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .filter(|address| format!("{address:#x}") == key)
+}
+
 /// The function and kind an annotation request names. The function is
 /// `0x` and hex digits, or the current name of exactly one function.
 fn annotation_target(
@@ -3365,12 +3378,7 @@ async fn add_annotation(
     check_annotation_value(kind, &request.value)?;
     // An address must be a function the project knows: a note on any
     // other address would show nowhere.
-    let known = match object
-        .key()
-        .strip_prefix("0x")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .filter(|address| format!("{address:#x}") == object.key())
-    {
+    let known = match canonical_address(object.key()) {
         Some(address) => damsel_project::FunctionLookup::open(&store)
             .and_then(|lookup| lookup.exists_at(address))
             .map_err(store_failure)?,

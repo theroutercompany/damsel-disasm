@@ -2381,6 +2381,114 @@ body[data-density="compact"] #instruction-rows .label-row td {
   text-overflow: ellipsis;
 }
 
+/* The annotations panel: the function list's panel with a list of notes in
+   the scroll area and a foot with the pages and the exports. */
+.annotations-list[hidden],
+.annotations-foot[hidden],
+.annotations-hint[hidden],
+.annotations-tools[hidden] {
+  display: none;
+}
+
+.annotations-tools {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.annotations-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 28px 5px 6px;
+  border-bottom: 1px dotted var(--border-weak);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.annotations-row:hover {
+  background: var(--interactive-softer);
+}
+
+.annotations-row:focus-visible {
+  outline: none;
+  background: var(--highlight);
+  box-shadow: inset 0 0 0 1px var(--interactive);
+}
+
+.annotations-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.annotations-kind {
+  color: var(--text-muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 0.6875rem;
+}
+
+.annotations-function {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.annotations-text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  /* A long note is cut to a few lines; its whole text is the row's title,
+     and a focused row shows all of it. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+
+.annotations-row:focus .annotations-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
+}
+
+.annotations-lock {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  color: var(--text-muted);
+  font-size: 0.625rem;
+  text-transform: uppercase;
+}
+
+.annotations-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+
+.annotations-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.annotations-range {
+  flex: 1 1 auto;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.annotations-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.6875rem;
+}
+
 /* The sections panel is the function list's panel with a table in the
    scroll area. */
 .sections-list[hidden] {

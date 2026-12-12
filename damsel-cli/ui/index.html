@@ -240,6 +240,15 @@
               >Sections</button>
               <button
                 class="tool-button"
+                id="annotations-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="annotations-pane"
+                title="Your renames and comments of the project (t)"
+                hidden
+              >Annotations</button>
+              <button
+                class="tool-button"
                 id="overview-button"
                 type="button"
                 aria-pressed="false"
@@ -651,6 +660,43 @@
               <p class="find-status" id="call-path-status" role="status" aria-live="polite"></p>
               <p class="find-message" id="call-path-message" role="alert" hidden></p>
               <ol class="call-path-results" id="call-path-results" aria-labelledby="call-path-title"></ol>
+            <section class="functions-pane annotations-pane" id="annotations-pane" aria-labelledby="annotations-title" hidden>
+              <div class="section-head functions-head">
+                <p class="micro-label">Project</p>
+                <h2 id="annotations-title">Annotations</h2>
+                <button class="bookmark-remove functions-close" id="annotations-close" type="button" title="Close the annotations (Esc)" aria-label="Close the annotations">×</button>
+              </div>
+              <div class="functions-tools annotations-tools" id="annotations-tools">
+                <input
+                  id="annotations-filter"
+                  type="search"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Filter by text or name"
+                  title="The annotations whose text, function name or address contains this text, in any case. The server filters all of them."
+                  aria-label="Filter the annotations by text or name; the server is asked again"
+                >
+                <select id="annotations-kind" title="Which kind of annotation to list" aria-label="Kind of annotation">
+                  <option value="all">All kinds</option>
+                  <option value="rename">Renames</option>
+                  <option value="comment">Comments</option>
+                  <option value="tag">Tags</option>
+                </select>
+              </div>
+              <div class="functions-bar">
+                <p class="functions-status" id="annotations-status" role="status" aria-live="polite"></p>
+                <button class="tool-button" id="annotations-retry" type="button" hidden>Try again</button>
+              </div>
+              <p class="functions-message" id="annotations-message" role="alert" hidden></p>
+              <div class="functions-list annotations-list" id="annotations-list" role="list" aria-labelledby="annotations-title" hidden></div>
+              <div class="annotations-foot" id="annotations-foot">
+                <button class="tool-button" id="annotations-previous" type="button" title="The page before" disabled>Previous</button>
+                <span class="annotations-range" id="annotations-range"></span>
+                <button class="tool-button" id="annotations-next" type="button" title="The page after" disabled>Next</button>
+                <button class="tool-button" id="annotations-export-md" type="button" title="Download the list the filter shows as Markdown" disabled>Markdown</button>
+                <button class="tool-button" id="annotations-export-json" type="button" title="Download the list the filter shows as JSON" disabled>JSON</button>
+              </div>
+              <p class="annotations-hint" id="annotations-hint">Enter or a click goes to the address. Delete removes a note this page wrote and can write again (at a function start); Ctrl+Z or Cmd+Z writes the deleted notes back, newest first, one for each press. Ctrl+Z does not undo a restore.</p>
             </section>
             <section class="functions-pane overview-pane" id="overview-pane" aria-labelledby="overview-title" hidden>
               <div class="section-head functions-head">
