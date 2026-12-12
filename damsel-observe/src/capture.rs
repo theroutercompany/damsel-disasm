@@ -1263,6 +1263,15 @@ mod linux_run {
         stop_family(None, known, cut, until);
     }
 
+    #[cfg(test)]
+    pub(super) fn kill_family_for_test(
+        known: &mut Vec<(u32, u64)>,
+        cut: &mut bool,
+        until: Instant,
+    ) {
+        kill_family(None, known, cut, until);
+    }
+
     /// Whether this gdb can run Python scripts.
     fn python_works(gdb: &Path) -> Result<(), CaptureError> {
         let output = Command::new(gdb)
@@ -1736,6 +1745,60 @@ mod tests {
         stop_family_for_test(&mut known, &mut cut, std::time::Instant::now());
         assert!(cut);
         assert!(known.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_that_the_time_cap_cuts_still_kills_what_it_found() {
+        use super::linux_run::kill_family_for_test;
+        let mut children: Vec<std::process::Child> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .spawn()
+                    .expect("sleep")
+            })
+            .collect();
+        let mut known: Vec<(u32, u64)> = children
+            .iter()
+            .map(|child| {
+                let stat =
+                    std::fs::read_to_string(format!("/proc/{}/stat", child.id())).expect("stat");
+                let start = stat[stat.rfind(')').unwrap() + 1..]
+                    .split_whitespace()
+                    .nth(19)
+                    .expect("start time")
+                    .parse()
+                    .expect("number");
+                (child.id(), start)
+            })
+            .collect();
+        let mut cut = false;
+        // A deadline that has passed: the walk is cut at once.
+        kill_family_for_test(&mut known, &mut cut, std::time::Instant::now());
+        assert!(cut);
+        let ended: Vec<bool> = children
+            .iter_mut()
+            .map(|child| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break true;
+                    }
+                    if std::time::Instant::now() >= until {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            [true, true],
+            "a process found before the cap was left running"
+        );
     }
 
     #[test]

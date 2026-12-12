@@ -15,6 +15,7 @@
 
 use assert_cmd::Command;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -26,13 +27,40 @@ static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// and four helpers share the machine.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn alone() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+thread_local! {
+    /// The work directories this test (its thread) made.
+    static WORK_DIRS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
-fn work_dir(name: &str) -> PathBuf {
+/// Held by a test for its whole run. When the test ends well the work
+/// directories it made are removed; when it fails they are kept, for the
+/// one who looks at the failure.
+struct Alone {
+    _one: MutexGuard<'static, ()>,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        WORK_DIRS.with(|dirs| {
+            for dir in dirs.borrow_mut().drain(..) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
+    }
+}
+
+fn alone() -> Alone {
+    Alone {
+        _one: ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    }
+}
+
+fn new_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -44,6 +72,40 @@ fn work_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("create work dir");
     dir.canonicalize().expect("real path of the work dir")
+}
+
+/// A new directory that the test removes when it ends well (see `Alone`).
+fn work_dir(name: &str) -> PathBuf {
+    let dir = new_dir(name);
+    WORK_DIRS.with(|dirs| dirs.borrow_mut().push(dir.clone()));
+    dir
+}
+
+static FIXTURE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+extern "C" fn remove_fixture_dir() {
+    if let Some(dir) = FIXTURE_DIR.get() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// SIGINT is ignored by a test process that was started by a shell job in
+/// the background or under `nohup`, and a child inherits that; `damsel`
+/// keeps an ignored signal ignored, by design. The tests that send SIGINT
+/// to the command they start reset it in the child, so that they do not
+/// depend on how the test run was started.
+#[cfg(unix)]
+fn with_default_sigint(command: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs between fork and exec and calls only
+    // `signal`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    command
 }
 
 fn damsel() -> Command {
@@ -79,8 +141,15 @@ fn tools_here() -> bool {
 fn fixture() -> &'static Path {
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM.get_or_init(|| {
-        let dir = work_dir("fixture");
+        let dir = new_dir("fixture");
         let program = dir.join("flip");
+        // The program is compiled once for all tests; its directory goes
+        // when the test binary ends.
+        let _ = FIXTURE_DIR.set(dir);
+        // SAFETY: registers a function that only removes a directory.
+        unsafe {
+            libc::atexit(remove_fixture_dir);
+        }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/observe/flip.c");
         let output = std::process::Command::new("cc")
             .args(["-O0", "-g0", "-pthread", "-o"])
@@ -385,6 +454,7 @@ fn an_output_directory_that_exists_is_a_typed_error_and_the_program_is_not_run()
 #[cfg(target_os = "linux")]
 #[test]
 fn a_missing_gdb_is_a_typed_error_with_the_install_hint() {
+    let _guard = alone();
     let empty = work_dir("nopath");
     let output = damsel()
         .env("PATH", &empty)
@@ -403,6 +473,7 @@ fn a_missing_gdb_is_a_typed_error_with_the_install_hint() {
 #[cfg(target_os = "linux")]
 #[test]
 fn limits_outside_what_is_allowed_are_refused() {
+    let _guard = alone();
     let dir = work_dir("limits").join("out");
     for option in [
         ["--max-captures", "0"],
@@ -694,7 +765,8 @@ fn nothing_is_left_after_mode(signal: &str, mode: &str) {
     let dir = work_dir("signal");
     let out = dir.join("out");
     let pidfile = dir.join("child.pid");
-    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_damsel-cli"));
+    command
         .args([
             "observe",
             "capture",
@@ -711,7 +783,8 @@ fn nothing_is_left_after_mode(signal: &str, mode: &str) {
         .arg(&pidfile)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut run = with_default_sigint(&mut command)
         .spawn()
         .expect("spawn damsel-cli");
     let log = out.join("capture.jsonl");
@@ -964,7 +1037,8 @@ fn a_program_ended_by_a_signal_is_reported_as_such() {
 fn start_hang(name: &str, before: &str) -> (std::process::Child, PathBuf, PathBuf) {
     let dir = work_dir(name);
     let out = dir.join("out");
-    let mut run = std::process::Command::new("sh")
+    let mut command = std::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(format!("{before}exec \"$0\" \"$@\""))
         .arg(env!("CARGO_BIN_EXE_damsel-cli"))
@@ -976,9 +1050,8 @@ fn start_hang(name: &str, before: &str) -> (std::process::Child, PathBuf, PathBu
         .arg("hang")
         .stdin(std::process::Stdio::null())
         .stdout(std::fs::File::create(dir.join("stdout")).expect("file"))
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn");
+        .stderr(std::process::Stdio::null());
+    let mut run = with_default_sigint(&mut command).spawn().expect("spawn");
     let log = out.join("capture.jsonl");
     let ready = wait_until(30, || {
         std::fs::read_to_string(&log).is_ok_and(|text| text.contains("\"event\":\"capture\""))
@@ -1044,6 +1117,7 @@ fn a_program_file_without_execute_permission_gets_its_own_error() {
     if !tools_here() {
         return;
     }
+    let _guard = alone();
     let dir = work_dir("noexec");
     let copy = dir.join("flip-no-x");
     std::fs::copy(fixture(), &copy).expect("copy");
@@ -1182,6 +1256,7 @@ fn error_text(arguments: &[&str], program: &Path) -> (Option<i32>, String, PathB
 #[cfg(target_os = "linux")]
 #[test]
 fn a_missing_program_a_script_and_a_32_bit_program_each_get_their_own_error() {
+    let _guard = alone();
     let dir = work_dir("programs");
     let (code, text, out) = error_text(&[], &dir.join("nope"));
     assert_eq!(code, Some(1), "{text}");
@@ -1411,6 +1486,103 @@ fn a_sysv_segment_attached_writable_and_executable_is_noted() {
     );
 }
 
+/// The notes of `report` of this `kind`.
+#[cfg(target_os = "linux")]
+fn notes_of<'a>(report: &'a Value, kind: &str) -> Vec<&'a Value> {
+    report["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter(|note| note["kind"] == kind)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_segment_attached_read_only_after_it_was_written_is_followed_to_its_flip() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // RW attach and write; a second attach without write; mprotect R+X of
+    // the second: the segment was written, so this is a flip.
+    one_capture_of("shmro2", "mprotect", "r--");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_segment_that_is_writable_at_one_address_and_executable_at_another_is_noted_in_both_orders() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    // RW first, then R+X (captured at the attach; a later write through
+    // the first is not seen), and R+X first, then RW.
+    for mode in ["shm", "shmrev"] {
+        let (report, _) = capture(mode, &[], &[mode]);
+        assert_eq!(report["exit_status"], 0, "{mode}: {report:#}");
+        let notes = notes_of(&report, "shared_writable_and_executable");
+        assert_eq!(notes.len(), 1, "{mode}: {report:#}");
+        assert_eq!(notes[0]["syscall"], "shmat", "{mode}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_mapping_that_mremap_makes_of_shared_memory_is_noted() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    for mode in ["alias", "aliasrw"] {
+        let (report, _) = capture(mode, &[], &[mode]);
+        let notes = notes_of(&report, "shared_mapping_aliased");
+        assert_eq!(notes.len(), 1, "{mode}: {report:#}");
+        assert_eq!(notes[0]["syscall"], "mremap", "{mode}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_is_dropped_for_a_segment_that_is_detached() {
+    if !tools_here() {
+        return;
+    }
+    let _guard = alone();
+    no_flip_of("shmdt");
+}
+
+/// The text of `damsel observe capture --help`, in one line.
+#[cfg(target_os = "linux")]
+fn capture_help() -> String {
+    let output = damsel()
+        .args(["observe", "capture", "--help"])
+        .output()
+        .expect("run damsel-cli");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_help_says_what_is_not_seen_of_memory_mapped_twice_and_of_a_pair_that_is_killed() {
+    let help = capture_help();
+    for phrase in [
+        // Memory that is writable at one address and executable at another.
+        "memory that is writable at one address and executable at another at the same time",
+        // A program that kills damsel and gdb is not prevented from leaving
+        // its processes.
+        "a program that kills both `damsel` and gdb leaves its processes running",
+        // A cut log exits 0 although the run ended as gdb_stopped.
+        "except when the log was cut",
+    ] {
+        assert!(help.contains(phrase), "the help lacks: {phrase}");
+    }
+}
+
 /// Each ends with a read-only file page made RX where writable memory
 /// was before: not a flip.
 #[cfg(target_os = "linux")]
@@ -1463,6 +1635,13 @@ fn an_address_with_a_tag_in_its_top_byte_is_found() {
     let _guard = alone();
     let (report, _) = capture("tagged", &[], &["tagged"]);
     if report["exit_status"] == 77 {
+        // Only a kernel without the tagged address ABI is a reason to skip,
+        // and in CI the arm64 kernel has it: a skip there would hide that
+        // the arm64 masking is not exercised.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "the fixture found no tagged address ABI in the kernel of this CI job: {report:#}"
+        );
         eprintln!("skipped: no tagged address ABI in this kernel");
         return;
     }
@@ -1509,7 +1688,10 @@ fn a_child_that_kills_gdb_is_ended_and_the_run_exits_non_zero_with_a_note() {
             .as_array()
             .expect("notes")
             .iter()
-            .any(|note| note["kind"] == "gdb_stopped"),
+            .any(|note| note["kind"] == "gdb_stopped"
+                && note["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("it was killed or it failed"))),
         "{report:#}"
     );
     assert_eq!(status.code(), Some(3), "{status:?}");

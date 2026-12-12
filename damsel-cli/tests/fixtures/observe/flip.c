@@ -51,6 +51,12 @@
  *                         after the first was RW (alias: made R first)
  *   shm, shmrwx           a SysV segment attached RW and then R+X (SHM_EXEC);
  *                         one attached RWX
+ *   shmro2, shmrev, shmdt
+ *                         a SysV segment attached RW and written, then
+ *                         attached R only and made R+X (shmro2); attached
+ *                         R+X first and RW after (shmrev); attached RW,
+ *                         detached, and a read-only file page mapped at
+ *                         its address made RX (shmdt: not a flip)
  *   execold, execnew     RW page made R at an address, execve of itself; the
  *                         new program maps a read-only file page at the same
  *                         address and makes it RX (not a flip)
@@ -378,6 +384,52 @@ static int shared_segment(int both_write_and_exec) {
     return call(run);
 }
 
+/* Attached RW and written, then attached read-only (no exec) and made R+X
+ * by mprotect: the second attachment is a flip of memory that was written. */
+static int shared_read_only_then_exec(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *first = shmat(id, NULL, 0);
+    if (first == (void *)-1) return 2;
+    memcpy(first, CODE, sizeof CODE);
+    char *second = shmat(id, NULL, SHM_RDONLY);
+    if (second == (void *)-1) return 3;
+    shmctl(id, IPC_RMID, NULL);
+    if (mprotect(second, size, PROT_READ | PROT_EXEC) != 0) return 4;
+    return call(second);
+}
+
+/* Attached R+X first, RW afterwards, written there, run from the first. */
+static int shared_exec_then_writable(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *run = shmat(id, NULL, SHM_RDONLY | SHM_EXEC);
+    if (run == (void *)-1) return 2;
+    char *writable = shmat(id, NULL, 0);
+    if (writable == (void *)-1) return 3;
+    shmctl(id, IPC_RMID, NULL);
+    memcpy(writable, CODE, sizeof CODE);
+    return call(run);
+}
+
+static int read_only_at(void *where);
+
+/* Attached RW, detached, then a read-only file page at the same address
+ * made RX: not a flip. */
+static int shared_detached(void) {
+    long size = page_size();
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0700);
+    if (id < 0) return 1;
+    char *first = shmat(id, NULL, 0);
+    if (first == (void *)-1) return 2;
+    memcpy(first, CODE, sizeof CODE);
+    shmctl(id, IPC_RMID, NULL);
+    if (shmdt(first) != 0) return 3;
+    return read_only_at(first);
+}
+
 static int exec_old(void) {
     long size = page_size();
     char *page = mmap(HINT, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -514,6 +566,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "aliasrw") == 0) return alias(1) == 42 ? 0 : 1;
     if (strcmp(mode, "shm") == 0) return shared_segment(0) == 42 ? 0 : 1;
     if (strcmp(mode, "shmrwx") == 0) return shared_segment(1) == 42 ? 0 : 1;
+    if (strcmp(mode, "shmro2") == 0) return shared_read_only_then_exec() == 42 ? 0 : 1;
+    if (strcmp(mode, "shmrev") == 0) return shared_exec_then_writable() == 42 ? 0 : 1;
+    if (strcmp(mode, "shmdt") == 0) return shared_detached();
     if (strcmp(mode, "execold") == 0) return exec_old();
     if (strcmp(mode, "execnew") == 0) return read_only_at(HINT);
     if (strcmp(mode, "shrinktail") == 0) return shrink_tail();
