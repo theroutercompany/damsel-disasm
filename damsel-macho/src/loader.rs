@@ -635,6 +635,7 @@ fn collect_sections<'a>(
     file_len: u64,
     segments: &[Segment],
 ) -> Vec<Section> {
+    let index = SegmentIndex::new(segments);
     file.sections()
         .map(|section| {
             let segment_name = section
@@ -646,8 +647,7 @@ fn collect_sections<'a>(
             // A section whose segment holds no file bytes (the program's
             // `__TEXT` in a dSYM) has none either, whatever offset its
             // header gives.
-            let in_empty_segment =
-                segment_without_file_bytes(&segment_name, section.address(), segments);
+            let in_empty_segment = index.without_file_bytes(&segment_name, section.address());
             let file_range = section.file_range().filter(|_| !in_empty_segment);
             let (raw_file_offset, raw_file_size) = file_range.unwrap_or((0, 0));
             let file_size = clamped_file_size(raw_file_offset, raw_file_size, file_len);
@@ -677,7 +677,7 @@ fn collect_sections<'a>(
                 // the segment that holds its address. Any other section
                 // is clamped to the bytes the file holds.
                 size: if zerofill {
-                    zerofill_size(section.address(), section.size(), segments)
+                    index.zerofill_size(section.address(), section.size())
                 } else {
                     section.size().min(file_size)
                 },
@@ -690,37 +690,92 @@ fn collect_sections<'a>(
         .collect()
 }
 
-/// True when the segment named `segment_name` that holds `address` has
-/// no file bytes. A section whose segment is not found (an object file's
-/// one unnamed segment) is not judged here.
-pub(crate) fn segment_without_file_bytes(
-    segment_name: &str,
-    address: u64,
-    segments: &[Segment],
-) -> bool {
-    segments.iter().any(|segment| {
-        segment.name == segment_name
-            && segment.file_size == 0
-            && segment.size > 0
-            && address >= segment.address
-            && address - segment.address < segment.size
-    })
+/// The segments of a file by address, for the questions each section asks
+/// of them. A scan of the segment list per section makes a file with many
+/// segments quadratic to open.
+pub(crate) struct SegmentIndex {
+    /// Per segment name, the segments with no file bytes and a size, by
+    /// address.
+    empty: std::collections::HashMap<String, Cover>,
+    /// Every segment whose end fits the address space.
+    all: Cover,
 }
 
-/// VM size of a zerofill section at `address`: its declared size, cut at
-/// the end of the segment that holds `address`, and 0 outside every
-/// segment.
-pub(crate) fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
-    segments
-        .iter()
-        .filter_map(|segment| {
-            let end = segment.address.checked_add(segment.size)?;
-            (segment.address..end)
-                .contains(&address)
-                .then(|| size.min(end - address))
+/// Ranges ordered by start, with the largest end so far: the largest end of
+/// the ranges that hold an address is found by one search.
+#[derive(Default)]
+struct Cover {
+    starts: Vec<u64>,
+    max_ends: Vec<u128>,
+}
+
+impl Cover {
+    fn new(mut ranges: Vec<(u64, u128)>) -> Self {
+        ranges.sort_unstable();
+        let mut max_end = 0u128;
+        let max_ends = ranges
+            .iter()
+            .map(|&(_, end)| {
+                max_end = max_end.max(end);
+                max_end
+            })
+            .collect();
+        Self {
+            starts: ranges.iter().map(|&(start, _)| start).collect(),
+            max_ends,
+        }
+    }
+
+    /// The largest end of the ranges that hold `address`.
+    fn end_holding(&self, address: u64) -> Option<u128> {
+        let at = self.starts.partition_point(|&start| start <= address);
+        let end = *self.max_ends.get(at.checked_sub(1)?)?;
+        (end > u128::from(address)).then_some(end)
+    }
+}
+
+impl SegmentIndex {
+    pub(crate) fn new(segments: &[Segment]) -> Self {
+        let mut empty: std::collections::HashMap<String, Vec<(u64, u128)>> = Default::default();
+        let mut all = Vec::new();
+        for segment in segments {
+            if segment.file_size == 0 && segment.size > 0 {
+                empty.entry(segment.name.clone()).or_default().push((
+                    segment.address,
+                    u128::from(segment.address) + u128::from(segment.size),
+                ));
+            }
+            if let Some(end) = segment.address.checked_add(segment.size) {
+                all.push((segment.address, u128::from(end)));
+            }
+        }
+        Self {
+            empty: empty
+                .into_iter()
+                .map(|(name, ranges)| (name, Cover::new(ranges)))
+                .collect(),
+            all: Cover::new(all),
+        }
+    }
+
+    /// True when the segment named `segment_name` that holds `address` has
+    /// no file bytes. A section whose segment is not found (an object file's
+    /// one unnamed segment) is not judged here.
+    pub(crate) fn without_file_bytes(&self, segment_name: &str, address: u64) -> bool {
+        self.empty
+            .get(segment_name)
+            .is_some_and(|cover| cover.end_holding(address).is_some())
+    }
+
+    /// VM size of a zerofill section at `address`: its declared size, cut at
+    /// the end of the segment that holds `address`, and 0 outside every
+    /// segment.
+    pub(crate) fn zerofill_size(&self, address: u64, size: u64) -> u64 {
+        self.all.end_holding(address).map_or(0, |end| {
+            // `end` is above `address` and within the address space.
+            size.min((end - u128::from(address)) as u64)
         })
-        .max()
-        .unwrap_or(0)
+    }
 }
 
 pub(crate) fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
