@@ -1189,7 +1189,12 @@ fn in_process_strings(state: &mut McpState, arguments: &Value) -> Result<String,
         rows.push(json!({
             "address": object.key(),
             "encoding": encoding,
+            // The recorded length: bytes for utf8, 16-bit units for utf16le.
             "bytes": len_part.parse::<u64>().unwrap_or(0),
+            "byte_len": crate::commands::common::string_byte_len(
+                encoding,
+                len_part.parse::<u64>().unwrap_or(0),
+            ),
             "class": class,
             // Values stay out of the store by privacy design; the CLI
             // reads them from the target image when present.
