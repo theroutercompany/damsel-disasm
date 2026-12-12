@@ -227,6 +227,26 @@ public final class WorkbenchStore: ObservableObject {
     /// True when the project has more names than one search reads.
     @Published public private(set) var projectSearchTruncated = false
     @Published public private(set) var projectSearchLoad: ProjectSearchLoad = .idle
+    // MARK: Coverage navigator state (issue 531)
+    /// The sections of the image with what the analysis recovered in each.
+    @Published public private(set) var projectCoverageSections: [ProjectCoverageSection] = []
+    /// How far the Coverage navigator is.
+    @Published public private(set) var projectCoverageLoad: ProjectCoverageLoad = .idle
+    /// The id of the section that shows its ranges, nil when none does.
+    @Published public private(set) var expandedCoverageSectionID: String?
+    /// The strip and the ranges of the opened section, nil until they
+    /// come.
+    @Published public private(set) var coverageDetail: ProjectCoverageDetail?
+    /// How far the ranges of the opened section are.
+    @Published public private(set) var coverageDetailLoad: ProjectCoverageLoad = .idle
+    // MARK: Bytes navigator state (issue 537)
+    /// The pattern the field of the Bytes navigator shows. The server is
+    /// asked when the field is submitted, not when it changes.
+    @Published public var findBytesPattern = ""
+    /// The section the Bytes navigator searches, empty for every section.
+    @Published public var findBytesSection = ""
+    /// The answer of the last search, with the pages that Load More added.
+    @Published public private(set) var findBytes = FindBytesState()
     // MARK: Calls panel state (issue 402)
     /// True while the Calls panel shows in the inspector.
     @Published public private(set) var showsCallsPanel = false
@@ -276,6 +296,16 @@ public final class WorkbenchStore: ObservableObject {
     /// and projects that were shown. An answer for an older count is
     /// dropped (MAC-F27).
     private var projectStringsRequestID = 0
+    /// Counts the requests for the sections of the Coverage navigator, and
+    /// the images and projects that were shown. An answer for an older
+    /// count is dropped (issue 531).
+    private var projectCoverageRequestID = 0
+    /// The same for the ranges of one section.
+    private var coverageDetailRequestID = 0
+    /// Counts the searches and the pages of the Bytes navigator, and the
+    /// images and projects that were shown. An answer for an older count is
+    /// dropped (issue 537).
+    private var findBytesRequestID = 0
     /// Counts the texts of the Search list, and the images and projects
     /// that were shown. An answer for an older count is dropped
     /// (issue 489).
@@ -4570,6 +4600,10 @@ public final class WorkbenchStore: ObservableObject {
         resetProjectStrings()
         // The calls belong to the project that was shown.
         resetProjectCalls()
+        // So does the coverage.
+        resetProjectCoverage()
+        // So does the byte search.
+        resetFindBytes()
         // So does the summary of the function.
         resetFunctionSummary()
         // So does the search.
@@ -5602,6 +5636,268 @@ extension WorkbenchStore {
         callsFunctionStart = function
         callsSelectionAddress = selection
         await loadCalls(callsDirection)
+    }
+}
+
+// MARK: - Coverage of the sections (issue 531)
+
+@MainActor
+extension WorkbenchStore {
+    /// Asks for the sections when the open project was not asked yet. The
+    /// navigator calls this when it is shown.
+    public func loadProjectCoverageIfNeeded() async {
+        guard project != nil, projectCoverageLoad == .idle else {
+            return
+        }
+        await loadProjectCoverage()
+    }
+
+    /// Asks the server for the sections in place of the rows that were
+    /// listed, and closes the opened section. Without an open project the
+    /// list is empty. An answer that arrives after a newer request, or
+    /// after another project or binary was opened, is dropped. A refusal
+    /// shows the message of the server in the navigator.
+    public func loadProjectCoverage() async {
+        projectCoverageRequestID += 1
+        let requestID = projectCoverageRequestID
+        projectCoverageSections = []
+        closeCoverageSection()
+        guard let opened = project else {
+            projectCoverageLoad = .idle
+            return
+        }
+        projectCoverageLoad = .loading
+        await bootstrap()
+        guard requestID == projectCoverageRequestID, project?.id == opened.id else {
+            return
+        }
+        guard let client else {
+            projectCoverageLoad = .failed(ProjectCoverageList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectCoverage(projectId: opened.id)
+            guard requestID == projectCoverageRequestID, project?.id == opened.id else {
+                return
+            }
+            projectCoverageSections = answer.sections
+            projectCoverageLoad = .loaded
+        } catch {
+            guard requestID == projectCoverageRequestID, project?.id == opened.id else {
+                return
+            }
+            projectCoverageLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    /// A click on a section row: shows its ranges, or closes them when
+    /// they show. Another section takes the place of the opened one. A
+    /// section with no bytes has no ranges and does nothing.
+    public func toggleCoverageSection(_ section: ProjectCoverageSection) async {
+        guard section.size > 0 else {
+            return
+        }
+        if expandedCoverageSectionID == section.id {
+            closeCoverageSection()
+            return
+        }
+        await loadCoverageDetail(of: section)
+    }
+
+    /// Asks the server for the buckets of `section` and shows its strip
+    /// and ranges. An answer that arrives after the section was closed or
+    /// another was opened, or after another project was opened, is
+    /// dropped. A refusal shows its message under the row.
+    private func loadCoverageDetail(of section: ProjectCoverageSection) async {
+        coverageDetailRequestID += 1
+        let requestID = coverageDetailRequestID
+        coverageDetail = nil
+        guard let opened = project else {
+            expandedCoverageSectionID = nil
+            coverageDetailLoad = .idle
+            return
+        }
+        expandedCoverageSectionID = section.id
+        coverageDetailLoad = .loading
+        await bootstrap()
+        guard requestID == coverageDetailRequestID, project?.id == opened.id else {
+            return
+        }
+        guard let client else {
+            coverageDetailLoad = .failed(ProjectCoverageList.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.projectCoverageBuckets(
+                projectId: opened.id,
+                section: section.name,
+                buckets: ProjectCoverageList.bucketCount
+            )
+            guard requestID == coverageDetailRequestID, project?.id == opened.id else {
+                return
+            }
+            guard answer.section.start == section.start, answer.section.end == section.end else {
+                // The server answers the first section of a name.
+                coverageDetailLoad = .failed(ProjectCoverageList.sameNameMessage)
+                return
+            }
+            coverageDetail = ProjectCoverageList.detail(from: answer)
+            coverageDetailLoad = .loaded
+        } catch {
+            guard requestID == coverageDetailRequestID, project?.id == opened.id else {
+                return
+            }
+            coverageDetailLoad = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Closes the opened section. An answer that is still on its way is
+    /// dropped.
+    private func closeCoverageSection() {
+        coverageDetailRequestID += 1
+        expandedCoverageSectionID = nil
+        coverageDetail = nil
+        coverageDetailLoad = .idle
+    }
+
+    /// A click on a range: goes to its first address on the jump path, so
+    /// Back returns. Returns false when the jump did not happen.
+    @discardableResult
+    public func openCoverageGap(_ gap: ProjectCoverageGap) async -> Bool {
+        await jumpReportingResult(to: gap.start)
+    }
+
+    /// Empties the Coverage navigator for another image or project. An
+    /// answer that is still on its way is dropped. The navigator that was
+    /// chosen stays.
+    fileprivate func resetProjectCoverage() {
+        projectCoverageRequestID += 1
+        projectCoverageSections = []
+        projectCoverageLoad = .idle
+        closeCoverageSection()
+    }
+}
+
+// MARK: - Find bytes (issue 537)
+
+@MainActor
+extension WorkbenchStore {
+    /// Searches the pattern of the field from the start of the image, in
+    /// the section the filter names, in place of the rows that were
+    /// listed. A pattern that is no pattern asks nothing and says why. An
+    /// answer that arrives after a newer search, or after another image
+    /// was shown, is dropped. A refusal shows the message of the server.
+    public func searchBytes() async {
+        findBytesRequestID += 1
+        let requestID = findBytesRequestID
+        let text = findBytesPattern
+        let section = findBytesSection
+        var state = FindBytesState()
+        state.pattern = text
+        state.section = section
+        if let message = FindBytesPattern.problem(in: text) {
+            state.load = .failed(message)
+            findBytes = state
+            return
+        }
+        guard let imageId = loadedImage?.imageId else {
+            state.load = .failed(FindBytesPattern.noImageMessage)
+            findBytes = state
+            return
+        }
+        state.load = .loading
+        findBytes = state
+        await requestBytes(
+            imageId: imageId,
+            pattern: text,
+            section: section,
+            after: nil,
+            requestID: requestID,
+            keeping: []
+        )
+    }
+
+    /// Asks for the next page of the last search and adds its matches to
+    /// the rows. Nothing happens while a request runs or when the last
+    /// answer reached the end.
+    public func loadMoreBytes() async {
+        guard findBytes.load != .loading,
+              findBytes.truncated,
+              let next = findBytes.next,
+              let imageId = loadedImage?.imageId
+        else {
+            return
+        }
+        findBytesRequestID += 1
+        let requestID = findBytesRequestID
+        let kept = findBytes.matches
+        findBytes.load = .loading
+        await requestBytes(
+            imageId: imageId,
+            pattern: findBytes.pattern,
+            section: findBytes.section,
+            after: next,
+            requestID: requestID,
+            keeping: kept
+        )
+    }
+
+    private func requestBytes(
+        imageId: String,
+        pattern: String,
+        section: String,
+        after: UInt64?,
+        requestID: Int,
+        keeping kept: [FindBytesMatch]
+    ) async {
+        await bootstrap()
+        guard requestID == findBytesRequestID, loadedImage?.imageId == imageId else {
+            return
+        }
+        guard let client else {
+            findBytes.load = .failed(FindBytesPattern.noServerMessage)
+            return
+        }
+        do {
+            let answer = try await client.findBytes(
+                imageId: imageId,
+                pattern: pattern,
+                section: section.isEmpty ? nil : section,
+                after: after,
+                limit: FindBytesPattern.pageSize
+            )
+            guard requestID == findBytesRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            findBytes.matches = kept + answer.matches
+            findBytes.truncated = answer.truncated
+            findBytes.next = answer.next
+            findBytes.stopped = answer.stopped
+            findBytes.load = .loaded
+        } catch {
+            guard requestID == findBytesRequestID, loadedImage?.imageId == imageId else {
+                return
+            }
+            // The rows that were listed stay, and so does Load More.
+            findBytes.load = .failed(error.localizedDescription)
+        }
+    }
+
+    /// A click on a match: goes to its address on the jump path, so Back
+    /// returns. Returns false when the jump did not happen.
+    @discardableResult
+    public func openFindBytesMatch(_ match: FindBytesMatch) async -> Bool {
+        await jumpReportingResult(to: match.address)
+    }
+
+    /// Empties the Bytes navigator for another image or project. An answer
+    /// that is still on its way is dropped. The navigator that was chosen
+    /// stays.
+    fileprivate func resetFindBytes() {
+        findBytesRequestID += 1
+        findBytes = FindBytesState()
+        findBytesPattern = ""
+        findBytesSection = ""
     }
 }
 

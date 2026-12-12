@@ -48,6 +48,24 @@ protocol WorkbenchAPIClient: AnyObject {
     func projectSummary(projectId: String, function: UInt64) async throws -> ProjectFunctionSummary
     /// The names of a project that a text matches, best first (issue 489).
     func projectSearch(projectId: String, query: ProjectSearchQuery) async throws -> ProjectSearchResponse
+    /// The sections of a project with what the analysis recovered in each (issue 531).
+    func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse
+    /// One section cut into `buckets` buckets (issue 531).
+    func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse
+    /// One page of the places where a byte pattern occurs in the mapped
+    /// bytes of an image (issue 537). `after` starts the page after an
+    /// address, `section` limits the search to one section.
+    func findBytes(
+        imageId: String,
+        pattern: String,
+        section: String?,
+        after: UInt64?,
+        limit: Int
+    ) async throws -> FindBytesResponse
 }
 
 extension WorkbenchAPIClient {
@@ -719,5 +737,117 @@ extension DamselAPIClient {
             throw DamselClientError.invalidURL("project id")
         }
         return "api/projects/\(project)/search?mode=fuzzy&q=\(uriComponent(query.text))&limit=\(query.limit)"
+    }
+}
+
+// MARK: - Coverage navigator (issue 531)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no coverage route refuses, as for the project
+    /// routes above.
+    func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse {
+        throw DamselClientError.invalidResponse
+    }
+
+    func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func projectCoverage(projectId: String) async throws -> ProjectCoverageResponse {
+        let url = try apiURL(Self.projectCoveragePath(projectId: projectId, section: nil, buckets: nil))
+        return try await send(URLRequest(url: url), as: ProjectCoverageResponse.self)
+    }
+
+    public func projectCoverageBuckets(
+        projectId: String,
+        section: String,
+        buckets: Int
+    ) async throws -> ProjectCoverageSectionResponse {
+        let url = try apiURL(Self.projectCoveragePath(projectId: projectId, section: section, buckets: buckets))
+        return try await send(URLRequest(url: url), as: ProjectCoverageSectionResponse.self)
+    }
+
+    /// The path and the query of the coverage route, relative to the
+    /// server URL. The project id is one path segment. The name of a
+    /// section has a colon in a Mach-O, so it is escaped.
+    static func projectCoveragePath(projectId: String, section: String?, buckets: Int?) throws -> String {
+        let project = uriComponent(projectId)
+        guard !project.isEmpty else {
+            throw DamselClientError.invalidURL("project id")
+        }
+        var items: [String] = []
+        if let section {
+            items.append("section=\(uriComponent(section))")
+        }
+        if let buckets {
+            items.append("buckets=\(buckets)")
+        }
+        let path = "api/projects/\(project)/coverage"
+        return items.isEmpty ? path : "\(path)?\(items.joined(separator: "&"))"
+    }
+}
+
+// MARK: - Bytes navigator (issue 537)
+
+extension WorkbenchAPIClient {
+    /// A client that knows no find-bytes route refuses, as for the
+    /// coverage routes above.
+    func findBytes(
+        imageId: String,
+        pattern: String,
+        section: String?,
+        after: UInt64?,
+        limit: Int
+    ) async throws -> FindBytesResponse {
+        throw DamselClientError.invalidResponse
+    }
+}
+
+extension DamselAPIClient {
+    public func findBytes(
+        imageId: String,
+        pattern: String,
+        section: String?,
+        after: UInt64?,
+        limit: Int
+    ) async throws -> FindBytesResponse {
+        guard var components = URLComponents(
+            url: try imageURL(imageId: imageId, suffix: "find-bytes"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            throw DamselClientError.invalidURL("find-bytes")
+        }
+        components.percentEncodedQuery = Self.findBytesQuery(
+            pattern: pattern,
+            section: section,
+            after: after,
+            limit: limit
+        )
+        guard let url = components.url else {
+            throw DamselClientError.invalidURL("find-bytes")
+        }
+        return try await send(URLRequest(url: url), as: FindBytesResponse.self)
+    }
+
+    /// The query of the find-bytes route, percent-encoded. A `?` of the
+    /// pattern is escaped and a space is `%20`, so the server reads
+    /// them back. An empty `section` is left out, as it names none.
+    /// `after` is `0x` and hex digits.
+    static func findBytesQuery(pattern: String, section: String?, after: UInt64?, limit: Int) -> String {
+        var items = ["pattern=\(uriComponent(pattern))"]
+        if let section, !section.isEmpty {
+            items.append("section=\(uriComponent(section))")
+        }
+        if let after {
+            items.append("after=\(AddressValue(after).requestString)")
+        }
+        items.append("limit=\(limit)")
+        return items.joined(separator: "&")
     }
 }
