@@ -27,6 +27,12 @@ Fixture inventory (checked in under `fixtures/bin`):
 - `elf-plt-x86_64`, `elf-plt-x86_64-ibt`, `elf-plt-aarch64`: dynamically
   linked ELF64 PIE executables whose calls go through a PLT (lazy `.plt`;
   `.plt` plus `.plt.sec` with IBT), used for PLT import names.
+- `dynamic-lookup-classic`, `dynamic-lookup-chained`: arm64 Mach-O linked
+  with `-undefined dynamic_lookup`, so their undefined symbols carry the
+  two-level library ordinal 0xfe (`DYNAMIC_LOOKUP_ORDINAL`); the first
+  uses classic bind opcodes, the second chained fixups.
+- `bundle-loader-plugin`: arm64 bundle linked with `-bundle_loader`, so its
+  undefined symbol carries ordinal 0xff (`EXECUTABLE_ORDINAL`).
 
 Sources:
 - `src/hello.c` builds the symbolized/stripped/universal C fixtures.
@@ -39,6 +45,16 @@ Sources:
 - `src/semantic-switch.c` builds the semantic-analysis fixture.
 - `src/dup-alpha.c`, `src/dup-beta.c`, and `src/duplicate-symbol-main.c` build the duplicate-symbol fixture.
 - `src/swift-sample.swift` builds the Swift symbol-entrypoint fixture.
+- `src/dynamic-lookup.c`, `src/bundle-host.c` and `src/bundle-plugin.c`
+  build the three special-ordinal fixtures above, with clang 18.1.3 and
+  `ld64.lld` 18.1.3 on any host (`fixtures/build-fixtures.sh --elf` runs
+  this too; it needs no SDK). Compile with `--target=arm64-apple-macos13.0
+  -c`, link with `ld64.lld -arch arm64 -platform_version macos 13.0 13.0`
+  and: `-undefined dynamic_lookup -no_fixup_chains -e _main` (classic),
+  `-undefined dynamic_lookup -fixup_chains -e _main` (chained), and for
+  the plugin `-bundle -bundle_loader <host> -fixup_chains`, where `<host>`
+  is `bundle-host.c` linked with `-undefined dynamic_lookup
+  -export_dynamic -no_fixup_chains -e _main` (not checked in).
 - `src/elf-object.c` builds the two ELF object files. They are built on a
   Linux host (the rebuild script below is macOS-only and does not make
   them), from `fixtures/src`, and checked in as built:

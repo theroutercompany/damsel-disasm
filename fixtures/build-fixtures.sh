@@ -83,6 +83,9 @@ ae7b29c6035ef0e71741c0bd651126f68a5e950467c6fc3960e3b1e84e29aa60 elf-x86_64-samp
 6c0e8d00fee8768e010400b833cc9f6d012ab52184eceb19fa6a2cc4cd2d8bad elf-plt-x86_64
 52317ffc403aea3f44e0c45a933f27d26bd1454eb0f6e6c794506e9614224469 elf-plt-x86_64-ibt
 3f036ace4b60ced4aac46844b6533950df544d0f99d260004097d7b7366ce49b elf-plt-aarch64
+31323e18fe9a84d9470d218c18d6f1a7d97f46d529c3f071d9f1b7478a8b9247 dynamic-lookup-classic
+8c0520d61fdbf262b83ada25ce2aaf7cc82d7fe478d1245972cfb7037b3f304b dynamic-lookup-chained
+66a098071f1273b5361f875570ca154cc9fb1bece6e700406092f843f6c01e31 bundle-loader-plugin
 EOF
 }
 
@@ -362,6 +365,59 @@ build_elf_fixtures() {
     fi
   done
   return "$elf_status"
+}
+
+# Mach-O fixtures that the LLVM linker (ld64.lld) can build on any host,
+# with the special two-level library ordinals: dynamic-lookup-classic and
+# dynamic-lookup-chained (`-undefined dynamic_lookup`, ordinal 0xfe, with
+# classic bind opcodes and with chained fixups) and bundle-loader-plugin
+# (`-bundle -bundle_loader`, ordinal 0xff, chained fixups). No SDK is
+# needed: the sources name no library. Like the ELF fixtures they are
+# installed only when clang and ld64.lld have the pinned versions.
+build_lld_macho_fixtures() {
+  lm_clang="${ELF_CLANG:-$(command -v clang 2>/dev/null || true)}"
+  lm_lld="${LD64_LLD:-$(command -v ld64.lld 2>/dev/null || command -v ld64.lld-18 2>/dev/null || true)}"
+  if [ -z "$lm_clang" ] || [ -z "$lm_lld" ]; then
+    echo "notice: lld Mach-O fixtures skipped (need clang and ld64.lld on PATH)" >&2
+    return 0
+  fi
+  lm_tmp="$(mktemp_dir lld-macho-build)"
+  lm_triple="arm64-apple-macos13.0"
+  lm_link() { "$lm_lld" -arch arm64 -platform_version macos 13.0 13.0 "$@"; }
+  if ! ( cd "$SRC" \
+    && "$lm_clang" --target="$lm_triple" -c dynamic-lookup.c -o "$lm_tmp/dl.o" \
+    && lm_link -undefined dynamic_lookup -no_fixup_chains -e _main -o "$lm_tmp/dynamic-lookup-classic" "$lm_tmp/dl.o" \
+    && lm_link -undefined dynamic_lookup -fixup_chains -e _main -o "$lm_tmp/dynamic-lookup-chained" "$lm_tmp/dl.o" \
+    && "$lm_clang" --target="$lm_triple" -c bundle-host.c -o "$lm_tmp/host.o" \
+    && lm_link -undefined dynamic_lookup -export_dynamic -no_fixup_chains -e _main -o "$lm_tmp/host" "$lm_tmp/host.o" \
+    && "$lm_clang" --target="$lm_triple" -c bundle-plugin.c -o "$lm_tmp/plugin.o" \
+    && lm_link -bundle -bundle_loader "$lm_tmp/host" -fixup_chains -o "$lm_tmp/bundle-loader-plugin" "$lm_tmp/plugin.o" )
+  then
+    echo "notice: lld Mach-O fixtures skipped (the build failed)" >&2
+    rm -rf "$lm_tmp"
+    return 0
+  fi
+  lm_clang_version="$(elf_tool_version "$lm_clang")"
+  lm_lld_version="$(elf_tool_version "$lm_lld")"
+  if [ "$lm_clang_version" != "$ELF_PINNED_CLANG" ] || [ "$lm_lld_version" != "$ELF_PINNED_LLD" ]; then
+    echo "notice: lld Mach-O fixtures not installed: built with clang ${lm_clang_version:-unknown} and lld ${lm_lld_version:-unknown}, but the manifest pins clang $ELF_PINNED_CLANG and lld $ELF_PINNED_LLD" >&2
+    rm -rf "$lm_tmp"
+    return 0
+  fi
+  lm_status=0
+  for lm_name in dynamic-lookup-classic dynamic-lookup-chained bundle-loader-plugin; do
+    mv "$lm_tmp/$lm_name" "$BIN/$lm_name"
+    expected_hash="$(print_manifest | awk -v n="$lm_name" '$2 == n { print $1 }')"
+    actual_hash="$(sha256_file "$BIN/$lm_name")"
+    if [ "$actual_hash" != "$expected_hash" ]; then
+      echo "hash mismatch: $lm_name" >&2
+      echo "  expected: $expected_hash" >&2
+      echo "  actual:   $actual_hash" >&2
+      lm_status=1
+    fi
+  done
+  rm -rf "$lm_tmp"
+  return "$lm_status"
 }
 
 detect_macos_build_tools() {
@@ -839,6 +895,7 @@ PY
   trap - EXIT INT TERM
 
   build_elf_fixtures
+  build_lld_macho_fixtures
 }
 
 print_help() {
@@ -869,6 +926,7 @@ case "${1:-}" in
   --elf)
     mkdir -p "$BIN"
     build_elf_fixtures
+    build_lld_macho_fixtures
     ;;
   --manifest)
     print_manifest

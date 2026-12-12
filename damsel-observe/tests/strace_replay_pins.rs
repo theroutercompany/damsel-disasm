@@ -510,8 +510,10 @@ fn the_thread_that_ran_execve_takes_the_address_space_of_the_one_it_replaced() {
     assert!(alarms(&report).is_empty(), "{:#}", report["alarms"]);
 }
 
-/// 2,048 ranges in thread 100, `forks` forks that each keep a copy,
-/// then one more mapping and two probes: in the last of the 2,048
+/// 2,048 ranges in thread 100, `forks` forks whose children each go
+/// over a page of the ranges they have (a fork shares the ranges of its
+/// parent until one of them changes them, so a child that does not
+/// holds none of its own), then one more mapping and two probes: in the last of the 2,048
 /// ranges, and in the mapping made after the forks. The report, and the
 /// indexes of the mapping and the probes.
 fn ranges_after_forks(forks: u32) -> (Value, usize, usize, usize) {
@@ -522,6 +524,7 @@ fn ranges_after_forks(forks: u32) -> (Value, usize, usize, usize) {
     }
     for child in 0..forks {
         scenario.event(100, &format!("fork() = {} <0.000100>", 1_000 + child));
+        scenario.protect(1_000 + child, PAGE_A, R);
     }
     let later = PAGE_A + 0x1000_0000;
     let map = scenario.map(100, R, later);
@@ -663,7 +666,7 @@ fn memfd_and_deleted_frames() -> Value {
     scenario.event(100, "getpid() = 1 <0.000001>");
     let log = scenario.logs.entry(100).or_default();
     // As strace prints them: a memfd is a deleted file; and a file
-    // without the mark, which a path under `/memfd:` also is.
+    // without the mark, which a real directory named `/memfd:...` has.
     log.push_str(" > /memfd:stage2 (deleted)() [0x1010]\n");
     log.push_str(" > /memfd:stage2() [0x1010]\n");
     log.push_str(" > /opt/gone (deleted)() [0x1010]\n");
@@ -674,14 +677,14 @@ fn memfd_and_deleted_frames() -> Value {
 fn frames_in_a_memfd_have_no_file_to_be_placed_in() {
     let report = memfd_and_deleted_frames();
     let frames = &report["events"][0]["frames"];
-    for index in [0, 1] {
-        let frame = &frames[index];
-        assert!(frame["static_address"].is_null(), "{frame:#}");
-        assert_eq!(frame["unresolved"]["reason"], "no_file", "{frame:#}");
-    }
-    for module in report["modules"].as_array().expect("modules") {
-        assert_ne!(module["path"], "/memfd:stage2", "{module:#}");
-    }
+    let frame = &frames[0];
+    assert!(frame["static_address"].is_null(), "{frame:#}");
+    assert_eq!(frame["unresolved"]["reason"], "no_file", "{frame:#}");
+    // The same name without the mark of a deleted file is a file at that
+    // path (a real directory can be named `/memfd:...`), and is placed.
+    let frame = &frames[1];
+    assert!(!frame["static_address"].is_null(), "{frame:#}");
+    assert!(frame["unresolved"].is_null(), "{frame:#}");
 }
 
 #[test]

@@ -70,6 +70,28 @@ int main(void){
   return 0; }
 ```
 
+## libdw
+
+`libdw/`: `flip` linked at 0x400000 (`-no-pie`, so the address of its text
+differs from its file offset by 0x400000), recorded with a strace 6.8 built
+from the release source with libdw instead of libunwind (`strace -V`:
+`stack-trace=libdw`):
+
+    sudo apt install libdw-dev libelf-dev
+    ./configure --with-libdw --without-libunwind --enable-mpers=no && make
+    cc -O1 -g0 -no-pie -pthread flip.c -o flipnp      # in /work
+    strace -ff -ttt -T -yy -k --seccomp-bpf \
+      -e trace=%memory,%process,openat,connect,socket -o rec/t ./flipnp
+
+Static addresses (`nm -S`): `_start` 0x4011b0, `worker` 0x401296,
+`unpack_and_run` 0x4012f8, `main` 0x401369. Segments (`readelf -l`): file
+offset 0x0, 0x1000, 0x2000, 0x2df8 at addresses 0x400000, 0x401000, 0x402000,
+0x403df8. libdw prints the static address in the brackets (`main+0x33`
+`[0x40139c]`), where libunwind prints the file offset (`main+0x34` `[0x139d]`
+for the same call): the frame is the call, one byte before the return. It ends
+the stack of a call whose next frame is in no module with the line
+` > no matching address range`. `/work` is the directory the program ran in.
+
 ## Logs for the reader tests (`tests/strace_reader.rs`)
 
 Recorded on the same machine as the others; the directory the programs ran
@@ -242,6 +264,366 @@ int main(void) {
   if (q == MAP_FAILED) return 1;
   int rc = mprotect(q + 4096, 4096, PROT_READ|PROT_EXEC);
   fprintf(stderr, "mprotect=%d ran %d\n", rc, ((int(*)(void))(q + 4096))());
+  return 0;
+}
+```
+
+## Logs for the follow-up tests (`tests/trace_replay_followups.rs`)
+
+`over-midnight-tt/` and `over-midnight-ttt/`: one program (`mid.c`) that
+makes a page writable, executable and runs it in the parent, in a child that
+ends before midnight, in a child that runs after midnight only, and in the
+parent again after a 5 s sleep. The `-ttt` recording is plain. The `-tt`
+recording was made with the time zone set so that the local time at the
+start was 3 s before midnight (`TZ` is a POSIX string with an offset of
+`XXX-H:M:S`, computed from `date -u +%s`), so the parent's log passes
+midnight (`23:59:59` to `00:00:02`) and the log of the second child has times
+after it only. Both:
+
+    cc -O1 mid.c -o mid
+    strace -ff -tt  -T -yy --seccomp-bpf -e trace=%memory,%process -o over-midnight-tt/t ./mid
+    strace -ff -ttt -T -yy --seccomp-bpf -e trace=%memory,%process -o over-midnight-ttt/t ./mid
+
+```c
+/* mid.c */
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdio.h>
+static const unsigned char code[] = {0xb8,0x2a,0,0,0,0xc3};
+static void stage(void) {
+  unsigned char *p = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  memcpy(p, code, sizeof code);
+  mprotect(p, 4096, PROT_READ|PROT_EXEC);
+  fprintf(stderr, "ran %d\n", ((int(*)(void))p)());
+}
+int main(void) {
+  stage();
+  pid_t early = fork();
+  if (early == 0) { stage(); _exit(0); }
+  waitpid(early, 0, 0);
+  sleep(5);
+  pid_t late = fork();
+  if (late == 0) { stage(); _exit(0); }
+  waitpid(late, 0, 0);
+  stage();
+  return 0;
+}
+```
+
+`shared-other-page/`, `shared-mprotect-other-page/`, `mprotect-eacces/`,
+`private-runs-written-file/` (`p8a.c`, `p8b.c`, `p9.c`, `p11.c`, run in a
+directory with an 8,192-byte file `filemap.bin`, made with
+`head -c 8192 /dev/zero > filemap.bin`; the directory is `/work` in the logs).
+Each program ends by running the page it names, and each ran and printed
+`ran 42`. Every recording:
+
+    cc -O1 PROGRAM.c -o PROGRAM
+    strace -ff -ttt -T -yy -k --seccomp-bpf -e trace=%memory,openat -o DIR/t ./PROGRAM
+
+- `p8a.c`: page 0 of the file is written through a shared mapping; page 1 is
+  mapped executable (shared), then page 0.
+- `p8b.c`: a shared mapping of both pages, and a second one of page 0 that
+  writes; page 1 of the first is made executable by `mprotect`, then page 0.
+- `p9.c`: a file opened read-only, a shared mapping of page 0, a `mprotect`
+  to writable that fails with EACCES, then page 0 mapped executable; then a
+  descriptor that can write, the same steps for page 1, which succeed.
+- `p11.c`: page 0 written through a shared mapping; private mappings of
+  page 1 and of page 0 made executable at the `mmap`, and a private read-only
+  mapping of page 0 made executable by `mprotect`.
+
+The relevant lines of each program (`code` is `mov eax,42; ret`, as above):
+
+```c
+/* p8a.c */
+int fd = open("filemap.bin", O_RDWR);
+unsigned char *w = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+memcpy(w, code, sizeof code);
+unsigned char *x = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, fd, 4096);
+unsigned char *y = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, fd, 0);
+((int(*)(void))y)();
+```
+
+```c
+/* p8b.c */
+int fd = open("filemap.bin", O_RDWR);
+unsigned char *m = mmap(0, 8192, PROT_READ, MAP_SHARED, fd, 0);
+unsigned char *w = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+memcpy(w, code, sizeof code);
+mprotect(m + 4096, 4096, PROT_READ|PROT_EXEC);
+mprotect(m, 4096, PROT_READ|PROT_EXEC);
+((int(*)(void))m)();
+```
+
+```c
+/* p9.c */
+int ro = open("filemap.bin", O_RDONLY);
+unsigned char *p = mmap(0, 4096, PROT_READ, MAP_SHARED, ro, 0);
+mprotect(p, 4096, PROT_READ|PROT_WRITE);                       /* EACCES */
+unsigned char *q = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, ro, 0);
+int rw = open("filemap.bin", O_RDWR);
+unsigned char *r = mmap(0, 4096, PROT_READ, MAP_SHARED, rw, 4096);
+mprotect(r, 4096, PROT_READ|PROT_WRITE);
+memcpy(r, code, sizeof code);
+unsigned char *s = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, rw, 4096);
+((int(*)(void))s)();
+```
+
+```c
+/* p11.c */
+int fd = open("filemap.bin", O_RDWR);
+unsigned char *w = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+memcpy(w, code, sizeof code);
+unsigned char *a = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE, fd, 4096);
+unsigned char *b = mmap(0, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE, fd, 0);
+((int(*)(void))b)();
+unsigned char *c = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+mprotect(c, 4096, PROT_READ|PROT_EXEC);
+((int(*)(void))c)();
+```
+
+## Logs added for the review of the follow-ups (`tests/trace_replay_followups.rs`)
+
+Recorded here with strace 6.8 on Linux 6.18 (the review of the follow-ups
+recorded them first; the sources are below, their directory is replaced by
+`/work`, and the working files were in a scratch directory). Each is one run of
+
+    cc -O1 -g0 NAME.c -o NAME
+    strace -ff -ttt -T -yy -e trace=memory,process -o DIR/t ./NAME
+
+`eacces-two-files-shared/` and `eacces-two-files-private/` (`eacces.c`, the
+mapping of `a.bin` shared in one run and, with the argument `private`, private
+in the other): `mprotect`
+over a mapping of a file that can be written and a shared mapping of one that
+cannot fails with EACCES, and the kernel has made the first one writable.
+`fork-child-mprotects-whole-range/` (`forkwx.c`): the child makes exactly the
+shared mapping of its parent writable. `fork-child-mprotects-split-range/` is
+not a recording: it is that log written with a mapping of 8192 bytes (one
+number changed) so that the call splits the range.
+
+```c
+/* eacces.c */
+// shared mapping of a file opened O_RDWR (mapped PROT_READ), then next to it a
+// shared mapping of a file opened O_RDONLY. One mprotect(RW) over both is
+// refused with EACCES at the second, after the first was changed.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  int priv = argc > 1 && !strcmp(argv[1], "private");
+  int a = open("/tmp/rv500x/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int b0 = open("/tmp/rv500x/b.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096); ftruncate(b0, 4096); close(b0);
+  int b = open("/tmp/rv500x/b.bin", O_RDONLY);
+  char *base = mmap(NULL, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *pa = mmap(base, 4096, PROT_READ, (priv ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, a, 0);
+  char *pb = mmap(base + 4096, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, b, 0);
+  int r = mprotect(base, 8192, PROT_READ | PROT_WRITE);
+  int e = errno;
+  pa[0] = (char)0xc3; // ret: faults unless the first mapping became writable
+  fprintf(stderr, "mprotect=%d errno=%d wrote=%02x\n", r, e, (unsigned char)pa[0]);
+  r = mprotect(pa, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pa)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r);
+  (void)pb;
+  return 0;
+}
+```
+
+```c
+/* forkwx.c */
+// parent holds a shared anonymous mapping r-x; the child makes exactly that
+// mapping writable and writes it; the parent then runs what the child wrote.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+  int fd = open("/tmp/rv500x/code.bin", 0102 | 01000, 0644); // O_RDWR|O_CREAT|O_TRUNC
+  ftruncate(fd, 4096);
+  char *p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  pid_t c = fork();
+  if (c == 0) {
+    int r = mprotect(p, 4096, PROT_READ | PROT_WRITE);
+    p[0] = (char)0xc3;
+    _exit(r ? 1 : 0);
+  }
+  int st; waitpid(c, &st, 0);
+  ((void (*)(void))p)();
+  fprintf(stderr, "parent ran code the child wrote (child status %d)\n", st);
+  return 0;
+}
+```
+
+## Logs added for the second review of the follow-ups (`tests/trace_replay_followups.rs`)
+
+Recorded with strace 6.8 on Linux 6.18, one run each (the directory of the
+working files is replaced by `/work`):
+
+    cc -O1 -g0 eacces2.c -o eacces2
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-twice/t ./eacces2
+    cc -O1 -g0 -static eacces3.c -o eacces3
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-vvar/t ./eacces3
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-vvar-private/t ./eacces3 private
+
+`eacces3` is linked `-static` so that the page below `[vvar]` is free.
+
+`eacces-vvar/` and `eacces-vvar-private/` (`eacces3.c`): a mapping of `a.bin`
+(opened O_RDWR, mapped PROT_READ; shared in one run, private in the other)
+just below `[vvar]`. `mprotect` over the mapping and the first page of
+`[vvar]` is refused with EACCES at `[vvar]`, which no traced call mapped, after
+the mapping was made writable. The program writes a `ret` into the mapping,
+makes it r-x and runs it.
+
+`eacces-twice/` (`eacces2.c`): a shared mapping of `a.bin` (O_RDWR), then a
+two-page shared mapping of `b.bin` (O_RDONLY) cut in two by a `mprotect` of
+its second page to PROT_NONE. A `mprotect` of both pages of `b.bin` is refused
+at the first page and changes nothing. A second one over the mapping of
+`a.bin` and that page is refused at the same page after the mapping of `a.bin`
+was made writable.
+
+```c
+/* eacces2.c */
+// Round 2 probe for refused_from. A shared mapping W of a file opened O_RDWR
+// (mapped PROT_READ), then a shared two-page mapping X of a file opened
+// O_RDONLY, cut in two ranges by a mprotect(PROT_NONE) of its second page.
+// Call 1: mprotect(X, RW) = EACCES at X0 (nothing changed).
+// Call 2: mprotect(W + X0, RW) = EACCES at X0, after W was made writable.
+// The program then writes a ret into W, makes it r-x and runs it.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(void) {
+  int a = open("/work/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int b0 = open("/work/b.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096); ftruncate(b0, 8192); close(b0);
+  int b = open("/work/b.bin", O_RDONLY);
+  char *base = mmap(NULL, 12288, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *pw = mmap(base, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, a, 0);
+  char *px = mmap(base + 4096, 8192, PROT_READ, MAP_SHARED | MAP_FIXED, b, 0);
+  int r0 = mprotect(px + 4096, 4096, PROT_NONE);
+  int r1 = mprotect(px, 8192, PROT_READ | PROT_WRITE);
+  int e1 = errno;
+  int r2 = mprotect(base, 8192, PROT_READ | PROT_WRITE);
+  int e2 = errno;
+  pw[0] = (char)0xc3; // faults unless W became writable
+  fprintf(stderr, "split=%d first=%d/%d second=%d/%d wrote=%02x\n", r0, r1, e1, r2, e2, (unsigned char)pw[0]);
+  int r3 = mprotect(pw, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pw)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r3);
+  return 0;
+}
+```
+
+```c
+/* eacces3.c */
+// Round 2 probe for refused_from. A shared mapping W of a file opened O_RDWR
+// (mapped PROT_READ) placed just below [vvar], which the kernel mapped before
+// the first traced call and which may never be writable. One mprotect(RW) over
+// W and the first page of [vvar] is refused with EACCES at [vvar], after W was
+// made writable (W is private with the argument "private"). The program writes a ret into W, makes it r-x and runs it.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  int priv = argc > 1 && !strcmp(argv[1], "private");
+  unsigned long vvar = 0, lo, hi;
+  char line[512];
+  FILE *maps = fopen("/proc/self/maps", "r");
+  while (fgets(line, sizeof line, maps))
+    if (strstr(line, "[vvar]") && sscanf(line, "%lx-%lx", &lo, &hi) == 2) vvar = lo;
+  fclose(maps);
+  if (!vvar) return 2;
+  int a = open("/work/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096);
+  char *pw = mmap((void *)(vvar - 4096), 4096, PROT_READ, (priv ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED_NOREPLACE, a, 0);
+  if (pw == MAP_FAILED) return 3;
+  int r = mprotect(pw, 8192, PROT_READ | PROT_WRITE);
+  int e = errno;
+  pw[0] = (char)0xc3; // faults unless W became writable
+  fprintf(stderr, "mprotect=%d errno=%d wrote=%02x\n", r, e, (unsigned char)pw[0]);
+  int r3 = mprotect(pw, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pw)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r3);
+  return 0;
+}
+```
+
+## Round 3
+
+    cc -O1 -g0 eacces4.c -o eacces4
+    strace -ff -ttt -T -yy -e trace=memory,process -o eacces-private-btf/t ./eacces4
+
+`eacces-private-btf/` (`eacces4.c`, recorded on Linux 6.18; the kernel must map
+`/sys/kernel/btf/vmlinux`): a shared mapping of `a.bin` (opened O_RDWR, mapped
+PROT_READ) and right after it a private PROT_READ mapping of
+`/sys/kernel/btf/vmlinux`, which the kernel maps without the right to write.
+`mprotect` over both is refused with EACCES at the second mapping, after the
+first was made writable. The program writes a `ret` into the first mapping,
+makes it r-x and runs it.
+
+Written by hand (not recordings), one thread, no dates:
+
+- `eacces-anon-between/`: a shared mapping of `a.bin`, a private anonymous page,
+  a private mapping of `/dev/binder` (a driver that takes the right to write
+  away; not run here). `mprotect(RW)` over all three is refused; the anonymous
+  page is made r-x afterwards.
+- `eacces-exec/`: two shared mappings (`a.bin`, `b.bin`); `mprotect` over both
+  with PROT_READ|PROT_WRITE|PROT_EXEC is refused (a write with execute, so the
+  call is judged as a call that may have changed everything), then the first
+  page is made r-- and r-x.
+- `eacces-nopath/`: a shared mapping of `a.bin` and one of a descriptor strace
+  printed without a path; `mprotect(RW)` over both is refused, then the first
+  page is made r-x.
+
+```c
+// Round 3 probe for refused_from. A shared mapping W of a file opened O_RDWR
+// (mapped PROT_READ), and right after it a PRIVATE read-only mapping P of
+// /sys/kernel/btf/vmlinux, which the kernel maps without VM_MAYWRITE
+// (seen on Linux 6.18). One mprotect(RW) over W and P is
+// refused with EACCES at P, after W was made writable. The program writes a
+// ret into W, makes it r-x and runs it.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  int a = open("/work/a.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ftruncate(a, 4096);
+  int b = open("/sys/kernel/btf/vmlinux", O_RDONLY);
+  if (a < 0 || b < 0) return 2;
+  char *base = mmap(NULL, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  char *pw = mmap(base, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, a, 0);
+  char *pp = mmap(base + 4096, 4096, PROT_READ, MAP_PRIVATE | MAP_FIXED, b, 0);
+  if (pw == MAP_FAILED || pp == MAP_FAILED) { perror("mmap"); return 3; }
+  int r = mprotect(pw, 8192, PROT_READ | PROT_WRITE);
+  int e = errno;
+  if (r == 0) { fprintf(stderr, "mprotect was not refused\n"); return 4; }
+  pw[0] = (char)0xc3; // faults unless W became writable
+  fprintf(stderr, "mprotect=%d errno=%d wrote=%02x\n", r, e, (unsigned char)pw[0]);
+  int r3 = mprotect(pw, 4096, PROT_READ | PROT_EXEC);
+  ((void (*)(void))pw)();
+  fprintf(stderr, "ran written code, mprotect rx=%d\n", r3);
   return 0;
 }
 ```
