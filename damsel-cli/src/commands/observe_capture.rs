@@ -69,7 +69,7 @@ pub(crate) fn handle_capture(
             "name a program to run after `--`",
         ));
     }
-    let report = run_capture(request.program, request.out, &request.limits, json)
+    let report = run_capture(request.program, request.out, &request.limits, json, true)
         .map_err(map_capture_error)?;
     let whole = Whole {
         command: "observe capture",
@@ -101,6 +101,12 @@ pub(crate) fn handle_capture(
     // is the shell's (128 + the signal), after the report is written.
     if let Some(number) = report.interrupted_by_signal {
         std::process::exit(128 + number);
+    }
+    // gdb ended before the program did: the run is not complete.
+    if report.ended == Ended::GdbStopped
+        && report.notes.iter().any(|note| note.kind == "gdb_stopped")
+    {
+        std::process::exit(3);
     }
     Ok(())
 }

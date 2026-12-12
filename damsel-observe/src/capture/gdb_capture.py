@@ -8,6 +8,9 @@
 #   mprotect, pkey_mprotect  make pages executable
 #   mmap                     map memory that is writable and executable
 #   mremap                   move memory that is writable and executable
+#   shmat                    attaches a SysV segment: executable memory that
+#                            another attachment wrote, or a writable and
+#                            executable attachment (noted)
 #   personality              READ_IMPLIES_EXEC (noted, not captured)
 #   munmap                   only to forget that the memory was writable
 #
@@ -82,10 +85,25 @@ PROT_EXEC = 4
 MAP_SHARED = 1
 MAP_ANONYMOUS = 0x20
 MAP_FIXED = 0x10
+MREMAP_FIXED = 2
 MREMAP_DONTUNMAP = 4
+PROT_GROWSDOWN = 0x01000000
+SHM_RDONLY = 0o10000
+SHM_EXEC = 0o100000
+# arm64: the kernel clears the top byte of the address of mprotect, munmap
+# and the old address of mremap.
+TAG_MASK = (1 << 56) - 1
 READ_IMPLIES_EXEC = 0x0400000
 
-SYSCALLS = ["mprotect", "pkey_mprotect", "mmap", "mremap", "personality", "munmap"]
+SYSCALLS = [
+    "mprotect",
+    "pkey_mprotect",
+    "mmap",
+    "mremap",
+    "personality",
+    "munmap",
+    "shmat",
+]
 # System call numbers of the calls, by architecture. A program that calls
 # the 32-bit interface of an x86-64 kernel (`int 0x80`) or the x32
 # interface uses other numbers, and is not caught.
@@ -97,6 +115,7 @@ SYSCALL_NUMBERS = {
         329: "pkey_mprotect",
         135: "personality",
         11: "munmap",
+        30: "shmat",
     },
     "aarch64": {
         222: "mmap",
@@ -105,6 +124,7 @@ SYSCALL_NUMBERS = {
         288: "pkey_mprotect",
         92: "personality",
         215: "munmap",
+        196: "shmat",
     },
 }
 ARGUMENT_REGISTERS = {
@@ -129,6 +149,7 @@ state = {
 last_stop = {
     "catchpoint": False,
     "fork": False,
+    "exec": False,
     "exited": False,
     "code": None,
     "signal": None,
@@ -136,7 +157,11 @@ last_stop = {
 # Ranges of memory that were writable at some point, by process: sorted
 # (start, end) pairs, kept to MAX_EVER_RANGES.
 ever_writable = {}
+# SysV segments (by inode of the attachment) that were attached writable,
+# by process.
+shm_written = {}
 fork_points = set()
+exec_points = set()
 
 
 def emit(**event):
@@ -161,6 +186,9 @@ def on_stop(event):
     last_stop["catchpoint"] = isinstance(event, gdb.BreakpointEvent)
     last_stop["fork"] = last_stop["catchpoint"] and any(
         point.number in fork_points for point in event.breakpoints
+    )
+    last_stop["exec"] = last_stop["catchpoint"] and any(
+        point.number in exec_points for point in event.breakpoints
     )
 
 
@@ -223,6 +251,9 @@ gdb.execute(
 for _name in ("fork", "vfork"):
     gdb.execute("catch " + _name, to_string=True)
     fork_points.add(gdb.breakpoints()[-1].number)
+# A new program in the same process: what was writable before is gone.
+gdb.execute("catch exec", to_string=True)
+exec_points.add(gdb.breakpoints()[-1].number)
 
 
 def read_maps(pid):
@@ -560,6 +591,14 @@ def stop_kind(frame):
     return ("call" if entry else "return", name)
 
 
+def forget_process(pid):
+    """Nothing is known any more of the memory of `pid`."""
+    ever_writable.pop(pid, None)
+    shm_written.pop(pid, None)
+    for key in [key for key in state["pending"] if key[0] == pid]:
+        del state["pending"][key]
+
+
 def keep_pending(key, value):
     pending = state["pending"]
     pending.pop(key, None)
@@ -588,15 +627,90 @@ def follow_move(pid, pending, new_address):
     history at the new address, and gone from the old one (unless the
     old mapping stays, MREMAP_DONTUNMAP)."""
     low, high = pending["old"]
+    new_length = pending["new_size"] + -pending["new_size"] % PAGE
     if new_address == low:
+        # Shrunk in place: the tail is gone.
+        if not pending["alias"] and new_length < high - low:
+            forget_writable(pid, low + new_length, high - low - new_length)
         return
+    # What was at the new address (MREMAP_FIXED replaces it) is gone.
+    forget_writable(pid, new_address, new_length)
     for start, end in pending["pieces"]:
         offset = start - low
         length = min(end - start, pending["new_size"] - offset)
         if length > 0:
             remember_writable(pid, new_address + offset, length)
-    if not pending["flags"] & MREMAP_DONTUNMAP:
+    # An old size of 0 maps the same memory a second time: the old
+    # mapping stays.
+    if not pending["alias"] and not pending["flags"] & MREMAP_DONTUNMAP:
         forget_writable(pid, low, high - low)
+
+
+def segment_at(maps_text_pid, address):
+    """(start, end, perms, inode) of the mapping that holds `address`."""
+    try:
+        with open("/proc/%d/maps" % maps_text_pid, "rb") as handle:
+            data = handle.read(MAX_MAPS_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > MAX_MAPS_BYTES:
+        return None
+    for line in data.decode("utf-8", "replace").splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5:
+            continue
+        low, _, high = parts[0].partition("-")
+        try:
+            start, end = int(low, 16), int(high, 16)
+            inode = int(parts[4])
+        except ValueError:
+            continue
+        if start <= address < end:
+            return (start, end, parts[1], inode)
+    return None
+
+
+def finish_shmat(pending, result, inferior, thread):
+    """A SysV segment was attached at `result`. Writable: remembered, with
+    the segment. Executable: a segment that was attached writable is
+    memory the program wrote (saved now), and one that is writable and
+    executable at once is noted."""
+    address = result & 0xFFFFFFFFFFFFFFFF
+    found = segment_at(inferior.pid, address)
+    if found is None:
+        return None
+    start, end, perms, inode = found
+    written = shm_written.setdefault(inferior.pid, set())
+    if "w" in perms:
+        remember_writable(inferior.pid, start, end - start)
+        if len(written) < MAX_EVER_RANGES:
+            written.add(inode)
+    if "x" not in perms:
+        return None
+    if "w" in perms:
+        note(
+            "writable_and_executable_mapping",
+            syscall="shmat",
+            address=start,
+            size=end - start,
+            new_prot=prot_text(PROT_WRITE | PROT_EXEC | 1),
+            pid=inferior.pid,
+            tid=thread.ptid[1],
+            why="a segment attached writable and executable; the memory holds no code yet, nothing was saved",
+        )
+        return None
+    if inode not in written:
+        return None
+    maps = read_maps(inferior.pid)
+    hit, _ = capture(
+        "shmat",
+        "writable_to_executable",
+        [(start, end, "rw-p")],
+        PROT_EXEC | 1,
+        thread,
+        maps,
+    )
+    return hit
 
 
 def finish_call(key, pending, frame, inferior, thread):
@@ -604,6 +718,8 @@ def finish_call(key, pending, frame, inferior, thread):
     result = signed(register(frame, "rax" if arch == "i386:x86-64" else "x0"))
     failed = -4096 < result < 0
     syscall = pending["syscall"]
+    if syscall == "shmat":
+        return None if failed else finish_shmat(pending, result, inferior, thread)
     if syscall == "munmap":
         if not failed:
             forget_writable(inferior.pid, *pending["forget"])
@@ -691,6 +807,11 @@ def handle():
             return
         return finish_call(key, pending, frame, inferior, thread)
     args = [register(frame, name) for name in ARGUMENT_REGISTERS[arch]]
+    if arch == "aarch64" and syscall in ("mprotect", "pkey_mprotect", "munmap", "mremap"):
+        args[0] &= TAG_MASK
+    if syscall == "shmat":
+        keep_pending(key, {"syscall": "shmat"})
+        return
     if syscall == "personality":
         if args[0] & 0xFFFFFFFF != 0xFFFFFFFF and args[0] & READ_IMPLIES_EXEC:
             note(
@@ -736,11 +857,23 @@ def handle():
     # what makes a flip in two steps (RW, R, RX) of the heap, .data, the
     # stack or moved memory seen, with no call that made it writable.
     pieces = []
-    if args[1] and not args[0] % PAGE:
-        for run in pages_of(maps, args[0], args[1], "w"):
+    # An old size of 0 for mremap maps the same memory again, of the new size.
+    alias = syscall == "mremap" and args[1] == 0
+    length = args[2] if alias else args[1]
+    if length and not args[0] % PAGE:
+        # PROT_GROWSDOWN: the kernel changes from the start of the mapping
+        # that holds the address, not from the address.
+        if syscall != "mremap" and args[2] & PROT_GROWSDOWN:
+            for start, end, _, _, _ in maps:
+                if start <= args[0] < end:
+                    args[1] += args[0] - start
+                    args[0] = start
+                    length = args[1]
+                    break
+        for run in pages_of(maps, args[0], length, "w"):
             remember_writable(inferior.pid, run[0], run[1] - run[0])
         if syscall == "mremap":
-            low, high = span(args[0], args[1])
+            low, high = span(args[0], length)
             pieces = was_writable(inferior.pid, low, high)
     found = classify(syscall, args, maps, inferior.pid)
     hit = None
@@ -759,7 +892,7 @@ def handle():
         and not args[0] % PAGE
     ):
         remember = (args[0], args[1])
-    if made or remember or pieces:
+    if made or remember or syscall == "mremap":
         entry = {
             "syscall": syscall,
             "captures": made,
@@ -768,7 +901,8 @@ def handle():
         }
         if syscall == "mremap":
             entry["pieces"] = pieces
-            entry["old"] = span(args[0], args[1])
+            entry["alias"] = alias
+            entry["old"] = span(args[0], length)
             entry["new_size"] = args[2]
             entry["flags"] = args[3]
         keep_pending(key, entry)
@@ -806,12 +940,14 @@ def processes_below(root):
         if len(fields) > 19 and fields[1].isdigit() and fields[0] not in ("Z", "X"):
             children.setdefault(int(fields[1]), []).append((int(name), fields[19]))
     found = []
+    seen = set()
     queue = [root]
     while queue:
         for entry in children.get(queue.pop(), []):
             if len(found) >= MAX_PENDING:
                 cut = True
-            elif entry not in found:
+            elif entry not in seen:
+                seen.add(entry)
                 found.append(entry)
                 queue.append(entry[0])
     return found, cut
@@ -846,16 +982,18 @@ def on_gdb_exiting(event):
     killed, and the look is repeated until nothing is left."""
     me = os.getpid()
     known = []
+    known_set = set()
     cut = False
     for _ in range(MAX_ROUNDS):
         found, bounded = processes_below(me)
         cut = cut or bounded
-        fresh = [entry for entry in found if entry not in known]
+        fresh = [entry for entry in found if entry not in known_set]
         if not fresh:
             break
         for entry in fresh:
             signal_process(entry, signals.SIGSTOP)
             known.append(entry)
+            known_set.add(entry)
     else:
         cut = True
     for _ in range(MAX_ROUNDS):
@@ -866,9 +1004,10 @@ def on_gdb_exiting(event):
         if not found:
             break
         for entry in found:
-            if entry not in known:
+            if entry not in known_set:
                 signal_process(entry, signals.SIGSTOP)
                 known.append(entry)
+                known_set.add(entry)
         time.sleep(0.01)
     if cut:
         try:
@@ -905,7 +1044,10 @@ def step():
     if last_stop["exited"] or inferior.pid == 0:
         gdb.set_convenience_variable("damsel_go", 0)
         return
-    if last_stop["fork"]:
+    if last_stop["exec"]:
+        # The same process runs another program: its memory is new.
+        forget_process(inferior.pid)
+    elif last_stop["fork"]:
         state["forks"] += 1
         if state["forks"] == 1:
             note(
@@ -928,6 +1070,7 @@ def step():
         state["unrecognised"] += 1
     last_stop["catchpoint"] = False
     last_stop["fork"] = False
+    last_stop["exec"] = False
     gdb.set_convenience_variable("damsel_go", 1)
 
 

@@ -28,7 +28,14 @@ GitHub prerelease conventions:
   `damsel` is stopped or killed. A run that SIGINT, SIGTERM or SIGHUP
   ended exits with 130, 143 or 129 after its report, and a program that
   a signal ended says which. A forked child is not followed (noted). Needs gdb with Python on Linux, tested
-  with gdb 15.1 on x86-64 and arm64.
+  with gdb 15.1 on x86-64 and arm64. `damsel` is a child subreaper for
+  the run: a process of the program that kills gdb no longer outlives
+  `damsel`, and a run in which gdb ended before the program did is
+  reported as `gdb_stopped` with a note and exit status 3. `PROT_GROWSDOWN`
+  is judged from the start of the mapping (the stack); `mremap` with an old
+  size of 0 and `shmat` are followed; history is dropped when `mremap`
+  shrinks in place or replaces with `MREMAP_FIXED`, and at `execve`; tagged
+  addresses on arm64 are untagged; the process walk has a limit of 10 s.
 - Decompiler: a direct call to an imported function that never returns
   (`abort`, `exit`, `_exit`, `_Exit`, `quick_exit`, `__stack_chk_fail`,
   `__chk_fail`, `__fortify_fail`, `__longjmp_chk`, `__assert_rtn`,

@@ -831,20 +831,28 @@ fn prepare_dir(out: &Path) -> Result<(PathBuf, PathBuf), CaptureError> {
 /// The run ends when the program does, or at `limits.timeout_seconds`,
 /// when gdb is asked to end (it kills the program) and, if it does not,
 /// is killed together with the program.
+///
+/// With `own_children`, this process is a child subreaper for the time of
+/// the run, so that what the program leaves when something kills gdb (a
+/// process of the program can) is handed to this process and not to init,
+/// and every child of this process that did not exist before the run is
+/// ended when gdb has ended. Set it only when nothing else in this process
+/// starts processes during the run: it ends them too.
 pub fn run_capture(
     program: &[OsString],
     out: &Path,
     limits: &CaptureLimits,
     stdout_to_stderr: bool,
+    own_children: bool,
 ) -> Result<CaptureReport, CaptureError> {
     #[cfg(not(all(unix, target_os = "linux")))]
     {
-        let _ = (program, out, limits, stdout_to_stderr);
+        let _ = (program, out, limits, stdout_to_stderr, own_children);
         Err(CaptureError::UnsupportedPlatform)
     }
     #[cfg(all(unix, target_os = "linux"))]
     {
-        linux_run::run(program, out, limits, stdout_to_stderr)
+        linux_run::run(program, out, limits, stdout_to_stderr, own_children)
     }
 }
 
@@ -971,6 +979,7 @@ fn finish(
             ..CaptureNote::default()
         });
     }
+    let log_cut = log.cut;
     let (ended, exit_status, exit_signal, stops) = match log.end {
         _ if forced.is_some() => (forced.unwrap_or(Ended::Timeout), None, None, timeout_stops),
         Some((reason, true, exit_code, exit_signal, stops)) => (
@@ -985,6 +994,15 @@ fn finish(
         ),
         _ => (Ended::GdbStopped, None, None, 0),
     };
+    if ended == Ended::GdbStopped && !log_cut {
+        notes.push(CaptureNote {
+            kind: "gdb_stopped".to_string(),
+            why: Some(
+                "gdb ended before the program did (something killed it, the program or a process of it): the run is not complete, and the program's own processes were ended by damsel afterwards".to_string(),
+            ),
+            ..CaptureNote::default()
+        });
+    }
     Ok(CaptureReport {
         script_version,
         gdb_version,
@@ -1013,6 +1031,37 @@ mod linux_run {
         // memory effects.
         unsafe {
             libc::kill(pid as i32, signal);
+        }
+    }
+
+    /// This process as a child subreaper for the time of a run; the
+    /// setting it had comes back when this is dropped.
+    struct Subreaper {
+        was: libc::c_int,
+    }
+
+    impl Subreaper {
+        fn set() -> Self {
+            let mut was: libc::c_int = 0;
+            // SAFETY: `PR_GET_CHILD_SUBREAPER` writes an int through the
+            // pointer; `PR_SET_CHILD_SUBREAPER` takes a number.
+            unsafe {
+                libc::prctl(
+                    libc::PR_GET_CHILD_SUBREAPER,
+                    &mut was as *mut libc::c_int as libc::c_ulong,
+                );
+                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong);
+            }
+            Self { was }
+        }
+    }
+
+    impl Drop for Subreaper {
+        fn drop(&mut self) {
+            // SAFETY: restores the setting that was read.
+            unsafe {
+                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, self.was as libc::c_ulong);
+            }
         }
     }
 
@@ -1099,6 +1148,10 @@ mod linux_run {
     pub(super) const MAX_PROCESSES: usize = 4096;
     /// Most rounds of looking for processes that were made meanwhile.
     const MAX_ROUNDS: usize = 50;
+    /// Most seconds the walk over processes may take in all (after the 3 s
+    /// that gdb is given to end), whatever the rounds and the bounds of one
+    /// look add up to.
+    pub(super) const WALK_SECONDS: u64 = 10;
 
     /// The parents of the processes that have not ended, as
     /// `parent -> [(pid, start time)]`, from one look at `/proc`, and
@@ -1137,13 +1190,14 @@ mod linux_run {
         roots: &[u32],
     ) -> (Vec<(u32, u64)>, bool) {
         let mut found: Vec<(u32, u64)> = Vec::new();
+        let mut seen = std::collections::HashSet::<(u32, u64)>::new();
         let mut queue = roots.to_vec();
         let mut cut = false;
         while let Some(parent) = queue.pop() {
             for entry in family.get(&parent).into_iter().flatten() {
                 if found.len() >= MAX_PROCESSES {
                     cut = true;
-                } else if !found.contains(entry) {
+                } else if seen.insert(*entry) {
                     found.push(*entry);
                     queue.push(entry.0);
                 }
@@ -1164,8 +1218,12 @@ mod linux_run {
     /// again and again until a look finds none that is new: a process
     /// that is stopped cannot fork, so what it forked before is found by
     /// the next look. The processes are added to `known`.
-    fn stop_family(gdb: Option<u32>, known: &mut Vec<(u32, u64)>, cut: &mut bool) {
+    fn stop_family(gdb: Option<u32>, known: &mut Vec<(u32, u64)>, cut: &mut bool, until: Instant) {
         for _ in 0..MAX_ROUNDS {
+            if Instant::now() >= until {
+                *cut = true;
+                return;
+            }
             let (family, cut_look) = family();
             let mut roots: Vec<u32> = gdb.into_iter().collect();
             roots.extend(
@@ -1176,9 +1234,10 @@ mod linux_run {
             );
             let (found, cut_walk) = below(&family, &roots);
             *cut |= cut_look || cut_walk;
+            let have: std::collections::HashSet<(u32, u64)> = known.iter().copied().collect();
             let fresh: Vec<(u32, u64)> = found
                 .into_iter()
-                .filter(|entry| !known.contains(entry))
+                .filter(|entry| !have.contains(entry))
                 .collect();
             if fresh.is_empty() {
                 return;
@@ -1193,6 +1252,15 @@ mod linux_run {
             }
         }
         *cut = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_family_for_test(
+        known: &mut Vec<(u32, u64)>,
+        cut: &mut bool,
+        until: Instant,
+    ) {
+        stop_family(None, known, cut, until);
     }
 
     /// Whether this gdb can run Python scripts.
@@ -1217,6 +1285,7 @@ mod linux_run {
         out: &Path,
         limits: &CaptureLimits,
         stdout_to_stderr: bool,
+        own_children: bool,
     ) -> Result<CaptureReport, CaptureError> {
         limits.check()?;
         check_program(program)?;
@@ -1285,9 +1354,21 @@ mod linux_run {
             }
         }
         let handlers = Handlers::install();
+        let me = std::process::id();
+        // The children this process has before the run are not touched.
+        let mut before: Vec<(u32, u64)> = if own_children {
+            family().0.remove(&me).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let _subreaper = own_children.then(Subreaper::set);
         let mut child = command
             .spawn()
             .map_err(|error| CaptureError::ToolUnusable(error.to_string()))?;
+        if let Some((_, start)) = stat_of(child.id()) {
+            before.push((child.id(), start));
+        }
+        let owned = own_children.then_some((me, before.as_slice()));
         let deadline = Instant::now() + Duration::from_secs(limits.timeout_seconds);
         let events = out.join(EVENTS_FILE);
         let mut forced = None;
@@ -1307,13 +1388,21 @@ mod linux_run {
                     break None;
                 }
                 Err(error) => {
-                    end_run(&mut child, &events, &mut run_notes);
+                    end_run(&mut child, &events, &mut run_notes, owned);
                     return Err(CaptureError::ToolUnusable(error.to_string()));
                 }
             }
         };
         if forced.is_some() {
-            end_run(&mut child, &events, &mut run_notes);
+            end_run(&mut child, &events, &mut run_notes, owned);
+        } else if owned.is_some() {
+            // gdb ended by itself, or something killed it: what it left is
+            // below this process now.
+            let mut known = Vec::new();
+            let mut cut = false;
+            let until = Instant::now() + Duration::from_secs(WALK_SECONDS);
+            kill_family(owned, &mut known, &mut cut, until);
+            note_bound(cut, &mut run_notes);
         }
         let interrupted_by = match (forced, INTERRUPTED.load(Ordering::Relaxed)) {
             (Some(Ended::Interrupted), number) if number != 0 => Some(number),
@@ -1342,11 +1431,17 @@ mod linux_run {
     /// it is killed. Then everything that was found is killed, and the
     /// look is repeated until none is left. A process whose parent
     /// exited is below gdb, which is its subreaper.
-    fn end_run(child: &mut std::process::Child, events: &Path, notes: &mut Vec<CaptureNote>) {
+    fn end_run(
+        child: &mut std::process::Child,
+        events: &Path,
+        notes: &mut Vec<CaptureNote>,
+        owned: Option<(u32, &[(u32, u64)])>,
+    ) {
         let gdb = child.id();
         let mut known = Vec::new();
         let mut cut = false;
-        stop_family(Some(gdb), &mut known, &mut cut);
+        let walk_until = Instant::now() + Duration::from_secs(3 + WALK_SECONDS);
+        stop_family(Some(gdb), &mut known, &mut cut, walk_until);
         signal(gdb, libc::SIGTERM);
         let until = Instant::now() + Duration::from_secs(3);
         let mut ended = false;
@@ -1372,28 +1467,99 @@ mod linux_run {
         // gdb ends what it follows when it quits; this is for what it
         // did not reach. The pid of gdb is not looked at once it is
         // reaped: the number can be used again.
-        for _ in 0..MAX_ROUNDS {
-            stop_family(None, &mut known, &mut cut);
-            for (pid, start) in &known {
-                if running_since(*pid, *start) {
-                    signal(*pid, libc::SIGKILL);
-                }
-            }
-            if !known.iter().any(|(pid, start)| running_since(*pid, *start)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        kill_family(owned, &mut known, &mut cut, walk_until);
+        note_bound(cut, notes);
+    }
+
+    /// The note for a walk that a bound cut.
+    fn note_bound(cut: bool, notes: &mut Vec<CaptureNote>) {
         if cut {
             notes.push(CaptureNote {
                 kind: "process_walk_bounded".to_string(),
                 why: Some(format!(
-                    "more than {MAX_PROCESSES} processes below gdb, or a look at /proc that took more than {MAX_ROUNDS} rounds or {} entries: a process may have been left running",
+                    "more than {MAX_PROCESSES} processes below gdb, or a look at /proc that took more than {MAX_ROUNDS} rounds, {} entries or {WALK_SECONDS} s: a process may have been left running",
                     10 * MAX_PROCESSES
                 )),
                 ..CaptureNote::default()
             });
         }
+    }
+
+    /// Children of this process that it did not have before the run (what
+    /// gdb left when it ended, handed to this process as the subreaper),
+    /// stopped and added to `known`. Returns how many were new.
+    fn adopt(me: u32, before: &[(u32, u64)], known: &mut Vec<(u32, u64)>, cut: &mut bool) -> usize {
+        let (family, cut_look) = family();
+        *cut |= cut_look;
+        let have: std::collections::HashSet<(u32, u64)> = known.iter().copied().collect();
+        let mut fresh = 0;
+        for entry in family.get(&me).into_iter().flatten() {
+            if before.contains(entry) || have.contains(entry) {
+                continue;
+            }
+            signal(entry.0, libc::SIGSTOP);
+            if known.len() < MAX_PROCESSES {
+                known.push(*entry);
+                fresh += 1;
+            } else {
+                *cut = true;
+            }
+        }
+        fresh
+    }
+
+    /// Wait for a process of `known` that has ended and is a child of this
+    /// process (a subreaper must), so that it is not left as a zombie.
+    fn reap(me: u32, known: &[(u32, u64)]) {
+        for (pid, start) in known {
+            if stat_full(*pid) == Some((b'Z', me, *start)) {
+                // SAFETY: `waitpid` on the pid of a zombie child with
+                // WNOHANG; the status is not wanted.
+                unsafe {
+                    libc::waitpid(*pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
+        }
+    }
+
+    /// Stop, kill and look again until nothing that was found is running:
+    /// every process below `known`, and with `owned` (this process and the
+    /// children it had before) every child of this process that is new.
+    /// Looks until two rounds in a row find nothing, because a killed
+    /// process hands its own children over after it ends.
+    fn kill_family(
+        owned: Option<(u32, &[(u32, u64)])>,
+        known: &mut Vec<(u32, u64)>,
+        cut: &mut bool,
+        until: Instant,
+    ) {
+        let mut quiet = 0;
+        for _ in 0..MAX_ROUNDS {
+            if Instant::now() >= until {
+                *cut = true;
+                return;
+            }
+            let fresh = owned.map_or(0, |(me, before)| adopt(me, before, known, cut));
+            stop_family(None, known, cut, until);
+            for (pid, start) in known.iter() {
+                if running_since(*pid, *start) {
+                    signal(*pid, libc::SIGKILL);
+                }
+            }
+            if let Some((me, _)) = owned {
+                reap(me, known);
+            }
+            if fresh == 0 && !known.iter().any(|(pid, start)| running_since(*pid, *start)) {
+                quiet += 1;
+                if quiet >= if owned.is_some() { 2 } else { 1 } {
+                    return;
+                }
+            } else {
+                quiet = 0;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *cut = true;
     }
 }
 
@@ -1558,6 +1724,18 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(found.iter().any(|(pid, _)| *pid == child.id()), "{found:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_walk_over_processes_has_a_total_time_cap() {
+        use super::linux_run::stop_family_for_test;
+        // A deadline that has passed cuts the walk at once and says so.
+        let mut known = Vec::new();
+        let mut cut = false;
+        stop_family_for_test(&mut known, &mut cut, std::time::Instant::now());
+        assert!(cut);
+        assert!(known.is_empty());
     }
 
     #[test]
