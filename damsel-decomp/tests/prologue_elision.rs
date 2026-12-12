@@ -725,9 +725,9 @@ fn n3_arm64_branch_on_the_frame_pointer_keeps_the_frame_pointer_setup() {
     not_folded(&rendered, &[0x1004]);
     let lines = body(&rendered.pseudocode);
     assert!(lines.contains(&"fp = sp;"), "{lines:#?}");
-    // The other boilerplate still folds; the labels name block addresses,
-    // so the per-line coverage check does not apply to this shape.
+    // The other boilerplate still folds.
     assert_eq!(elided_addresses(&rendered.pseudocode), [0x1000, 0x1010, 0x1018]);
+    assert_coverage(&rendered);
 }
 
 // ---------------------------------------------------------------------------
@@ -781,4 +781,229 @@ fn a_noreturn_call_path_has_no_epilogue_and_the_return_exit_still_folds() {
         fold_line(&rendered.pseudocode).is_some_and(|line| line.ends_with("(5 instructions)")),
         "{lines:#?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Delta 2 review (F1 to F5)
+// ---------------------------------------------------------------------------
+
+/// The push of the callee-saved register at `save` and its pop at `pop`
+/// (instruction indexes) both stay visible.
+fn assert_save_stays(rendered: &Rendered, save: usize, pop: usize) {
+    not_folded(
+        rendered,
+        &[rendered.addresses[save], rendered.addresses[pop]],
+    );
+    assert_coverage(rendered);
+}
+
+#[test]
+fn f1_x86_cmp_through_a_mov_copy_of_sp_does_not_read_a_folded_slot() {
+    // push rbx; sub rsp, 32; mov rax, rsp; cmp qword ptr [rax+32], 0;
+    // add rsp, 32; pop rbx; ret   ([rax+32] is the saved rbx)
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0x48, 0x89, 0xe0, // mov rax, rsp
+        0x48, 0x83, 0x78, 0x20, 0x00, // cmp qword ptr [rax+32], 0
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 0, 5);
+}
+
+#[test]
+fn f1_x86_cmp_through_a_lea_copy_of_sp_does_not_read_a_folded_slot() {
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0x48, 0x8d, 0x04, 0x24, // lea rax, [rsp]
+        0x48, 0x83, 0x78, 0x20, 0x00, // cmp qword ptr [rax+32], 0
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 0, 5);
+}
+
+#[test]
+fn f1_x86_add_through_a_copy_of_sp_does_not_read_a_folded_slot() {
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0x48, 0x89, 0xe0, // mov rax, rsp
+        0x48, 0x03, 0x48, 0x20, // add rcx, [rax+32]
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 0, 5);
+}
+
+#[test]
+fn f1_x86_call_through_a_copy_of_sp_does_not_read_a_folded_slot() {
+    let rendered = x86(&[
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0x48, 0x89, 0xe0, // mov rax, rsp
+        0xff, 0x50, 0x20, // call qword ptr [rax+32]
+        0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 0, 5);
+}
+
+#[test]
+fn f2_x86_lea_of_sp_into_the_frame_pointer_does_not_read_a_folded_slot() {
+    // push rbp; push rbx; sub rsp, 24; lea rbp, [rsp]; mov rax, [rbp+24];
+    // add rsp, 24; pop rbx; pop rbp; ret   ([rbp+24] is the saved rbx)
+    let rendered = x86(&[
+        0x55, // push rbp
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x18, // sub rsp, 24
+        0x48, 0x8d, 0x2c, 0x24, // lea rbp, [rsp]
+        0x48, 0x8b, 0x45, 0x18, // mov rax, [rbp+24]
+        0x48, 0x83, 0xc4, 0x18, // add rsp, 24
+        0x5b, // pop rbx
+        0x5d, // pop rbp
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 1, 6);
+}
+
+#[test]
+fn f2_x86_lea_of_sp_into_the_frame_pointer_then_cmp_does_not_read_a_folded_slot() {
+    let rendered = x86(&[
+        0x55, // push rbp
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x18, // sub rsp, 24
+        0x48, 0x8d, 0x2c, 0x24, // lea rbp, [rsp]
+        0x48, 0x83, 0x7d, 0x18, 0x00, // cmp qword ptr [rbp+24], 0
+        0x48, 0x83, 0xc4, 0x18, // add rsp, 24
+        0x5b, // pop rbx
+        0x5d, // pop rbp
+        0xc3, // ret
+    ]);
+    assert_save_stays(&rendered, 1, 6);
+}
+
+#[test]
+fn f2_arm64_frame_pointer_copied_from_a_copy_of_sp_does_not_read_a_folded_slot() {
+    // sub sp, sp, #48; stp x29, x30, [sp, #32]; mov x9, sp; mov x29, x9;
+    // ldr x0, [x29, #40]; ldp x29, x30, [sp, #32]; add sp, sp, #48; ret
+    // ([x29, #40] is the saved lr)
+    let rendered = arm64(&[
+        [0xff, 0xc3, 0x00, 0xd1], // sub sp, sp, #48
+        [0xfd, 0x7b, 0x02, 0xa9], // stp x29, x30, [sp, #32]
+        [0xe9, 0x03, 0x00, 0x91], // mov x9, sp
+        [0xfd, 0x03, 0x09, 0xaa], // mov x29, x9
+        [0xa0, 0x17, 0x40, 0xf9], // ldr x0, [x29, #40]
+        [0xfd, 0x7b, 0x42, 0xa9], // ldp x29, x30, [sp, #32]
+        [0xff, 0xc3, 0x00, 0x91], // add sp, sp, #48
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1004, 0x1014]);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn f3_x86_opaque_text_naming_the_frame_pointer_before_its_setup_keeps_the_setup() {
+    // push rbp; cmp qword ptr [rbp+16], 0; mov rbp, rsp; mov eax, edi;
+    // pop rbp; ret   (the cmp reads the caller's rbp)
+    let rendered = x86(&[
+        0x55, // push rbp           0x1000
+        0x48, 0x83, 0x7d, 0x10, 0x00, // cmp qword ptr [rbp+16], 0   0x1001
+        0x48, 0x89, 0xe5, // mov rbp, rsp       0x1006
+        0x89, 0xf8, // mov eax, edi
+        0x5d, // pop rbp
+        0xc3, // ret
+    ]);
+    not_folded(&rendered, &[0x1006]);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn f3_arm64_shifted_frame_pointer_before_its_setup_keeps_the_setup() {
+    // stp x29, x30, [sp, #-16]!; add x0, x1, x29, lsl #1; mov x29, sp;
+    // mov x2, x3; ldp x29, x30, [sp], #16; ret
+    let rendered = arm64(&[
+        [0xfd, 0x7b, 0xbf, 0xa9], // stp x29, x30, [sp, #-16]!
+        [0x20, 0x04, 0x1d, 0x8b], // add x0, x1, x29, lsl #1
+        [0xfd, 0x03, 0x00, 0x91], // mov x29, sp
+        [0xe2, 0x03, 0x03, 0xaa], // mov x2, x3
+        [0xfd, 0x7b, 0xc1, 0xa8], // ldp x29, x30, [sp], #16
+        RET,
+    ]);
+    not_folded(&rendered, &[0x1008]);
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn f4_a_label_does_not_name_the_folded_instruction_that_starts_its_block() {
+    // The N3 shape: the second block starts with the folded `ldp`.
+    let rendered = arm64(&[
+        [0xfd, 0x7b, 0xbf, 0xa9], // stp x29, x30, [sp, #-16]!
+        [0xfd, 0x03, 0x00, 0x91], // mov x29, sp
+        [0x80, 0x00, 0x00, 0xb4], // cbz x0, .+16 (0x1018)
+        [0xe0, 0x03, 0x01, 0xaa], // mov x0, x1
+        [0xfd, 0x7b, 0xc1, 0xa8], // ldp x29, x30, [sp], #16
+        RET,
+        [0xfd, 0x7b, 0xc1, 0xa8], // ldp x29, x30, [sp], #16
+        RET,
+    ]);
+    let folded = elided_addresses(&rendered.pseudocode);
+    assert!(folded.contains(&0x1018), "{:#?}", rendered.pseudocode);
+    let labels: Vec<_> = rendered
+        .pseudocode
+        .lines
+        .iter()
+        .filter(|line| line.kind == "label")
+        .collect();
+    assert!(!labels.is_empty(), "{:#?}", rendered.pseudocode);
+    for label in labels {
+        assert!(
+            label.source_addresses.iter().all(|a| !folded.contains(a)),
+            "{label:#?}"
+        );
+    }
+    assert_coverage(&rendered);
+}
+
+#[test]
+fn f5_an_objc_selector_named_like_the_frame_pointer_does_not_block_the_fold() {
+    let words: [[u8; 4]; 5] = [
+        [0xfd, 0x7b, 0xbf, 0xa9], // 1000: stp x29, x30, [sp, #-16]!
+        [0xfd, 0x03, 0x00, 0x91], // 1004: mov x29, sp
+        [0x04, 0x00, 0x00, 0x94], // 1008: bl .+16 (objc_msgSend stub)
+        [0xfd, 0x7b, 0xc1, 0xa8], // 100c: ldp x29, x30, [sp], #16
+        RET,                      // 1010: ret
+    ];
+    let mut instructions = damsel_core::decode_aarch64(&words.concat(), 0x1000, None).unwrap();
+    instructions[2]
+        .references
+        .push(damsel_core::Reference::Stub {
+            stub_address: 0x1030,
+            section: Some("__stubs".to_string()),
+            pointer_section: None,
+            pointer_address: None,
+            helper_address: None,
+            binding_ordinal: None,
+            stub_kind: damsel_core::StubKind::Lazy,
+            dylib: None,
+            name: Some("_objc_msgSend$initWithX:fp:".to_string()),
+            source: damsel_core::ImportBindingSource::Stub,
+        });
+    let rendered = Rendered {
+        addresses: instructions.iter().map(|i| i.address).collect(),
+        pseudocode: render_pseudocode(&lift_arm64(&instructions), Some("f")),
+    };
+    assert_eq!(
+        elided_addresses(&rendered.pseudocode),
+        [0x1000, 0x1004, 0x100c],
+        "{:#?}",
+        rendered.pseudocode
+    );
+    assert_coverage(&rendered);
 }
