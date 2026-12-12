@@ -185,12 +185,14 @@ fn macho_exports_are_the_defined_external_symbols_sorted_by_name() {
 }
 
 #[test]
-fn macho_exports_leave_out_private_externs_and_say_data_from_code() {
+fn macho_exports_of_a_linked_image_leave_out_private_externs_and_say_data_from_code() {
     let server = UiServer::spawn();
     let image = server.open("export-kinds");
     let answer = server.exports_ok(&image, "");
 
-    // `_main` and `__mh_execute_header` are private externals here.
+    // `_main` and `__mh_execute_header` are private externals here. (A
+    // private extern, N_PEXT, is not told from an external by the model, so
+    // the route does not claim it for object files.)
     assert_eq!(
         names(&answer),
         [

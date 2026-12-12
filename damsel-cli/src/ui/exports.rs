@@ -3,9 +3,8 @@
 //! paged and filtered by the server, which answers one request at a time.
 //!
 //! Exported means defined, with external (Mach-O) or global/weak (ELF)
-//! binding. A Mach-O says so in `Symbol::global`. `damsel_elf::ElfSymbol`
-//! keeps no binding, type or visibility, so the ELF rule is applied to the
-//! file's own symbol tables (see `elf_exported`).
+//! binding. A Mach-O says so in `Symbol::global`; an ELF symbol says it in
+//! the binding, visibility and type the loader keeps (see `elf_exported`).
 
 use super::image::ServedImage;
 use super::imports::{DEFAULT_LIMIT, MAX_LIMIT, paging_value};
@@ -13,6 +12,7 @@ use super::{ApiError, AppState, lookup_image};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use damsel_core::SymbolKind;
+use damsel_elf::{ElfBinding, ElfSymbol, ElfSymbolType, ElfVisibility};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -41,125 +41,30 @@ fn kind_of(executable: bool) -> &'static str {
     if executable { "code" } else { "data" }
 }
 
-fn read_u16(bytes: &[u8], at: usize, big: bool) -> Option<u16> {
-    let raw: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
-    Some(if big {
-        u16::from_be_bytes(raw)
-    } else {
-        u16::from_le_bytes(raw)
-    })
-}
-
-fn read_u32(bytes: &[u8], at: usize, big: bool) -> Option<u32> {
-    let raw: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-    Some(if big {
-        u32::from_be_bytes(raw)
-    } else {
-        u32::from_le_bytes(raw)
-    })
-}
-
-fn read_u64(bytes: &[u8], at: usize, big: bool) -> Option<u64> {
-    let raw: [u8; 8] = bytes.get(at..at.checked_add(8)?)?.try_into().ok()?;
-    Some(if big {
-        u64::from_be_bytes(raw)
-    } else {
-        u64::from_le_bytes(raw)
-    })
-}
-
-/// The `(name, from .dynsym)` of the symbols of an ELF64 file that it
-/// exports: defined (`st_shndx` is not `SHN_UNDEF`), of binding GLOBAL, WEAK
-/// or GNU_UNIQUE (`st_info >> 4` is 1, 2 or 10), of a type other than
-/// SECTION and FILE, and not hidden or internal (`st_other & 3` is 0 or 3).
-/// Every read is checked: a table that does not fit the file ends the walk
-/// of that table, and a file that is no ELF64 exports nothing.
+/// Whether an ELF symbol is an export: defined, of binding GLOBAL, WEAK or
+/// GNU_UNIQUE, visible outside (default or protected visibility), and of a
+/// type other than SECTION and FILE.
 ///
-/// `damsel_elf::ElfSymbol` carries neither binding nor visibility, so the
-/// answer comes from the symbol tables of `bytes` themselves; the rows are
-/// then taken from the loaded symbols, whose addresses are laid out.
-fn elf_exported(bytes: &[u8]) -> HashSet<(String, bool)> {
-    const SHT_SYMTAB: u32 = 2;
-    const SHT_DYNSYM: u32 = 11;
-    let mut found = HashSet::new();
-    if bytes.get(..4) != Some(b"\x7fELF") || bytes.get(4) != Some(&2) {
-        return found;
-    }
-    let big = bytes.get(5) == Some(&2);
-    let header = |index: usize| -> Option<usize> {
-        let table = usize::try_from(read_u64(bytes, 0x28, big)?).ok()?;
-        let size = usize::from(read_u16(bytes, 0x3a, big)?);
-        if size < 64 {
-            return None;
-        }
-        table.checked_add(index.checked_mul(size)?)
-    };
-    let count = read_u16(bytes, 0x3c, big).map_or(0, usize::from);
-    for index in 0..count {
-        let Some(at) = header(index) else { break };
-        let (Some(kind), Some(offset), Some(size), Some(link)) = (
-            read_u32(bytes, at + 4, big),
-            read_u64(bytes, at + 24, big),
-            read_u64(bytes, at + 32, big),
-            read_u32(bytes, at + 40, big),
-        ) else {
-            break;
-        };
-        if kind != SHT_SYMTAB && kind != SHT_DYNSYM {
-            continue;
-        }
-        let Some(strings_at) = header(link as usize) else {
-            continue;
-        };
-        let (Some(strings_offset), Some(strings_size)) = (
-            read_u64(bytes, strings_at + 24, big),
-            read_u64(bytes, strings_at + 32, big),
-        ) else {
-            continue;
-        };
-        let strings = usize::try_from(strings_offset)
-            .ok()
-            .zip(usize::try_from(strings_size).ok())
-            .and_then(|(start, len)| bytes.get(start..start.checked_add(len)?))
-            .unwrap_or_default();
-        let (Ok(start), Ok(len)) = (usize::try_from(offset), usize::try_from(size)) else {
-            continue;
-        };
-        let Some(table) = bytes.get(start..start.saturating_add(len).min(bytes.len())) else {
-            continue;
-        };
-        for entry in table.chunks_exact(24) {
-            let info = entry[4];
-            let (bind, symbol_type) = (info >> 4, info & 0xf);
-            let visibility = entry[5] & 3;
-            let section = read_u16(entry, 6, big).unwrap_or(0);
-            if section == 0
-                || !matches!(bind, 1 | 2 | 10)
-                || matches!(symbol_type, 3 | 4)
-                || matches!(visibility, 1 | 2)
-            {
-                continue;
-            }
-            let Some(name_at) = read_u32(entry, 0, big).and_then(|at| usize::try_from(at).ok())
-            else {
-                continue;
-            };
-            let Some(tail) = strings.get(name_at..) else {
-                continue;
-            };
-            let name = &tail[..tail
-                .iter()
-                .position(|&byte| byte == 0)
-                .unwrap_or(tail.len())];
-            if !name.is_empty() {
-                found.insert((
-                    String::from_utf8_lossy(name).into_owned(),
-                    kind == SHT_DYNSYM,
-                ));
-            }
-        }
-    }
-    found
+/// The symbol that GNU ld and lld write for each version definition (ABS,
+/// OBJECT, size 0, value 0; its name is the version, such as `VERS_1`) says
+/// which versions the file defines and is not a symbol of the program, so
+/// it is no export either.
+fn elf_exported(symbol: &ElfSymbol) -> bool {
+    symbol.defined
+        && !symbol.name.is_empty()
+        && matches!(
+            symbol.binding,
+            ElfBinding::Global | ElfBinding::Weak | ElfBinding::Unique
+        )
+        && matches!(
+            symbol.visibility,
+            ElfVisibility::Default | ElfVisibility::Protected
+        )
+        && !matches!(symbol.kind, ElfSymbolType::Section | ElfSymbolType::File)
+        && !(symbol.absolute
+            && symbol.kind == ElfSymbolType::Object
+            && symbol.size == 0
+            && symbol.address == 0)
 }
 
 /// Every export of the image, once per name and address.
@@ -194,13 +99,26 @@ fn image_exports(image: &ServedImage) -> Vec<ExportRow> {
                 .collect()
         }
         ServedImage::Elf(image) => {
-            let exported = elf_exported(image.slice_bytes());
-            let mut seen = HashSet::new();
-            image
+            // A `name@VER` or `name@@VER` of `.symtab` is the versioned
+            // spelling of `name`: left out where the bare name is exported
+            // at the same address.
+            let exported: Vec<&ElfSymbol> = image
                 .symbols
                 .iter()
-                .filter(|symbol| symbol.defined && !symbol.name.is_empty())
-                .filter(|symbol| exported.contains(&(symbol.name.clone(), symbol.dynamic)))
+                .filter(|symbol| elf_exported(symbol))
+                .collect();
+            let bare: HashSet<(&str, u64)> = exported
+                .iter()
+                .map(|symbol| (symbol.name.as_str(), symbol.address))
+                .collect();
+            let mut seen = HashSet::new();
+            exported
+                .into_iter()
+                .filter(|symbol| {
+                    symbol.name.split_once('@').is_none_or(|(bare_name, _)| {
+                        bare_name.is_empty() || !bare.contains(&(bare_name, symbol.address))
+                    })
+                })
                 .filter(|symbol| seen.insert((symbol.name.as_str(), symbol.address)))
                 .map(|symbol| {
                     let section = image.sections.iter().find(|section| {
@@ -286,35 +204,46 @@ pub(super) async fn image_exports_page(
 mod tests {
     use super::*;
 
-    fn fixture(name: &str) -> Vec<u8> {
-        std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .expect("workspace root")
-                .join("fixtures/bin")
-                .join(name),
-        )
-        .expect("fixture")
-    }
-
-    #[test]
-    fn an_elf_exports_its_globals_and_not_its_statics() {
-        let exported = elf_exported(&fixture("elf-x86_64-strings"));
-        let mut names: Vec<_> = exported.iter().map(|(name, _)| name.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["_start", "keep", "strings_sink"]);
-        assert!(exported.iter().all(|(_, dynamic)| !dynamic));
-    }
-
-    #[test]
-    fn what_is_not_an_elf64_or_is_cut_short_exports_nothing() {
-        assert!(elf_exported(b"").is_empty());
-        assert!(elf_exported(b"\x7fELF\x01\x01\x01").is_empty());
-        let bytes = fixture("elf-x86_64-strings");
-        for cut in [0x30, 0x40, bytes.len() / 2, bytes.len() - 1] {
-            // Never a panic; a table that is cut short ends the walk.
-            let _ = elf_exported(&bytes[..cut]);
+    fn symbol(binding: ElfBinding, visibility: ElfVisibility, kind: ElfSymbolType) -> ElfSymbol {
+        ElfSymbol {
+            name: "s".to_string(),
+            address: 0x10,
+            size: 4,
+            defined: true,
+            is_text: false,
+            dynamic: false,
+            is_import: false,
+            version: None,
+            binding,
+            visibility,
+            kind,
+            absolute: false,
         }
+    }
+
+    #[test]
+    fn exported_is_defined_global_visible_and_not_a_section_or_file() {
+        use ElfBinding::{Global, Local, Unique, Weak};
+        use ElfSymbolType::{File, Func, Object, Section};
+        use ElfVisibility::{Default, Hidden, Internal, Protected};
+        assert!(elf_exported(&symbol(Global, Default, Func)));
+        assert!(elf_exported(&symbol(Weak, Protected, Object)));
+        assert!(elf_exported(&symbol(Unique, Default, Object)));
+        assert!(!elf_exported(&symbol(Local, Default, Func)));
+        assert!(!elf_exported(&symbol(Global, Hidden, Func)));
+        assert!(!elf_exported(&symbol(Global, Internal, Func)));
+        assert!(!elf_exported(&symbol(Global, Default, Section)));
+        assert!(!elf_exported(&symbol(Global, Default, File)));
+        assert!(!elf_exported(&symbol(ElfBinding::Other(7), Default, Func)));
+        let mut undefined = symbol(Global, Default, Func);
+        undefined.defined = false;
+        assert!(!elf_exported(&undefined));
+        let mut version = symbol(Global, Default, Object);
+        (version.absolute, version.size, version.address) = (true, 0, 0);
+        assert!(!elf_exported(&version));
+        // An absolute symbol with a value is an export.
+        version.address = 0x1234;
+        assert!(elf_exported(&version));
     }
 
     #[test]

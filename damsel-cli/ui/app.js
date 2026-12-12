@@ -9040,13 +9040,6 @@ function importOpenAction({ address = null, project = false, shift = false } = {
 // The two lists of the panel; the first is the one `i` opens.
 const IMPORTS_MODES = Object.freeze(["imports", "exports"]);
 
-// The list `Tab` or the segmented control goes to from `mode`; what is not a
-// mode goes to the first.
-function nextImportsMode(mode) {
-  const index = IMPORTS_MODES.indexOf(mode);
-  return IMPORTS_MODES[(index + 1) % IMPORTS_MODES.length];
-}
-
 function importsModeLabel(mode) {
   return mode === "exports" ? "Exports" : "Imports";
 }
@@ -9549,12 +9542,6 @@ function installImportsHandlers() {
       return;
     }
     const total = importsBox.list.total;
-    if (event.key === "Tab" && !event.shiftKey) {
-      // Tab goes to the other list; Shift+Tab leaves the list as it did.
-      event.preventDefault();
-      setImportsMode(nextImportsMode(importsBox.mode));
-      return;
-    }
     if (event.key === "Enter") {
       event.preventDefault();
       if (importsBox.active !== null) {
@@ -15174,7 +15161,6 @@ export {
   importOpenAction,
   IMPORTS_MODES,
   importsModeLabel,
-  nextImportsMode,
   importRowParts,
   importsCountText,
   importsPage,

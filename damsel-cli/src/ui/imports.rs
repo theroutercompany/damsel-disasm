@@ -239,6 +239,10 @@ mod tests {
             dynamic: true,
             is_import: true,
             version: None,
+            binding: damsel_elf::ElfBinding::Global,
+            visibility: damsel_elf::ElfVisibility::Default,
+            kind: damsel_elf::ElfSymbolType::NoType,
+            absolute: false,
         };
         elf.externals.push(damsel_elf::ElfExternal {
             name: "ext".to_string(),
@@ -276,6 +280,10 @@ mod tests {
             dynamic,
             is_import: true,
             version: None,
+            binding: damsel_elf::ElfBinding::Global,
+            visibility: damsel_elf::ElfVisibility::Default,
+            kind: damsel_elf::ElfSymbolType::NoType,
+            absolute: false,
         };
         elf.symbols.extend([
             undefined("free", true),

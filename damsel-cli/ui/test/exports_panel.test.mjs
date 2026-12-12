@@ -2,6 +2,8 @@
 // virtual list over the exports route. These are its pure parts; the DOM is
 // built from them in app.js.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
 const loadApp = () => import("../app.js");
@@ -111,14 +113,23 @@ test("exports_count_text_says_what_the_list_holds", async () => {
   assert.equal(exportsCountText({ total: 2, filter: "sum" }), "2 match");
 });
 
-test("the_imports_panel_has_two_modes_and_tab_or_the_control_switches", async () => {
-  const { IMPORTS_MODES, nextImportsMode, importsModeLabel } = await loadApp();
+test("the_imports_panel_has_two_modes_and_only_the_segmented_control_switches", async () => {
+  const { IMPORTS_MODES, importsModeLabel } = await loadApp();
 
   assert.deepEqual([...IMPORTS_MODES], ["imports", "exports"]);
-  assert.equal(nextImportsMode("imports"), "exports");
-  assert.equal(nextImportsMode("exports"), "imports");
-  // What is not a mode is the first one.
-  assert.equal(nextImportsMode("nonsense"), "imports");
+  // Tab is not a switch: it must be free to leave the list, so the
+  // control's two buttons are the only way, and they are in the tab order.
+  const here = import.meta.dirname;
+  const html = readFileSync(join(here, "..", "index.html"), "utf8");
+  const buttons = html.match(/<button[^>]*data-imports-mode="[^"]*"[^>]*>/g) ?? [];
+  assert.equal(buttons.length, 2);
+  for (const button of buttons) {
+    assert.match(button, /aria-pressed=/);
+    assert.doesNotMatch(button, /tabindex="-1"/);
+    assert.doesNotMatch(button, /Tab switches/);
+  }
+  const app = readFileSync(join(here, "..", "app.js"), "utf8");
+  assert.doesNotMatch(app, /nextImportsMode/);
   assert.equal(importsModeLabel("imports"), "Imports");
   assert.equal(importsModeLabel("exports"), "Exports");
 });
@@ -128,7 +139,9 @@ test("no_new_shortcut_key_is_taken_for_the_exports", async () => {
 
   assert.equal(SHORTCUTS.filter((command) => command.action === "imports").length, 1);
   assert.equal(
-    SHORTCUTS.filter((command) => /export/i.test(command.action)).length,
+    SHORTCUTS.filter(
+      (command) => /export/i.test(command.action) && command.action !== "export-function-listing",
+    ).length,
     0,
     "the switch is inside the panel",
   );
