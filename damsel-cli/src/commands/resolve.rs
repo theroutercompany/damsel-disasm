@@ -70,14 +70,20 @@ pub(crate) struct InspectArgs {
 
 pub(crate) fn open(project: &Path) -> Result<(PathBuf, StoreHandle), CliRunError> {
     let project_dir = resolve_project_dir(project)?;
+    let store = open_in(&project_dir)?;
+    Ok((project_dir, store))
+}
+
+/// The store of the project in `project_dir`, as [`resolve_project_dir`]
+/// named it.
+pub(crate) fn open_in(project_dir: &Path) -> Result<StoreHandle, CliRunError> {
     let meta_for_open = AnalysisProjectMetaShim::meta_for_open(analyzer_version());
-    let store = damsel_project::open_store(
+    damsel_project::open_store(
         &project_dir.join("project.db"),
         damsel_project::Create::Existing,
         &meta_for_open,
     )
-    .map_err(map_store_error)?;
-    Ok((project_dir, store))
+    .map_err(map_store_error)
 }
 
 /// The typed error of a failed resolution. `function` is true where the

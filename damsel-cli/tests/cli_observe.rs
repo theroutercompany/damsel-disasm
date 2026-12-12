@@ -928,7 +928,10 @@ mod snapshot {
                 text.contains("the project could not be read"),
                 "{state}: {text}"
             );
-            assert!(text.contains("no project database found"), "{state}: {text}");
+            assert!(
+                text.contains("no project database found"),
+                "{state}: {text}"
+            );
             let expected: &[&str] = if empty_store { &["project.db"] } else { &[] };
             assert_eq!(left, expected, "{state}");
         }
