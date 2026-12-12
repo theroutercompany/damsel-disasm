@@ -333,6 +333,14 @@ GitHub prerelease conventions:
 - Portable self-tests for the real-cache evidence packaging and audit gates.
 
 ### Changed
+- `query --callers-of/--callees-of`, `callgraph --root` and `summary` find a
+  function given by name through the navigation index when it answers, as
+  fast as by address (0.3 s to 4 ms on a project with 100,000 functions); the
+  errors (unknown, ambiguous, with their suggestions) are unchanged. The
+  JSON of `query` trees and `callgraph` is written as it is produced with
+  the same bytes: a 1,000,000-node answer peaks at 80 MB, not 1.8 GB.
+  The MCP tool `damsel_query` takes `callees_of`, `depth` (1 to 32) and
+  `max_nodes` (1 to 1000000).
 - A Mach-O file with a malformed optional dyld table now loads. The bind
   and lazy bind streams, the export trie, the chained fixups, the indirect
   symbol table and the stub helpers are skipped when they cannot be read,

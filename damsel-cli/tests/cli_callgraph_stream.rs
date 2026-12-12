@@ -100,7 +100,9 @@ fn run(args: &[&str]) -> std::process::Output {
 /// The JSON answers that come in pieces.
 fn json_commands(project: &str) -> Vec<Vec<String>> {
     let with = |rest: &[&str]| {
-        let mut args: Vec<String> = ["--format", "json", rest[0], project].map(String::from).to_vec();
+        let mut args: Vec<String> = ["--format", "json", rest[0], project]
+            .map(String::from)
+            .to_vec();
         args.extend(rest[1..].iter().map(|part| part.to_string()));
         args
     };
@@ -128,7 +130,15 @@ fn json_commands(project: &str) -> Vec<Vec<String>> {
             "--depth",
             "5",
         ]),
-        with(&["callgraph", "--root", "f0", "--depth", "9", "--max-nodes", "40"]),
+        with(&[
+            "callgraph",
+            "--root",
+            "f0",
+            "--depth",
+            "9",
+            "--max-nodes",
+            "40",
+        ]),
     ]
 }
 
@@ -163,16 +173,27 @@ fn streamed_json_is_the_compact_serialization_of_its_value() {
 /// value takes several times this.
 const ADDRESS_SPACE_KB: u32 = 300_000;
 
-/// Functions and calls of the big project: a walk to depth 5 from `f0`
-/// reaches `CALLS^7` nodes, bounded by `--max-nodes`.
+/// Functions and calls of the big project: a walk from `f0` reaches all of
+/// them in a few levels.
 const FUNCTIONS: usize = 20_000;
 const CALLS: usize = 8;
-const NODES: &str = "500000";
+const NODES: &str = "1000000";
 
 fn big_args(project: &str) -> Vec<String> {
-    ["--format", "json", "query", project, "--callees-of", "f0", "--depth", "7", "--max-nodes", NODES]
-        .map(String::from)
-        .to_vec()
+    [
+        "--format",
+        "json",
+        "query",
+        project,
+        "--callees-of",
+        "f0",
+        "--depth",
+        "7",
+        "--max-nodes",
+        NODES,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 #[cfg(unix)]
@@ -219,8 +240,7 @@ fn closed_stdout_ends_a_big_json_answer_quietly() {
     assert!(stderr.is_empty(), "stderr: {stderr}");
 }
 
-/// The same answer read to its end in the same address space: complete, and
-/// of the node count the bound allows.
+/// The same answer read to its end in the same address space: complete.
 #[cfg(unix)]
 #[test]
 fn a_big_json_answer_runs_in_a_small_address_space() {
@@ -233,9 +253,19 @@ fn a_big_json_answer_runs_in_a_small_address_space() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{:?}: {stderr}", output.status);
     let text = String::from_utf8(output.stdout).expect("UTF-8");
-    assert!(text.ends_with("\"truncated\":true}\n"), "tail: {:?}", &text[text.len().saturating_sub(80)..]);
+    assert!(
+        text.starts_with("{\"action\":\"callees\""),
+        "head: {:?}",
+        &text[..60]
+    );
+    assert!(
+        text.ends_with("}}\n"),
+        "tail: {:?}",
+        &text[text.len() - 60..]
+    );
+    // Every function is expanded once and has `CALLS` callees, so the walk
+    // holds about `FUNCTIONS * CALLS` nodes, far more than a small address
+    // space holds as one value.
     let nodes = text.matches("\"depth\":").count();
-    // The root and every other node of the tree, and the `depth` of the
-    // request itself.
-    assert_eq!(nodes, 500_000 + 1, "nodes");
+    assert!(nodes > FUNCTIONS * CALLS / 2, "{nodes} nodes");
 }

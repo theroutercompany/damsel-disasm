@@ -404,13 +404,16 @@ fn handle_list_tools() -> Value {
                     },
                     "required": ["project"]
                 })),
-                tool("damsel_query", "Query the call graph: shortest path between functions, reachability, or direct callers", json!({
+                tool("damsel_query", "Query the call graph: shortest path between functions, reachability, or the callers or callees of a function (a tree to a depth)", json!({
                     "type": "object",
                     "properties": {
                         "project": { "type": "string", "description": "Path to the .damsel directory or target" },
                         "from": { "type": "string", "description": "Source function (0xADDR or name; renames included)" },
                         "to": { "type": "string", "description": "Sink function (0xADDR or name)" },
-                        "callers_of": { "type": "string", "description": "List direct callers of this function instead" },
+                        "callers_of": { "type": "string", "description": "List the callers of this function instead (0xADDR or name)" },
+                        "callees_of": { "type": "string", "description": "List the callees of this function instead (0xADDR or name); not with callers_of" },
+                        "depth": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Levels of callers_of/callees_of to follow, 1 to 32 (default 1); above 1 the answer is a tree" },
+                        "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Most functions in a callers_of/callees_of answer, 1 to 1000000; without it depth 1 lists every function and deeper answers stop at 10000" },
                         "taint_from": { "type": "string", "description": "Taint source: function whose parameters are the taint source" },
                         "taint_to": { "type": "string", "description": "Taint sink: does the source reach this function's parameters?" }
                     },
@@ -519,6 +522,11 @@ fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
         {
             return Err(format!("argument `{name}` must be at least {minimum}"));
         }
+        if let (Some(maximum), Some(number)) = (declared["maximum"].as_f64(), value.as_f64())
+            && number > maximum
+        {
+            return Err(format!("argument `{name}` must be at most {maximum}"));
+        }
     }
     Ok(())
 }
@@ -620,10 +628,16 @@ fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<Stri
                 ("from", "--from"),
                 ("to", "--to"),
                 ("callers_of", "--callers-of"),
+                ("callees_of", "--callees-of"),
                 ("taint_from", "--taint-from"),
                 ("taint_to", "--taint-to"),
             ] {
                 if let Some(value) = arguments.get(key).and_then(|v| v.as_str()) {
+                    options.push(format!("{flag}={value}"));
+                }
+            }
+            for (key, flag) in [("depth", "--depth"), ("max_nodes", "--max-nodes")] {
+                if let Some(value) = get_usize(arguments, key) {
                     options.push(format!("{flag}={value}"));
                 }
             }
