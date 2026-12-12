@@ -801,15 +801,15 @@ fn elf_name_may_resolve(
 }
 
 /// Whether `selector` names the function at `address` only as the part
-/// before `|` of a longer symbol name there.
+/// before `|` of a longer symbol name there, while another defined symbol
+/// has `selector` as its whole name. A rename to the cut part, with no
+/// symbol of that whole name, still selects the function.
 fn elf_name_is_cut(image: &damsel_elf::ElfImage, address: u64, selector: &str) -> bool {
-    let mut at = image
-        .symbols
-        .iter()
-        .filter(|symbol| symbol.defined && symbol.address == address);
-    !at.clone().any(|symbol| symbol.name == selector)
-        && at.any(|symbol| {
-            symbol.name.len() > selector.len()
+    let defined = || image.symbols.iter().filter(|symbol| symbol.defined);
+    defined().any(|symbol| symbol.name == selector && symbol.address != address)
+        && defined().any(|symbol| {
+            symbol.address == address
+                && symbol.name.len() > selector.len()
                 && symbol.name.split('|').next() == Some(selector)
         })
 }
