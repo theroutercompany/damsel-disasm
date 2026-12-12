@@ -2297,6 +2297,10 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
+        std::fs::create_dir_all(&base).expect("create");
+        // The temporary directory can be reached through a link (`/var`
+        // is one on macOS), which the rule does not take on the way.
+        let base = base.canonicalize().expect("canonicalize");
         let sticky = base.join("sticky");
         let open = base.join("open");
         let inside = sticky.join("mine");
