@@ -746,12 +746,19 @@ fn a_large_project_answers_a_page_fast_and_a_new_note_shows() {
     assert_eq!(after["total"], 1, "{after}");
     let again = list(&server, &image, "?limit=100");
     assert_eq!(again["total"], 20_001, "the cached rows are not stale");
+    // A note of another process shows too.
+    project.cli(
+        None,
+        &["annotate", "--function", "_helper", "--comment", "from the cli"],
+    );
+    let after_cli = list(&server, &image, "?q=from%20the%20cli");
+    assert_eq!(after_cli["total"], 1, "{after_cli}");
 
     // One request reads the whole list for an export.
     let started = Instant::now();
     let all = list(&server, &image, "?limit=all");
-    assert_eq!(all["annotations"].as_array().unwrap().len(), 20_001);
-    assert_eq!(all["total"], 20_001);
+    assert_eq!(all["annotations"].as_array().unwrap().len(), 20_002);
+    assert_eq!(all["total"], 20_002);
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
