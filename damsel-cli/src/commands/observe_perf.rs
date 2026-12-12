@@ -248,7 +248,7 @@ fn not_started(program: &[OsString], why: &str) -> CliRunError {
             "the program `{}` did not start: {why}",
             program
                 .first()
-                .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+                .map_or_else(String::new, |p| shown(&p.to_string_lossy()).into_owned())
         ),
     )
 }

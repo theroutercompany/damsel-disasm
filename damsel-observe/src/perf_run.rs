@@ -256,12 +256,151 @@ fn children_of(parent: u32) -> Vec<Process> {
     found
 }
 
+/// The parts that need the system calls of Linux: signals sent through
+/// a pidfd, and the child subreaper setting.
+#[cfg(target_os = "linux")]
+mod os {
+    use super::Process;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Signal {
+        Term,
+        Kill,
+    }
+
+    impl Signal {
+        fn number(self) -> libc::c_int {
+            match self {
+                Signal::Term => libc::SIGTERM,
+                Signal::Kill => libc::SIGKILL,
+            }
+        }
+    }
+
+    /// Send SIGINT to `pid`, a child that is not reaped yet.
+    pub(super) fn interrupt(pid: u32) -> bool {
+        // SAFETY: `kill` takes numbers.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) == 0 }
+    }
+
+    /// Reap `pid` if it is a zombie child of this process.
+    pub(super) fn reap(pid: u32) -> bool {
+        // SAFETY: `waitpid` with `WNOHANG` on a number; no memory is
+        // written.
+        unsafe {
+            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG)
+                == pid as libc::pid_t
+        }
+    }
+
+    /// Send `signal` to `process`, only if it is still the process that was
+    /// seen and a child of `parent`. A pidfd is opened first and the start
+    /// time checked after: the number cannot be reused while the pidfd is
+    /// open, so the signal goes to the process that was checked. Where the
+    /// kernel has no pidfd (`ENOSYS`) the check and the signal are two
+    /// steps, with the risk of a number reused in between; that is the only
+    /// case `kill` is used.
+    pub(super) fn signal_process(process: Process, parent: u32, signal: Signal) {
+        // SAFETY: `pidfd_open` takes a number and flags and returns a
+        // descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid as libc::c_long, 0) };
+        if fd < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+                && super::stat_of(process.pid) == Some((parent, process.started))
+            {
+                // SAFETY: `kill` takes numbers.
+                unsafe {
+                    libc::kill(process.pid as libc::pid_t, signal.number());
+                }
+            }
+            // Otherwise the process is gone already.
+            return;
+        }
+        let fd = fd as libc::c_int;
+        if super::stat_of(process.pid) == Some((parent, process.started)) {
+            // SAFETY: the descriptor is open; a null `siginfo` is allowed.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd,
+                    signal.number(),
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+            }
+        }
+        // SAFETY: the descriptor was opened above and is not used again.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+
+    /// Makes this process the parent of the descendants that lose theirs
+    /// (a child subreaper), and restores what it was when dropped.
+    pub(super) struct Subreaper {
+        was: libc::c_int,
+    }
+
+    impl Subreaper {
+        pub(super) fn new() -> Self {
+            let mut was: libc::c_int = 0;
+            // SAFETY: `PR_GET_CHILD_SUBREAPER` writes an int through the
+            // pointer; `PR_SET_CHILD_SUBREAPER` takes a number.
+            unsafe {
+                libc::prctl(
+                    libc::PR_GET_CHILD_SUBREAPER,
+                    &mut was as *mut libc::c_int as libc::c_ulong,
+                );
+                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong);
+            }
+            Subreaper { was }
+        }
+    }
+
+    impl Drop for Subreaper {
+        fn drop(&mut self) {
+            // SAFETY: a number is passed.
+            unsafe {
+                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, self.was as libc::c_ulong);
+            }
+        }
+    }
+}
+
+/// Where there is no `perf` to run, nothing is sent and nothing reaped.
+#[cfg(not(target_os = "linux"))]
+mod os {
+    use super::Process;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Signal {
+        Term,
+        Kill,
+    }
+
+    pub(super) fn interrupt(_pid: u32) -> bool {
+        false
+    }
+
+    pub(super) fn reap(_pid: u32) -> bool {
+        false
+    }
+
+    pub(super) fn signal_process(_process: Process, _parent: u32, _signal: Signal) {}
+
+    pub(super) struct Subreaper;
+
+    impl Subreaper {
+        pub(super) fn new() -> Self {
+            Subreaper
+        }
+    }
+}
+
+use os::{Signal, Subreaper, interrupt, reap, signal_process};
+
 /// Kill the children of `parent` seen so far or now, each one only if it
-/// is still the process that was seen and still a child of `parent`. The
-/// check and the signal are two steps: a process that ended and whose
-/// number was reused in between is the risk, and the start time and the
-/// parent make it a matter of microseconds rather than of a whole
-/// grace period.
+/// is still the process that was seen and still a child of `parent`.
 fn kill_children(parent: u32, seen: &mut Vec<Process>) {
     for process in children_of(parent) {
         if !seen.contains(&process) {
@@ -269,13 +408,46 @@ fn kill_children(parent: u32, seen: &mut Vec<Process>) {
         }
     }
     for process in seen.iter() {
-        if stat_of(process.pid) == Some((parent, process.started)) {
-            let _ = Command::new("kill")
-                .args(["-KILL", &process.pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        signal_process(*process, parent, Signal::Kill);
+    }
+}
+
+/// How long the descendants of a stopped program have to end on a
+/// termination signal before they are killed, and to be gone after.
+const DESCENDANT_GRACE: Duration = Duration::from_secs(2);
+const DESCENDANT_KILL: Duration = Duration::from_secs(3);
+
+/// After a run that was stopped: every child of this process that was
+/// not there before the run (and is not `perf`) is a descendant of the
+/// program that lost its parent. Send each SIGTERM, then SIGKILL after a
+/// grace, and reap them. A run that ended by itself does not come here.
+fn end_descendants(before: &[Process], perf: u32) {
+    let me = std::process::id();
+    let started = Instant::now();
+    let mut told: Vec<Process> = Vec::new();
+    loop {
+        let mut alive = Vec::new();
+        for process in children_of(me) {
+            if process.pid == perf || before.contains(&process) {
+                continue;
+            }
+            if reap(process.pid) {
+                continue;
+            }
+            alive.push(process);
         }
+        if alive.is_empty() || started.elapsed() > DESCENDANT_GRACE + DESCENDANT_KILL {
+            return;
+        }
+        for process in alive {
+            if !told.contains(&process) {
+                told.push(process);
+                signal_process(process, me, Signal::Term);
+            } else if started.elapsed() > DESCENDANT_GRACE {
+                signal_process(process, me, Signal::Kill);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -286,6 +458,12 @@ fn kill_children(parent: u32, seen: &mut Vec<Process>) {
 /// write what it has. A program that does not end on that signal is
 /// killed ten seconds later, perf's other children with it, and perf
 /// is given five seconds to finish its file before it is killed too.
+///
+/// While it runs this process is a child subreaper. When the run was
+/// stopped, what the program left behind is ended too: every process
+/// that became a child of this one and was not there before gets a
+/// termination signal, and a kill two seconds later. A program that
+/// ends by itself leaves its descendants alone.
 pub fn run_record(
     tool: &PerfTool,
     arguments: &[OsString],
@@ -293,6 +471,8 @@ pub fn run_record(
     seconds: u64,
     stop: &dyn Fn() -> bool,
 ) -> Result<Recorded, PerfError> {
+    let _subreaper = Subreaper::new();
+    let before = children_of(std::process::id());
     let mut command = Command::new(&tool.path);
     command.args(arguments);
     if let Some(stdout) = stdout {
@@ -308,9 +488,13 @@ pub fn run_record(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stopped = interrupted_at.is_some();
+                if stopped {
+                    end_descendants(&before, child.id());
+                }
                 return Ok(Recorded {
                     exit_status: status.code(),
-                    stopped_by_time: interrupted_at.is_some(),
+                    stopped_by_time: stopped,
                 });
             }
             Ok(None) => {}
@@ -324,15 +508,7 @@ pub fn run_record(
         match (interrupted_at, children_killed_at) {
             (None, _) if now >= deadline || stop() => {
                 seen = children_of(child.id());
-                // `kill` is the tool for a signal that is not a kill: this
-                // crate has no unsafe code and no libc.
-                let sent = Command::new("kill")
-                    .args(["-INT", &child.id().to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success());
-                if !sent {
+                if !interrupt(child.id()) {
                     let _ = child.kill();
                 }
                 interrupted_at = Some(now);
@@ -344,6 +520,7 @@ pub fn run_record(
             (Some(_), Some(at)) if now.duration_since(at) > FINISH_GRACE => {
                 let _ = child.kill();
                 let _ = child.wait();
+                end_descendants(&before, child.id());
                 return Ok(Recorded {
                     exit_status: None,
                     stopped_by_time: true,

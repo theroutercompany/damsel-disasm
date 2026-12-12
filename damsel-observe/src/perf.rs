@@ -125,8 +125,11 @@ pub struct Profile {
     /// More than [`EVENTS_KEPT`] different events were named: the last
     /// entry of [`Profile::events`] counts the samples of the rest.
     pub events_limited: bool,
-    /// Event names cut to [`EVENT_NAME_BYTES`].
+    /// Sample lines whose event name was cut to [`EVENT_NAME_BYTES`].
     pub event_names_cut: u64,
+    /// Different event names that share their first
+    /// [`EVENT_NAME_BYTES`] bytes were counted as one event.
+    pub event_names_merged: bool,
     /// Paths of the files frames are in.
     pub modules: Vec<String>,
     pub samples: Vec<Sample>,
@@ -340,6 +343,8 @@ struct Reader {
     /// Frame lines that follow the header of a sample of another event.
     skipping_other_event: bool,
     chain_cut: bool,
+    /// Per kept event: a hash of the whole name.
+    event_whole: Vec<u64>,
 }
 
 impl Reader {
@@ -360,6 +365,15 @@ impl Reader {
             end -= 1;
         }
         let name_cut = end < name.len();
+        // A hash of the whole name tells another name that shares its
+        // start.
+        let whole = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut hasher);
+            hasher.finish()
+        };
+        self.profile.event_names_cut += u64::from(name_cut);
         let name = &name[..end];
         let events = &mut self.profile.events;
         if let Some(at) = events
@@ -367,10 +381,13 @@ impl Reader {
             .take(EVENTS_KEPT)
             .position(|event| event.name == name)
         {
+            if let Some(first) = self.event_whole.get(at) {
+                self.profile.event_names_merged |= whole != *first;
+            }
             return at;
         }
         if events.len() < EVENTS_KEPT {
-            self.profile.event_names_cut += u64::from(name_cut);
+            self.event_whole.push(whole);
             events.push(EventCount {
                 name: name.to_string(),
                 samples: 0,
@@ -442,6 +459,7 @@ pub fn parse_script(mut input: impl BufRead, limits: PerfLimits) -> std::io::Res
         open: false,
         skipping_other_event: false,
         chain_cut: false,
+        event_whole: Vec::new(),
     };
     let mut raw = Vec::new();
     loop {
@@ -455,6 +473,9 @@ pub fn parse_script(mut input: impl BufRead, limits: PerfLimits) -> std::io::Res
         reader.profile.bytes += consumed;
         if long {
             reader.profile.long_lines += 1;
+            // What follows is not the rest of the sample before it.
+            reader.open = false;
+            reader.skipping_other_event = false;
             continue;
         }
         let line = String::from_utf8_lossy(&raw);

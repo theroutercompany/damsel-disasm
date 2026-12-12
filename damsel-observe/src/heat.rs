@@ -445,6 +445,14 @@ pub fn build_heat(
             // instruction of its function (a call that does not return).
             // The call is in the byte before, as perf, gdb and libunwind
             // look it up. The function is reported at its own start.
+            // The first user frame after kernel frames is exact, not a
+            // return address of a call: for a sample taken in a system
+            // call it is the address after the `syscall` instruction,
+            // and a sample taken in a page fault on an instruction fetch
+            // is at the first byte of a function. Taking one byte off
+            // would place the second in the function before it; the
+            // only case it gets wrong is a `syscall` that is the last
+            // instruction of its function, which is rare.
             let lookup = if in_user_space && frame.kind == FrameKind::File && frame.offset > 0 {
                 frame.offset - 1
             } else {
@@ -659,8 +667,14 @@ pub fn build_heat(
     }
     if profile.event_names_cut > 0 {
         notes.push(format!(
-            "{} event names were cut to {} bytes",
-            profile.event_names_cut,
+            "the event name was cut to {} bytes on {} sample lines",
+            crate::perf::EVENT_NAME_BYTES,
+            profile.event_names_cut
+        ));
+    }
+    if profile.event_names_merged {
+        notes.push(format!(
+            "different event names that share their first {} bytes were counted as one event",
             crate::perf::EVENT_NAME_BYTES
         ));
     }
