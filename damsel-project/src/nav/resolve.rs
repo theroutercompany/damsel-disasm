@@ -818,8 +818,9 @@ impl<'a> Resolver<'a> {
     /// reads the facts. Damage of the index found by `read` invalidates the
     /// index, and `read` runs once more on the index built again
     /// ([`super::read_for_reader`]); damage the second time is
-    /// [`StoreError::IndexDamaged`]. `read` may run twice, so it must have
-    /// no effects that cannot be repeated.
+    /// [`StoreError::IndexDamaged`]. `read` may run up to three times (once
+    /// on this resolver's index, then within [`super::read_for_reader`]),
+    /// so it must have no effects that cannot be repeated.
     pub fn read_index<T>(
         &self,
         mut read: impl FnMut(&Nav) -> Result<T, StoreError>,
