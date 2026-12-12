@@ -586,6 +586,10 @@ fn walk(
                         IrExpr::Value(IrValue::Register(register)) if canon(register) == "sp" => {
                             Some(offset)
                         }
+                        // x86 `lea rbp, [rsp+n]`.
+                        IrExpr::AddrOf { base, displacement } if canon(base) == "sp" => {
+                            offset.checked_add(*displacement)
+                        }
                         IrExpr::BinOp { op, lhs, rhs } => match (&**lhs, &**rhs, op) {
                             (
                                 IrExpr::Value(IrValue::Register(register)),
@@ -612,6 +616,11 @@ fn walk(
                         }
                         _ => {
                             scan(ctx, id, expression, true, offset, fp, is_entry)?;
+                            // The frame pointer set from a copy of `sp` is
+                            // a frame address the pass cannot follow.
+                            if mentions_copy(ctx, expression) {
+                                return None;
+                            }
                             ctx.fp_other_write = true;
                             fp = None;
                             touch(ctx, id, "fp", is_entry);
@@ -842,6 +851,11 @@ fn scan_text(ctx: &mut Context, id: Id, text: &str, fp: Option<i64>, is_entry: b
         if name == "sp" || (name == "fp" && fp.is_some()) {
             return None;
         }
+        // A register that holds a copy of `sp` reads whatever slot the
+        // text places; the pass cannot say which, so it keeps the saves.
+        if ctx.copy_regs.contains(&name) && ctx.block_copies.get(&name) != Some(&None) {
+            ctx.copy_unknown = true;
+        }
         touch(ctx, id, &name, is_entry);
     }
     Some(())
@@ -849,6 +863,11 @@ fn scan_text(ctx: &mut Context, id: Id, text: &str, fp: Option<i64>, is_entry: b
 
 /// The canonical names of the register-like words in operand text.
 fn text_registers(text: &str) -> Vec<String> {
+    // `objc:<import name>` is a call to an import, not an operand: a
+    // selector such as `fp:` is not the frame pointer.
+    if text.starts_with("objc:") {
+        return Vec::new();
+    }
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()))
         .map(canon)
@@ -960,6 +979,9 @@ fn statement_names(statement: &IrStatement, register: &str) -> bool {
     fn in_expr(expression: &IrExpr, register: &str) -> bool {
         match expression {
             IrExpr::Value(IrValue::Register(name)) => canon(name) == register,
+            IrExpr::Value(IrValue::Unknown(text)) => {
+                text_registers(text).iter().any(|n| n == register)
+            }
             IrExpr::Value(_) | IrExpr::SegmentAddr { .. } => false,
             IrExpr::BinOp { lhs, rhs, .. } => in_expr(lhs, register) || in_expr(rhs, register),
             IrExpr::Select {
@@ -989,6 +1011,10 @@ fn statement_names(statement: &IrStatement, register: &str) -> bool {
             target: IrCallTarget::Register(name),
             ..
         } => canon(name) == register,
+        IrStatement::Call {
+            target: IrCallTarget::Unknown(text),
+            ..
+        } => text_registers(text).iter().any(|name| name == register),
         IrStatement::Call { .. } | IrStatement::Unknown { .. } => false,
     }
 }

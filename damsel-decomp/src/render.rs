@@ -601,25 +601,41 @@ fn label_goto_targets(pseudocode: &mut Pseudocode, block_starts: &[(u64, usize)]
         .map(|(address, index)| (index, address))
         .collect();
     inserts.sort_unstable();
-    let label = |address: u64| PseudocodeLine {
+    // A label names its block's address, except when the block starts with
+    // a folded instruction: a folded address is never in a body line, so
+    // the label names the first line of the block instead (none at the end).
+    let folded: std::collections::BTreeSet<u64> = pseudocode
+        .elided
+        .iter()
+        .map(|entry| entry.address)
+        .collect();
+    let old_lines = std::mem::take(&mut pseudocode.lines);
+    let label = |address: u64, index: usize| PseudocodeLine {
         id: String::new(),
         kind: "label".to_string(),
         block_address: Some(address),
         indent: 0,
         text: format!("L_{address:x}:"),
-        source_addresses: vec![address],
+        source_addresses: if folded.contains(&address) {
+            old_lines
+                .get(index)
+                .and_then(|line| line.source_addresses.first().copied())
+                .into_iter()
+                .collect()
+        } else {
+            vec![address]
+        },
         warnings: Vec::new(),
     };
-    let old_lines = std::mem::take(&mut pseudocode.lines);
     let mut lines = Vec::with_capacity(old_lines.len() + inserts.len());
     let mut next_insert = inserts.into_iter().peekable();
-    for (index, line) in old_lines.into_iter().enumerate() {
-        while let Some((_, address)) = next_insert.next_if(|(at, _)| *at <= index) {
-            lines.push(label(address));
+    for (index, line) in old_lines.iter().enumerate() {
+        while let Some((at, address)) = next_insert.next_if(|(at, _)| *at <= index) {
+            lines.push(label(address, at));
         }
-        lines.push(line);
+        lines.push(line.clone());
     }
-    lines.extend(next_insert.map(|(_, address)| label(address)));
+    lines.extend(next_insert.map(|(at, address)| label(address, at)));
     pseudocode.lines = lines;
 }
 
