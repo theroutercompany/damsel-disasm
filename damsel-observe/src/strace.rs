@@ -133,6 +133,20 @@ pub struct TraceEvent {
     pub frames_dropped: u32,
 }
 
+/// What the number in brackets after a stack frame is, which depends on
+/// what strace unwound the stack with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameAddresses {
+    /// An offset in the file of the module (libunwind).
+    #[default]
+    FileOffset,
+    /// An address as the file states it, the one `nm` gives (libdw): it
+    /// is the offset in the file only where the file is loaded at the
+    /// address of its bytes.
+    StaticAddress,
+}
+
 /// The events of a trace and what reading it left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StraceLog {
@@ -163,7 +177,7 @@ pub struct StraceLog {
     /// (`-ttt`): a time of day does not tell one day from the next.
     pub logs_of_day: u64,
     /// Lines whose time is before the time of the line before them in
-    /// their log, by less than half a day: the clock went back, or the
+    /// their log, by less than half a day: the clock went back, or a
     /// log was changed. A time of day that goes back by more is a
     /// midnight, and a day is added to the times after it.
     pub time_went_back: u64,
@@ -196,6 +210,12 @@ pub struct StraceLog {
     /// The size of a page of memory in the kernel that was traced, in
     /// bytes, when it is known; pages of 4 KiB are taken otherwise.
     pub page_size: Option<u64>,
+    /// What the bracketed number of a stack frame is; the offset in the
+    /// file unless the caller knows strace unwound with libdw.
+    pub frame_addresses: FrameAddresses,
+    /// Whether the unwinder of the strace that wrote the log is known
+    /// (a run): a hint to read the log with another one is then not given.
+    pub unwinder_known: bool,
 }
 
 /// Why a log was refused as a whole.
@@ -913,6 +933,12 @@ impl StraceReader {
             };
             let line = line.trim_end_matches(['\n', '\r']);
             if line.is_empty() {
+                continue;
+            }
+            // A strace built with libdw ends the stack of a call with this
+            // line when the next frame is in no module (the loader is
+            // started by the kernel). It is no frame and no surprise.
+            if line == " > no matching address range" {
                 continue;
             }
             if line.starts_with(" > ") {

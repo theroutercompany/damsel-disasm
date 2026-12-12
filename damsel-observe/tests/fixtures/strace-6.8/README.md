@@ -70,6 +70,28 @@ int main(void){
   return 0; }
 ```
 
+## libdw
+
+`libdw/`: `flip` linked at 0x400000 (`-no-pie`, so the address of its text
+differs from its file offset by 0x400000), recorded with a strace 6.8 built
+from the release source with libdw instead of libunwind (`strace -V`:
+`stack-trace=libdw`):
+
+    sudo apt install libdw-dev libelf-dev
+    ./configure --with-libdw --without-libunwind --enable-mpers=no && make
+    cc -O1 -g0 -no-pie -pthread flip.c -o flipnp      # in /work
+    strace -ff -ttt -T -yy -k --seccomp-bpf \
+      -e trace=%memory,%process,openat,connect,socket -o rec/t ./flipnp
+
+Static addresses (`nm -S`): `_start` 0x4011b0, `worker` 0x401296,
+`unpack_and_run` 0x4012f8, `main` 0x401369. Segments (`readelf -l`): file
+offset 0x0, 0x1000, 0x2000, 0x2df8 at addresses 0x400000, 0x401000, 0x402000,
+0x403df8. libdw prints the static address in the brackets (`main+0x33`
+`[0x40139c]`), where libunwind prints the file offset (`main+0x34` `[0x139d]`
+for the same call): the frame is the call, one byte before the return. It ends
+the stack of a call whose next frame is in no module with the line
+` > no matching address range`. `/work` is the directory the program ran in.
+
 ## Logs for the reader tests (`tests/strace_reader.rs`)
 
 Recorded on the same machine as the others; the directory the programs ran

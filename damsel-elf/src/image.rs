@@ -390,6 +390,88 @@ pub struct ElfSymbol {
     /// Version string (`memcpy@GLIBC_2.14` → `GLIBC_2.14`) when the
     /// backend resolves `.gnu.version`.
     pub version: Option<String>,
+    /// `st_info >> 4`.
+    pub binding: ElfBinding,
+    /// `st_other & 3`.
+    pub visibility: ElfVisibility,
+    /// `st_info & 0xf`.
+    pub kind: ElfSymbolType,
+    /// `st_shndx` is `SHN_ABS`: the value is a number, not an address.
+    pub absolute: bool,
+}
+
+/// The binding of an ELF symbol (`STB_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfBinding {
+    Local,
+    Global,
+    Weak,
+    /// `STB_GNU_UNIQUE`.
+    Unique,
+    Other(u8),
+}
+
+impl ElfBinding {
+    pub fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 /* STB_LOCAL */ => Self::Local,
+            1 /* STB_GLOBAL */ => Self::Global,
+            2 /* STB_WEAK */ => Self::Weak,
+            10 /* STB_GNU_UNIQUE */ => Self::Unique,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// The visibility of an ELF symbol (`STV_*`, `st_other & 3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfVisibility {
+    Default,
+    Internal,
+    Hidden,
+    Protected,
+}
+
+impl ElfVisibility {
+    pub fn from_raw(raw: u8) -> Self {
+        match raw & 3 {
+            0 /* STV_DEFAULT */ => Self::Default,
+            1 /* STV_INTERNAL */ => Self::Internal,
+            2 /* STV_HIDDEN */ => Self::Hidden,
+            _ => Self::Protected,
+        }
+    }
+}
+
+/// The type of an ELF symbol (`STT_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfSymbolType {
+    NoType,
+    Object,
+    Func,
+    Section,
+    File,
+    Common,
+    Tls,
+    /// `STT_GNU_IFUNC`.
+    Ifunc,
+    Other(u8),
+}
+
+impl ElfSymbolType {
+    pub fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 /* STT_NOTYPE */ => Self::NoType,
+            1 /* STT_OBJECT */ => Self::Object,
+            2 /* STT_FUNC */ => Self::Func,
+            3 /* STT_SECTION */ => Self::Section,
+            4 /* STT_FILE */ => Self::File,
+            5 /* STT_COMMON */ => Self::Common,
+            6 /* STT_TLS */ => Self::Tls,
+            10 /* STT_GNU_IFUNC */ => Self::Ifunc,
+            other => Self::Other(other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

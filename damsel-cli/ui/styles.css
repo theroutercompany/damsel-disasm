@@ -2251,6 +2251,17 @@ body[data-density="compact"] #instruction-rows .label-row td {
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* The Imports and Exports switch of the panel: two buttons side by side. */
+.imports-modes {
+  display: flex;
+  gap: 4px;
+  padding: 0 0 6px;
+}
+
+.imports-modes .tool-button {
+  flex: 1 1 0;
+}
+
 .imports-library {
   flex: none;
   max-width: 40%;

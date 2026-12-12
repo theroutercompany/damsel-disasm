@@ -21,6 +21,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use damsel_core::LoadTable;
 use damsel_macho::load_bytes;
 
 const LC_DYLD_INFO: u32 = 0x22;
@@ -161,8 +162,8 @@ fn reexport(ordinal: u64, name: &[u8]) -> Vec<u8> {
 
 #[derive(Debug)]
 enum Expect {
-    /// The load fails with a malformed dyld payload error whose text
-    /// contains "export trie" and this.
+    /// The load succeeds with no exports, and a load diagnostic for the
+    /// export trie whose text contains this.
     Error(&'static str),
     /// The load succeeds with this many exports.
     Exports(usize),
@@ -354,12 +355,24 @@ fn load_line(bytes: Vec<u8>) -> (String, Duration) {
     let started = Instant::now();
     std::thread::spawn(move || {
         let result = load_bytes(None, bytes)
-            .map(|image| image.dyld().exported_symbols.len())
+            .map(|image| {
+                let skipped = image
+                    .diagnostics()
+                    .iter()
+                    .find(|diagnostic| diagnostic.table == LoadTable::ExportTrie)
+                    .map(|diagnostic| diagnostic.message.clone());
+                (image.dyld().exported_symbols.len(), skipped)
+            })
             .map_err(|error| error.to_string());
         let _ = sender.send(result);
     });
     let line = match receiver.recv_timeout(GUARD) {
-        Ok(Ok(count)) => format!("ok {count}"),
+        // A skipped trie leaves no exports.
+        Ok(Ok((0, Some(message)))) => format!("skipped {}", message.replace('\n', " ")),
+        Ok(Ok((count, skipped))) => {
+            assert!(skipped.is_none(), "a skipped trie gave {count} exports");
+            format!("ok {count}")
+        }
         Ok(Err(message)) => format!("err {}", message.replace('\n', " ")),
         Err(mpsc::RecvTimeoutError::Disconnected) => "panic".to_string(),
         Err(mpsc::RecvTimeoutError::Timeout) => "timeout".to_string(),
@@ -427,7 +440,7 @@ fn run_child(test: &str, env: (&str, &str)) -> ChildRun {
 }
 
 #[test]
-fn malformed_tries_are_errors_and_valid_edge_cases_load() {
+fn malformed_tries_are_skipped_and_named_and_valid_edge_cases_load() {
     let mut failures = Vec::new();
     for name in CASES {
         let (_, expect) = case(name);
@@ -447,7 +460,7 @@ fn malformed_tries_are_errors_and_valid_edge_cases_load() {
         };
         let good = match &expect {
             Expect::Error(text) => {
-                result.starts_with("err ")
+                result.starts_with("skipped ")
                     && result.contains("export trie")
                     && result.contains(text)
             }
@@ -929,7 +942,7 @@ fn child_mutations() {
         slowest = slowest.max(elapsed);
         if line.starts_with("ok ") {
             ok += 1;
-        } else if line.starts_with("err ") {
+        } else if line.starts_with("skipped ") || line.starts_with("err ") {
             errors += 1;
         } else {
             failures += 1;
@@ -983,7 +996,7 @@ fn seeded_mutations_of_the_export_trie_and_range_always_return() {
     assert_eq!(field("failures"), 0);
     assert!(
         field("errors") > 0,
-        "the mutations produce no error: {summary}"
+        "the mutations produce no skipped trie: {summary}"
     );
     assert!(field("ok") > 0, "every mutation is an error: {summary}");
     assert!(field("slowest_ms") < 5000, "{summary}");
