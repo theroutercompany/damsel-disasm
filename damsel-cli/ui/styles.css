@@ -1902,6 +1902,114 @@ body[data-density="compact"] #instruction-rows .label-row td {
   }
 }
 
+/* The call path panel: the find pane with a form of two function fields and
+   the paths as lists of functions and the calls between them. */
+.call-path-form {
+  display: grid;
+  gap: 8px;
+}
+
+.call-path-field {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr);
+  gap: 4px 8px;
+  align-items: center;
+}
+
+.call-path-field .call-path-check {
+  grid-column: 2;
+}
+
+.call-path-field input[type="text"],
+.call-path-form .tool-button {
+  min-height: 34px;
+}
+
+.call-path-field input[type="text"] {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.call-path-results {
+  flex: 1 1 auto;
+  min-height: 6rem;
+  margin: 0;
+  padding: 2px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.call-path-path {
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-weak);
+  border-radius: var(--radius-sm);
+}
+
+.call-path-head {
+  margin: 0 0 4px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.call-path-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.call-path-step {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  align-items: baseline;
+  padding: 2px 0;
+}
+
+.call-path-go {
+  padding: 1px 4px;
+  text-transform: none;
+  letter-spacing: normal;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  font: inherit;
+  font-size: 0.85rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.call-path-go:hover {
+  background: var(--interactive-softer);
+}
+
+.call-path-go:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+.call-path-function {
+  color: var(--text-strong);
+}
+
+.call-path-site {
+  margin-left: auto;
+  color: var(--interactive);
+  font-size: 0.78rem;
+}
+
+.call-path-address {
+  color: var(--text-dim);
+  font-size: 0.76rem;
+}
+
+@media (max-width: 80rem) {
+  .call-path-results {
+    max-height: 50vh;
+  }
+}
+
 /* The strings of the bound project. On a wide window app.js lays the panel
    over the inspector column, like the pseudocode, and over the pseudocode
    when both are on. */
@@ -3262,4 +3370,9 @@ html.graph-open {
 .data-note,
 .data-short {
   color: var(--text-muted);
+}
+
+.call-path-elision {
+  color: var(--text-muted);
+  font-style: italic;
 }
