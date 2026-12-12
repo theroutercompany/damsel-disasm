@@ -30,7 +30,12 @@
 //! search for each note and one lookup for each distinct function.
 //!
 //! `q` keeps the annotations whose text, function name, symbol name or
-//! address contains it without regard to case; `kind` keeps one kind.
+//! address contains it without regard to case; `kind` keeps one kind;
+//! `object` keeps the annotations of one object exactly (`function:0x..`).
+//! Memory: a project lists at most 200,000 annotations (`truncated` says
+//! when it holds more), counted in notes, not bytes; `limit=all`, the
+//! export, also stops at 64 MiB of annotation text and says `truncated`, so
+//! an export is never larger than that plus its framing.
 //! `deletable` is true for what the server's own actor wrote that the add
 //! route writes again exactly (the panel's undo of a delete is that route);
 //! any other row says why in `blocked`.
@@ -52,14 +57,37 @@ use std::sync::{Arc, Mutex};
 /// holds more lists the first of them by object, and says so.
 const MAX_ANNOTATIONS: usize = 200_000;
 
-/// The cap, or the one `DAMSEL_UI_ANNOTATIONS_CAP` names: a hook for the
-/// tests, which cannot write 200,000 notes.
+/// The most bytes of annotation text one `limit=all` answer holds: an
+/// export of a project of 200,000 notes of 4096 bytes would otherwise be
+/// 800 MB of text in memory, in the answer and in the browser. The answer
+/// stops before the note that would pass it and says `truncated`.
+const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The cap, or in a debug build the one `DAMSEL_DEBUG_UI_ANNOTATIONS_CAP`
+/// names: a hook for the tests, which cannot write 200,000 notes. Release
+/// builds do not read the environment.
 fn max_annotations() -> usize {
-    std::env::var("DAMSEL_UI_ANNOTATIONS_CAP")
+    debug_override("DAMSEL_DEBUG_UI_ANNOTATIONS_CAP").unwrap_or(MAX_ANNOTATIONS)
+}
+
+/// The byte budget of an export, or the debug build's
+/// `DAMSEL_DEBUG_UI_ANNOTATIONS_BYTES`.
+fn max_export_bytes() -> usize {
+    debug_override("DAMSEL_DEBUG_UI_ANNOTATIONS_BYTES").unwrap_or(MAX_EXPORT_BYTES)
+}
+
+/// A positive number a debug build reads from the environment variable.
+#[cfg(debug_assertions)]
+fn debug_override(name: &str) -> Option<usize> {
+    std::env::var(name)
         .ok()
         .and_then(|text| text.parse::<usize>().ok())
-        .filter(|cap| *cap > 0)
-        .unwrap_or(MAX_ANNOTATIONS)
+        .filter(|value| *value > 0)
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_override(_name: &str) -> Option<usize> {
+    None
 }
 
 /// One annotation as the page lists it.
@@ -306,7 +334,7 @@ fn listing(project_id: &str) -> Result<(Arc<Vec<Row>>, bool), ApiError> {
     Ok((rows, truncated))
 }
 
-/// GET /api/images/{id}/annotations?q=&kind=&offset=&limit=
+/// GET /api/images/{id}/annotations?q=&kind=&object=&offset=&limit=
 pub(super) async fn image_annotations(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
@@ -331,6 +359,7 @@ pub(super) async fn image_annotations(
             ))
         })?),
     };
+    let object = query.get("object").map(String::as_str).filter(|text| !text.is_empty());
     let needle = query
         .get("q")
         .map_or_else(String::new, |text| text.trim().to_lowercase());
@@ -346,15 +375,24 @@ pub(super) async fn image_annotations(
         })?;
     let (rows, truncated) = listing(project_id)?;
     let own = annotation_actor();
+    let budget = max_export_bytes();
+    let mut bytes = 0usize;
+    let mut cut = false;
     let mut total = 0usize;
     let mut page = Vec::new();
     for row in rows
         .iter()
         .filter(|row| kind.is_none_or(|kind| row.kind == kind))
+        .filter(|row| object.is_none_or(|object| row.object == object))
         .filter(|row| needle.is_empty() || row.matches(&needle))
     {
-        if total >= offset && page.len() < limit {
-            page.push(row.to_json(&own));
+        if total >= offset && page.len() < limit && !cut {
+            if all && bytes + row.value.len() > budget {
+                cut = true;
+            } else {
+                bytes += row.value.len();
+                page.push(row.to_json(&own));
+            }
         }
         total += 1;
     }
@@ -363,7 +401,7 @@ pub(super) async fn image_annotations(
         "total": total,
         "offset": offset,
         "limit": if all { json!("all") } else { json!(limit) },
-        "truncated": truncated,
+        "truncated": truncated || cut,
     })))
 }
 

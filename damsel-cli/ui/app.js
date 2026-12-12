@@ -5238,7 +5238,7 @@ const SHORTCUTS = [
     match: [{ key: "t" }],
     title: "Show or hide the annotations",
     description:
-      "Show or hide the renames and comments of the project (project only); the box filters by text or name; in the list, the arrows move over the rows, Enter or a click goes to the address, Delete removes a note (Ctrl+Z or Cmd+Z writes it again), and the buttons export the list as Markdown or JSON",
+      "Show or hide the renames and comments of the project (project only); the box filters by text or name; in the list, the arrows move over the rows, Enter or a click goes to the address, Delete removes a note (Ctrl+Z or Cmd+Z writes it again, one for each press; once they are back a press is held, not an undo), and the buttons export the list as Markdown or JSON",
     available: needsImage,
     run: () => toggleAnnotations(),
   },
@@ -12240,11 +12240,12 @@ const ANNOTATION_KINDS = Object.freeze(["rename", "comment", "tag"]);
 
 // The URL of one page of the annotations route for image `imageId`: the
 // notes whose text, function name or address contain `filter`, of one `kind`
-// ("all" or anything else asks for every kind), `limit` of them from row
+// ("all" or anything else asks for every kind), of one `object` exactly,
+// `limit` of them from row
 // `offset`, or every match with `all`. A value the route would refuse is not sent.
 function annotationsRequest(
   imageId,
-  { filter = "", kind = "all", offset = 0, limit = ANNOTATIONS_PAGE, all = false } = {},
+  { filter = "", kind = "all", object = "", offset = 0, limit = ANNOTATIONS_PAGE, all = false } = {},
 ) {
   const rows = Number.isSafeInteger(limit)
     ? Math.min(Math.max(limit, 1), ANNOTATIONS_MAX_PAGE)
@@ -12257,6 +12258,10 @@ function annotationsRequest(
   }
   if (ANNOTATION_KINDS.includes(kind)) {
     query.set("kind", kind);
+  }
+  // One object exactly (`function:0x..`), not a text match.
+  if (typeof object === "string" && object !== "") {
+    query.set("object", object);
   }
   return `/api/images/${encodeURIComponent(imageId)}/annotations?${query}`;
 }
@@ -12418,13 +12423,19 @@ function annotationBody(row) {
 // markup or notify anyone. The fence is longer than any run of backticks in
 // the text; a pipe is escaped, as a table wants it even in a code span.
 function markdownCell(text) {
+  return markdownCode(text, true);
+}
+
+// A code span for `text`; `table` escapes the pipe, which only a table
+// cell needs (a heading shows a pipe as it is).
+function markdownCode(text, table) {
   if (text === "") {
     return "";
   }
   const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(longest + 1);
   const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
-  return `${fence}${pad}${text.replace(/\|/g, "\\|")}${pad}${fence}`;
+  return `${fence}${pad}${table ? text.replace(/\|/g, "\\|") : text}${pad}${fence}`;
 }
 
 // The export as Markdown: a heading, the count and a table.
@@ -12432,7 +12443,7 @@ function annotationsMarkdown(rows, { project = "", truncated = false } = {}) {
   const parts = rows.map((row) => annotationRowParts(row));
   const count = rows.length;
   const lines = [
-    project === "" ? "# Annotations" : `# Annotations of ${markdownCell(stringDisplay(project) ?? "")}`,
+    project === "" ? "# Annotations" : `# Annotations of ${markdownCode(stringDisplay(project) ?? "", false)}`,
     "",
     `${count} ${count === 1 ? "annotation" : "annotations"}`,
     "",
@@ -12917,7 +12928,12 @@ async function deleteAnnotation(index) {
       body: JSON.stringify(body),
     });
     if (!response.ok) {
-      setBanner(await refusal(response));
+      const { message, code } = await refusalDetails(response);
+      setBanner(message);
+      if (annotationRefusalFollowUp(response.status, code) === "reread" && annotationsOpen()) {
+        // Gone already (another process removed it): drop the stale row.
+        await readAnnotations({ keepRows: true });
+      }
       return;
     }
   } catch (error) {
@@ -12937,16 +12953,39 @@ async function deleteAnnotation(index) {
   rows[Math.min(index, rows.length - 1)]?.focus({ preventScroll: true });
 }
 
+// What a refused delete says about the list: a 404 `annotation_not_found`
+// means another process removed the note, so the row on screen is stale and
+// the list is read again ("reread"); any other refusal changes nothing.
+function annotationRefusalFollowUp(status, code) {
+  return status === 404 && code === "annotation_not_found" ? "reread" : "none";
+}
+
+// What the panel does after an undo: `{ reread, focus }`. A conflict means
+// another writer's rename is on the server, so the list is read again to
+// show it. A restore reads the list itself (`refreshNotes`); `focus` is the
+// index in `rows` (the page after that read) of the row that came back, or
+// null when it is not on the page.
+function annotationsRestoreFollowUp(result, rows) {
+  if (result?.outcome === "conflict") {
+    return { reread: true, focus: null };
+  }
+  if (result?.outcome === "restored" && result.row) {
+    const same = (other) =>
+      other.object === result.row.object &&
+      other.kind === result.row.kind &&
+      other.value === result.row.value;
+    const index = rows.findIndex(same);
+    return { reread: false, focus: index >= 0 ? index : null };
+  }
+  return { reread: false, focus: null };
+}
+
 // The rename the function of `row` has now, as the annotations route lists
 // it: its text, or null when it has none. Throws when the answer is not one.
 async function currentRenameOf(row) {
   const image = state.imageId;
   const response = await apiFetch(
-    annotationsRequest(image, {
-      filter: row.address ?? "",
-      kind: "rename",
-      limit: ANNOTATIONS_MAX_PAGE,
-    }),
+    annotationsRequest(image, { object: row.object, kind: "rename", limit: 1 }),
   );
   const page = response.ok ? annotationsPage(await response.json()) : null;
   if (page === null) {
@@ -13005,6 +13044,10 @@ async function restoreAnnotation() {
       return true;
     case "conflict":
       setBanner(result.message, "info");
+      // The other writer's rename shows in the list.
+      if (annotationsOpen()) {
+        await readAnnotations({ keepRows: true });
+      }
       return true;
     case "failed":
       setBanner(`${result.message} Press Ctrl+Z or Cmd+Z to try again.`);
@@ -13015,6 +13058,13 @@ async function restoreAnnotation() {
   setBanner(`Wrote the ${result.row.kind} again.`, "info");
   await refreshNotes();
   refreshFunctions();
+  // The focus goes back to the row that was written again, as a delete
+  // puts it on the row that took the place.
+  const { focus } = annotationsRestoreFollowUp(result, annotationsBox.page?.rows ?? []);
+  if (focus !== null) {
+    const nodes = elements.annotationsList.querySelectorAll(".annotations-row");
+    nodes[focus]?.focus({ preventScroll: true });
+  }
   return true;
 }
 
@@ -13411,16 +13461,20 @@ function closeNote() {
 }
 
 // The message of a refused note request, from the server's error body.
-async function refusal(response) {
+async function refusalDetails(response) {
   try {
     const payload = await response.json();
     if (payload && typeof payload.message === "string") {
-      return payload.message;
+      return { message: payload.message, code: typeof payload.code === "string" ? payload.code : "" };
     }
   } catch (error) {
     // No JSON body.
   }
-  return `The server answered ${response.status}.`;
+  return { message: `The server answered ${response.status}.`, code: "" };
+}
+
+async function refusal(response) {
+  return (await refusalDetails(response)).message;
 }
 
 async function submitNote() {
@@ -17913,6 +17967,8 @@ export {
   annotationsJson,
   annotationsKeyAction,
   annotationsMarkdown,
+  annotationRefusalFollowUp,
+  annotationsRestoreFollowUp,
   annotationsNeedText,
   annotationsPage,
   annotationsRangeText,
