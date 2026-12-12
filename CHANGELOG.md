@@ -1,7 +1,5 @@
 # Changelog
 
-This project is still private. Public release notes are not published yet.
-
 GitHub prerelease conventions:
 - `nightly` is a mutable private prerelease lane used for continuous internal validation.
 - `beta` releases are semver-tagged private prereleases such as `v0.1.0-beta.1`.
@@ -10,7 +8,45 @@ GitHub prerelease conventions:
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-12
+
+First stable release. damsel analyzes Mach-O (including dyld shared caches)
+and ELF64 binaries on arm64, arm64e and x86_64: a CLI, a web interface
+(`damsel ui`), an MCP server (`damsel serve`), a decompiler with
+address-carrying pseudocode, persistent analysis projects with renames,
+comments and undo, and live process observation on Linux
+(`damsel observe`). The macOS app in `damsel-app` builds from source.
+
+The workspace is `UNLICENSED`: this release grants no license beyond what
+the owner states.
+
+### Known issues
+
+- A listing command (`functions`, `xrefs`, `search`, `strings`) run while
+  another process builds a project's navigation index for the first time
+  can exit with `the navigation index is not ready (Busy)`. Run it again,
+  or set `DAMSEL_NAV_INDEX=off` to read the facts directly. A fix is in
+  progress.
+- On macOS, two CLI tests can collide on a scratch directory when run in
+  parallel (test-only; the tool is not affected).
+- The newest macOS app panes (Bytes, Imports, Sections, Inspector data,
+  the export sheet) and the dyld shared cache path on a real Apple cache
+  have automated tests but have not yet been checked by hand on a Mac.
+- The commands that read a file directly (`info`, `sections`, `symbols`,
+  `imports`, `relocs`, `dyld`, `slices`, `objc`, plain `disasm`) are
+  Mach-O only. For an ELF file, run `damsel analyze` and use the project
+  commands.
+- The release binary is macOS arm64 only and unsigned unless signing is
+  configured. On Linux, build from source with
+  `cargo build -p damsel-cli --release --locked`.
+- Many command flags have no help text yet.
+
 ### Added
+- `damsel --version` (and `-V`). Every command and `cache` subcommand has
+  a one-line description in `--help`, and a Mach-O-only command given an
+  ELF file says to run `damsel analyze` (#588).
+- Stable releases: a `vX.Y.Z` tag publishes a release whose notes are this
+  changelog's section for that version (#583).
 - Decompiler: a direct call prints its arguments. The integer argument
   registers (arm64 `x0`-`x7`, System V x86_64 `rdi`, `rsi`, `rdx`, `rcx`,
   `r8`, `r9`) written in the same block since the previous call give the
@@ -738,4 +774,4 @@ GitHub prerelease conventions:
 
 - Beta releases should summarize user-visible behavior changes since the previous beta.
 - Nightly releases are intentionally mutable and should point readers back to the current commit SHA and this changelog.
-- Once public releases are enabled, stable version sections will be added below `Unreleased`.
+- Stable version sections sit below `Unreleased`; a stable tag publishes its section as the release notes.
