@@ -761,6 +761,62 @@ fn elf_whole_name_alias_keeps_the_lower_function() {
     assert_eq!(body_lines(&by_name), body_lines(&by_address));
 }
 
+// A data symbol named `weird` is no function, so it does not make the
+// function `weird|name` give up the name `weird`.
+#[test]
+fn elf_data_symbol_does_not_take_a_cut_name() {
+    let target = scratch_dir("pipe-data").file("pipe-data");
+    let asm = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+         .p2align 4\n.globl \"weird|name\"\n.type \"weird|name\",@function\n\"weird|name\":\n\
+         \tmov $7, %eax\n\tadd $5, %eax\n\tret\n\t.size \"weird|name\", .-\"weird|name\"\n\
+         .data\n.globl weird\n.type weird,@object\nweird:\n\t.quad 1\n\t.size weird, 8\n";
+    if !build_elf(&target, asm) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address = decompile_json(&target, &["--function", &format!("{PIPE_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
+/// `_start` at 0x401000, `weird|a` at 0x401010, `weird|b` at 0x401020,
+/// `other` at `RENAMED_FN_ADDRESS` and `weird` at 0x401040, each a
+/// different body.
+const TWO_CUTS_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+     .p2align 4\n.globl \"weird|a\"\n.type \"weird|a\",@function\n\"weird|a\":\n\tmov $2, %eax\n\tret\n\t.size \"weird|a\", .-\"weird|a\"\n\
+     .p2align 4\n.globl \"weird|b\"\n.type \"weird|b\",@function\n\"weird|b\":\n\tmov $3, %eax\n\tret\n\t.size \"weird|b\", .-\"weird|b\"\n\
+     .p2align 4\n.globl other\n.type other,@function\nother:\n\tmov $4, %eax\n\tret\n\t.size other, .-other\n\
+     .p2align 4\n.globl weird\n.type weird,@function\nweird:\n\tmov $5, %eax\n\tret\n\t.size weird, .-weird\n";
+
+const RENAMED_FN_ADDRESS: u64 = 0x401030;
+
+// Two cut names before it do not hide a function renamed to the selector:
+// the rename is found before the symbol of that whole name.
+#[test]
+fn elf_rename_after_two_cut_names_is_found() {
+    let target = scratch_dir("pipe-two-cuts").file("pipe-two-cuts");
+    if !build_elf(&target, TWO_CUTS_ASM) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+    damsel()
+        .arg("annotate")
+        .arg(&target)
+        .args(["--function", &format!("{RENAMED_FN_ADDRESS:#x}"), "--rename", "weird"])
+        .assert()
+        .success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address =
+        decompile_json(&target, &["--function", &format!("{RENAMED_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
 /// `_start` at 0x401000 and, at `PIPE_FN_ADDRESS`, a function with the
 /// global symbol `weird|name` and the local alias `weird` (returns 12).
 const PIPE_WITH_ALIAS_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
