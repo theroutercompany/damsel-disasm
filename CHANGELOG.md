@@ -10,6 +10,10 @@ GitHub prerelease conventions:
 
 ### Fixed
 
+- Mach-O load: a skipped lazy bind stream is one `lazy_bind` load diagnostic.
+  The loader also added a `stub_helpers` diagnostic about a missing lazy bind
+  sequence, a consequence of the first fault. Other faults of the stub helper
+  section are still reported (#601).
 - Mach-O load: a fault of the indirect symbol table always degrades to an
   `indirect_symbols` load diagnostic. It was a load error when the name of an
   unrelated local symbol could not be read. An unreadable name of a symbol the
