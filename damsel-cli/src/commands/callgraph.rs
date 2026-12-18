@@ -8,7 +8,8 @@
 //! the children of a function in address order, and stops at the depth and
 //! at the node bound. The edges come from the navigation index (one query
 //! per expanded function) or from the stored facts, chosen as the listings
-//! choose (`DAMSEL_NAV_INDEX`, 250 ms of waiting for a locked index); the
+//! choose (`DAMSEL_NAV_INDEX`; a locked index is waited for as
+//! `DAMSEL_NAV_WAIT_MS` or 600 s allow); the
 //! facts are not loaded when the index answers, and the index is not built
 //! when the facts are chosen.
 

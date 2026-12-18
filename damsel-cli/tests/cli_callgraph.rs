@@ -95,7 +95,11 @@ impl Run {
 
 fn run(mode: Mode, args: &[&str]) -> Run {
     let mut command = Command::new(BIN);
-    command.args(args).env_remove("DAMSEL_ACTOR");
+    // A held index stands for a stuck build: give up on it quickly.
+    command
+        .args(args)
+        .env_remove("DAMSEL_ACTOR")
+        .env("DAMSEL_NAV_WAIT_MS", "250");
     match mode {
         Mode::Default => command.env_remove(NAV_INDEX),
         Mode::Off => command.env(NAV_INDEX, "off"),
