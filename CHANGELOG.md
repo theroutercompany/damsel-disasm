@@ -9,6 +9,19 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Fixed
+- A navigation index that opens but has a damaged page or a missing table
+  is built again when a read finds it, and the same call reads once more
+  from the new index (listings, `explain`, `inspect`, the comments of
+  `disasm` and the other readers of the resolver), instead of failing on
+  every read until someone ran `damsel index --force` (#580). Where a read
+  cannot be repeated (`observe` names, a resolver that is already open),
+  the error names the navigation index and `damsel index --force`, and the
+  next call builds the index. Marking the index stale deletes only the key
+  of the build the reader saw, waits at most half a second for a busy
+  index and never removes the file under another process, so a reader does
+  not undo an index that another process has just built. A quick check of
+  the index that fails to run (for example because the file is busy) is
+  not taken for damage. Errors of `project.db` do not carry that hint.
 - A command or web UI request that starts while another process builds the
   navigation index waits for that build and answers from the index it
   makes, as `damsel index` does (up to 600 s), instead of failing after
@@ -586,20 +599,6 @@ the owner states.
   the call graph, `resolve`, `at`, `inspect`, `explain` and `summary`
   honour it; `decompile`, `hexdump`, `disasm`, `annotate` and the web UI
   never read the facts when the index is unusable and do not take `off`.
-  An index that opens but has a damaged page or a missing table is now
-  built again when a read finds it (the same call reads once more from
-  the new index; this holds for the listings, `explain`, `inspect`, the
-  comments of `disasm` and the other readers of the resolver) instead of
-  failing on every read until someone ran `damsel index --force`. Where
-  a read cannot be repeated (`observe` names, a resolver that is already
-  open), the error names the navigation index and `damsel index --force`,
-  and the next call builds the index. Marking the index stale deletes
-  only the key that the reader saw, waits at most half a second for a busy
-  index and never removes the file under another process, so a reader
-  does not undo an index that another process has just built. A quick
-  check of the index that fails to run (for example because the file is
-  busy) is not taken for damage. Errors of `project.db` do not carry that
-  hint.
 
 - Mach-O stubs and indirect-symbol bindings keep the exact name of their
   symbol when several imports of one library fold to the same name (`_exit`,
