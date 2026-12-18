@@ -30,7 +30,7 @@ fn loop_on_cbnz_has_an_opening_line_and_the_register_test() {
             "do {",
             "w0 = (w0 - 0x1);",
             "} while (w0 != 0);",
-            "return;",
+            "return; /* x0 not set in this block */",
             "}",
         ]
     );
@@ -59,7 +59,7 @@ fn loop_body_is_indented_inside_the_do() {
             (1, "do {"),
             (2, "w0 = (w0 - 0x1);"),
             (1, "} while (w0 != 0);"),
-            (1, "return;"),
+            (1, "return; /* x0 not set in this block */"),
             (0, "}"),
         ]
     );

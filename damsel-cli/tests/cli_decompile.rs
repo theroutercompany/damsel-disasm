@@ -785,7 +785,10 @@ fn assert_covers_shapes(target: &Path, fixture: &str, shapes: &[ElfShape]) {
         }
         let return_lines = lines(&body)
             .iter()
-            .filter(|line| line["text"].as_str().unwrap_or_default().trim() == "return;")
+            .filter(|line| {
+                let text = line["text"].as_str().unwrap_or_default().trim();
+                text == "return;" || text.starts_with("return ") || text.starts_with("return;")
+            })
             .count();
         assert_eq!(return_lines, returns, "{fixture} {name}: {body:#}");
         if let Some(trap) = trap {

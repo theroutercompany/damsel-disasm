@@ -28,7 +28,7 @@ fn main_renders_with_calls_frame_and_honest_unknowns() {
 
     // Signature and return.
     assert_eq!(text[0], "fn _main() {");
-    assert!(text.iter().any(|l| *l == "return;"));
+    assert!(text.iter().any(|l| l.starts_with("return")));
     assert_eq!(*text.last().unwrap(), "}");
 
     // The real prologue and epilogue (frame allocation, saved fp and lr)

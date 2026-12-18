@@ -8,6 +8,15 @@ GitHub prerelease conventions:
 
 ## [Unreleased]
 
+### Fixed
+
+- The decompiler no longer prints `return;` at every `ret` (DEC-F14). A `ret`
+  prints `return <value>;` when the block sets the return register (`x0`/`w0`,
+  `rax`/`eax`) since its start or the previous call, `return x0;` / `return rax;`
+  after a call (with a marker when the callee has no prototype), and `return;`
+  when the block sets nothing (with a marker when the function returns a value
+  elsewhere).
+
 ## [1.0.0] - 2026-12-12
 
 First stable release. damsel analyzes Mach-O (including dyld shared caches)

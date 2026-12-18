@@ -75,7 +75,7 @@ fn pac_and_nop_elided() {
 #[test]
 fn elided_instructions_keep_their_order_around_real_statements() {
     let pseudocode = arm64(&[BTI_C, PACIBSP, MOV_X0_1, AUTIBSP, RET]);
-    assert_eq!(body(&pseudocode), ["fn f() {", "x0 = 0x1;", "return;", "}"]);
+    assert_eq!(body(&pseudocode), ["fn f() {", "x0 = 0x1;", "return 0x1;", "}"]);
     assert_eq!(
         elided(&pseudocode),
         entries([

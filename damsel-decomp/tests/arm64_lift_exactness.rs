@@ -313,6 +313,6 @@ fn writeback_with_the_base_as_the_stored_register_is_unknown() {
     // str w0, [x0, #4]! (.inst 0xb8004c00): the result is not defined.
     assert_eq!(
         lines([0x00, 0x4c, 0x00, 0xb8]),
-        ["/* unknown: str */", "x0 = unknown(str);"]
+        ["/* unknown: str */", "x0 = unknown(str);", "return x0;"]
     );
 }

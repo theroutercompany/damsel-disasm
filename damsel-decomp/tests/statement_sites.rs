@@ -347,7 +347,7 @@ fn x86_64_statement_lines_name_their_instructions() {
     );
     // The jump that ends a block.
     assert_eq!(only_line(&pseudocode, "goto sub_2012f6;"), [0x2012f2]);
-    assert_eq!(only_line(&pseudocode, "return;"), [0x2012fc]);
+    assert_eq!(only_line(&pseudocode, "return eax;"), [0x2012fc]);
 
     // sample_main (0x201310): a load, a store and two calls.
     let pseudocode = render(&elf_function("elf-x86_64-sample", "sample_main"));
@@ -406,7 +406,7 @@ fn arm64_statement_lines_name_their_instructions() {
     assert_eq!(only_line(&pseudocode, "sub_2102d4(x0 /* inferred: 1 args */);"), [0x210304]);
     assert_eq!(only_line(&pseudocode, "w21 = (w21 + 0x1);"), [0x210308]);
     assert_eq!(only_line(&pseudocode, "goto sub_210320;"), [0x210318]);
-    assert_eq!(only_line(&pseudocode, "return;"), [0x210330]);
+    assert_eq!(only_line(&pseudocode, "return w0;"), [0x210330]);
     // Both loads of one `ldp` come from it.
     assert_eq!(
         only_line(&pseudocode, "x20 = *(uint64_t *)(sp + 0x20);"),
@@ -611,7 +611,7 @@ fn do_while_lines_stand_for_their_instructions() {
         [0x1006],
         "{text:#?}"
     );
-    assert_eq!(only_line(&pseudocode, "return;"), [0x1008], "{text:#?}");
+    assert_eq!(only_line(&pseudocode, "return; /* rax not set in this block */"), [0x1008], "{text:#?}");
     // `do {` belongs to the branch that closes the loop.
     assert_eq!(only_line(&pseudocode, "do {"), [0x1006], "{text:#?}");
 }
@@ -940,7 +940,7 @@ fn writeback_statements_take_the_site_of_their_instruction() {
             ("x0 = *(uint64_t *)(x1);".to_string(), vec![0x1000]),
             ("x2 = *(uint64_t *)(x3);".to_string(), vec![0x1004]),
             ("x3 = (arg3 + 0x10);".to_string(), vec![0x1004]),
-            ("return;".to_string(), vec![0x1008]),
+            ("return x0;".to_string(), vec![0x1008]),
         ]
     );
 }
@@ -1153,7 +1153,7 @@ fn a_statement_whose_text_looks_like_a_keyword_keeps_its_kind() {
             ("return();", "stmt"),
             ("goto();", "stmt"),
             ("L_1000:();", "stmt"),
-            ("return;", "return"),
+            ("return x0; /* callee result, if it returns one */", "return"),
             ("}", "end"),
         ]
     );

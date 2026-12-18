@@ -453,7 +453,7 @@ fn decompile_command_renders_pseudocode_with_provenance() {
     let lines = body["pseudocode"]["lines"].as_array().unwrap();
     let texts: Vec<&str> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
     assert!(texts.iter().any(|t| t.trim().starts_with("_exported_sum(")));
-    assert!(texts.iter().any(|t| *t == "return;"));
+    assert!(texts.iter().any(|t| t.starts_with("return")));
     // cset now models as a conditional-set assignment (6.14) — the
     // adrp unknown from earlier versions is also gone.
     assert!(texts.iter().any(|t| t.contains("cond:")));
@@ -556,7 +556,7 @@ fn decompile_elf_function_via_x86_lift() {
         texts.iter().any(|t| t.contains("sub_f7(")),
         "got: {texts:?}"
     );
-    assert!(texts.iter().any(|t| *t == "return;"));
+    assert!(texts.iter().any(|t| t.starts_with("return")));
     // push/pop model as stack stores (6.16).
     assert!(texts.iter().any(|t| t.contains("*(uint64_t *)(sp")));
 }
