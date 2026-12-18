@@ -19,6 +19,12 @@ const MAX_ROW_LIMIT: usize = 1000;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 /// Smallest `max_bytes` a call may give.
 const MIN_MAX_BYTES: usize = 1024;
+/// Fewest bytes one function takes in a `query` answer, a lower bound
+/// (`{"address":"0x401000","name":"f"}` is 35); the walk of a `query` stops
+/// at the nodes that many bytes allow.
+const MIN_NODE_BYTES: usize = 24;
+/// Most nodes the CLI walks (`--max-nodes`).
+const QUERY_MAX_NODES: usize = 1_000_000;
 /// Appended to a plain-text result that was cut to `max_bytes`.
 const TEXT_TRUNCATION_MARK: &str = "\n[truncated by max_bytes]";
 
@@ -404,13 +410,16 @@ fn handle_list_tools() -> Value {
                     },
                     "required": ["project"]
                 })),
-                tool("damsel_query", "Query the call graph: shortest path between functions, reachability, or direct callers", json!({
+                tool("damsel_query", "Query the call graph: shortest path between functions, reachability, or the callers or callees of a function (a tree to a depth)", json!({
                     "type": "object",
                     "properties": {
                         "project": { "type": "string", "description": "Path to the .damsel directory or target" },
                         "from": { "type": "string", "description": "Source function (0xADDR or name; renames included)" },
                         "to": { "type": "string", "description": "Sink function (0xADDR or name)" },
-                        "callers_of": { "type": "string", "description": "List direct callers of this function instead" },
+                        "callers_of": { "type": "string", "description": "List the callers of this function instead (0xADDR or name)" },
+                        "callees_of": { "type": "string", "description": "List the callees of this function instead (0xADDR or name); not with callers_of" },
+                        "depth": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Levels of callers_of/callees_of to follow, 1 to 32 (default 1); above 1 the answer is a tree" },
+                        "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Most functions in a callers_of/callees_of answer, 1 to 1000000. Without it depth 1 lists every function, and a deeper answer stops at the nodes max_bytes can show (about max_bytes / 24). A larger value is lowered to that bound for depth above 1, and omitted_rows then counts only the nodes the walk reached" },
                         "taint_from": { "type": "string", "description": "Taint source: function whose parameters are the taint source" },
                         "taint_to": { "type": "string", "description": "Taint sink: does the source reach this function's parameters?" }
                     },
@@ -455,7 +464,7 @@ fn handle_list_tools() -> Value {
             entry["inputSchema"]["properties"]["max_bytes"] = json!({
                 "type": "integer",
                 "minimum": MIN_MAX_BYTES,
-                "description": "Largest result text in bytes (default 65536); the reply holds the same document once more as structuredContent. A larger result loses rows from the end of its largest list, then the end of its longest text, and carries `truncated: true` with `omitted_rows` or `omitted_bytes`."
+                "description": "Largest result text in bytes (default 65536); the reply holds the same document once more as structuredContent. A larger result loses rows from the end of its largest list (a call tree loses its last nodes, level by level, `omitted_rows` counting them under `/tree`), then the end of its longest text, and carries `truncated: true` with `omitted_rows` or `omitted_bytes`."
             });
         }
     }
@@ -518,6 +527,11 @@ fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
             && number < minimum
         {
             return Err(format!("argument `{name}` must be at least {minimum}"));
+        }
+        if let (Some(maximum), Some(number)) = (declared["maximum"].as_f64(), value.as_f64())
+            && number > maximum
+        {
+            return Err(format!("argument `{name}` must be at most {maximum}"));
         }
     }
     Ok(())
@@ -616,16 +630,35 @@ fn call_tool(name: &str, arguments: &Value, state: &mut McpState) -> Result<Stri
         }
         "damsel_query" => {
             let mut options = Vec::new();
+            let present = |key: &str| arguments.get(key).and_then(|v| v.as_str()).is_some();
             for (key, flag) in [
                 ("from", "--from"),
                 ("to", "--to"),
                 ("callers_of", "--callers-of"),
+                ("callees_of", "--callees-of"),
                 ("taint_from", "--taint-from"),
                 ("taint_to", "--taint-to"),
             ] {
                 if let Some(value) = arguments.get(key).and_then(|v| v.as_str()) {
                     options.push(format!("{flag}={value}"));
                 }
+            }
+            let depth = get_usize(arguments, "depth");
+            if let Some(depth) = depth {
+                options.push(format!("--depth={depth}"));
+            }
+            // A tree answer is read whole, so the walk stops at the nodes
+            // the byte bound can show: a bigger answer would be cut anyway.
+            // A depth-1 list is bounded by the functions of the program and
+            // keeps the CLI's own bound, so its omitted count stays exact.
+            let mut max_nodes = get_usize(arguments, "max_nodes");
+            if (present("callers_of") || present("callees_of")) && depth.unwrap_or(1) > 1 {
+                let max_bytes = get_usize(arguments, "max_bytes").unwrap_or(DEFAULT_MAX_BYTES);
+                let byte_bound = (max_bytes / MIN_NODE_BYTES + 1).min(QUERY_MAX_NODES);
+                max_nodes = Some(max_nodes.map_or(byte_bound, |n| n.min(byte_bound)));
+            }
+            if let Some(max_nodes) = max_nodes {
+                options.push(format!("--max-nodes={max_nodes}"));
             }
             run_cli("query", &options, &[get_str(arguments, "project")])
         }
@@ -686,6 +719,25 @@ fn shrink_to_fit(document: &mut Value, max_bytes: usize, original_len: usize) {
 
         let mut largest: Option<(String, usize)> = None;
         find_largest_array(document, &mut String::new(), &mut largest);
+        // A tree loses its last nodes, level by level, not whole subtrees.
+        if largest
+            .as_ref()
+            .is_some_and(|(pointer, _)| pointer.starts_with("/tree/children"))
+        {
+            let tree_size = document["tree"].to_string().len();
+            let nodes = tree_nodes(&document["tree"]);
+            if nodes > 1 {
+                // The last nodes are the smallest, so the average
+                // under-drops and the next round drops the rest.
+                let average = (tree_size / nodes).max(1);
+                let drop = (excess.div_ceil(average)).clamp(1, nodes - 1);
+                keep_first_nodes(&mut document["tree"], nodes - drop);
+                *omitted_rows.entry("/tree".to_string()).or_insert(0) += drop as u64;
+                document["truncated"] = json!(true);
+                document["omitted_rows"] = json!(omitted_rows);
+                continue;
+            }
+        }
         let rows = largest
             .as_ref()
             .and_then(|(pointer, _)| document.pointer_mut(pointer))
@@ -738,6 +790,65 @@ fn shrink_to_fit(document: &mut Value, max_bytes: usize, original_len: usize) {
         }
         *document = short;
         return;
+    }
+}
+
+/// Nodes of a tree of `{children: [...]}` objects, the root included.
+fn tree_nodes(node: &Value) -> usize {
+    1 + node
+        .get("children")
+        .and_then(Value::as_array)
+        .map_or(0, |children| children.iter().map(tree_nodes).sum())
+}
+
+/// Keep the first `keep` (at least 1) nodes of a tree in breadth-first
+/// order: every level above a cut level, and the first nodes of the cut
+/// level. A node's parent is always kept.
+fn keep_first_nodes(tree: &mut Value, keep: usize) {
+    fn count(node: &Value, level: usize, per_level: &mut Vec<usize>) {
+        if per_level.len() <= level {
+            per_level.resize(level + 1, 0);
+        }
+        per_level[level] += 1;
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                count(child, level + 1, per_level);
+            }
+        }
+    }
+    /// `node` is on `level`; the children of the level before `cut_level`
+    /// are cut to the `quota`, and the kept ones lose their own.
+    fn cut(node: &mut Value, level: usize, cut_level: usize, quota: &mut usize) {
+        let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
+            return;
+        };
+        if level + 1 == cut_level {
+            let allowed = (*quota).min(children.len());
+            children.truncate(allowed);
+            *quota -= allowed;
+            for child in children.iter_mut() {
+                child["children"] = json!([]);
+            }
+        } else {
+            for child in children.iter_mut() {
+                cut(child, level + 1, cut_level, quota);
+            }
+        }
+    }
+    let mut per_level = Vec::new();
+    count(tree, 0, &mut per_level);
+    let mut left = keep.max(1);
+    let mut cut_level = per_level.len();
+    for (level, &width) in per_level.iter().enumerate() {
+        if width > left {
+            cut_level = level;
+            break;
+        }
+        left -= width;
+    }
+    if cut_level < per_level.len() {
+        let mut quota = left;
+        cut(tree, 0, cut_level, &mut quota);
     }
 }
 
@@ -1284,5 +1395,57 @@ fn run_cli(command: &str, options: &[String], positionals: &[&str]) -> Result<St
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod keep_first_nodes_tests {
+    use super::*;
+
+    fn node(name: &str, children: Vec<Value>) -> Value {
+        json!({ "name": name, "children": children })
+    }
+
+    fn names(tree: &Value, out: &mut Vec<String>) {
+        out.push(tree["name"].as_str().unwrap().to_string());
+        for child in tree["children"].as_array().unwrap() {
+            names(child, out);
+        }
+    }
+
+    /// root -> a(a1, a2), b(b1)
+    fn sample() -> Value {
+        node(
+            "r",
+            vec![
+                node("a", vec![node("a1", vec![]), node("a2", vec![])]),
+                node("b", vec![node("b1", vec![])]),
+            ],
+        )
+    }
+
+    fn kept(keep: usize) -> Vec<String> {
+        let mut tree = sample();
+        keep_first_nodes(&mut tree, keep);
+        let mut found = Vec::new();
+        names(&tree, &mut found);
+        assert_eq!(found.len(), tree_nodes(&tree));
+        found
+    }
+
+    #[test]
+    fn keeps_whole_levels_then_the_first_nodes_of_the_cut_level() {
+        assert_eq!(kept(1), ["r"]);
+        assert_eq!(kept(2), ["r", "a"]);
+        assert_eq!(kept(3), ["r", "a", "b"]);
+        assert_eq!(kept(4), ["r", "a", "a1", "b"]);
+        assert_eq!(kept(5), ["r", "a", "a1", "a2", "b"]);
+        assert_eq!(kept(6), ["r", "a", "a1", "a2", "b", "b1"]);
+        assert_eq!(kept(99), ["r", "a", "a1", "a2", "b", "b1"]);
+    }
+
+    #[test]
+    fn never_cuts_the_root() {
+        assert_eq!(kept(0), ["r"]);
     }
 }

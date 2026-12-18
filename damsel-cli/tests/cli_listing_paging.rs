@@ -1244,11 +1244,11 @@ fn concurrent_first_listings_agree() {
 }
 
 /// An index whose freshness check passes but one of whose tables is
-/// damaged: the default mode and `require` report it, naming the index;
-/// neither answers from the facts.
-#[test]
-fn a_damaged_index_table_is_an_error_not_a_scan() {
-    let dir = scratch_dir("damaged");
+/// damaged (a page of it, or the table itself): the default mode and
+/// `require` answer as they did before, from an index that the read
+/// rebuilt, and the index is fresh again afterwards.
+fn a_damaged_index_table_is_rebuilt_and_answers(drop_table: bool) {
+    let dir = scratch_dir(if drop_table { "dropped" } else { "damaged" });
     let target = analyzed_fixture(&dir, "arm64-symbolized");
     let project_dir = project_dir_of(&target);
     // A function with callers, so the JSON rows name their functions.
@@ -1271,44 +1271,103 @@ fn a_damaged_index_table_is_an_error_not_a_scan() {
         (true, args(&["functions", "--name", "main"])),
         (true, args(&["xrefs", "--to", &called])),
     ];
+    let expected: Vec<Output> = listings
+        .iter()
+        .map(|(json, listing)| run(&target, Mode::Unset, *json, listing))
+        .collect();
     let nav_file = project_dir.join("nav.db");
-    let (page_size, root): (u64, u64) = {
-        let conn = rusqlite::Connection::open(&nav_file).unwrap();
-        let page_size = conn
-            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
-            .unwrap();
-        let root = conn
-            .query_row(
-                "SELECT rootpage FROM sqlite_master WHERE name = 'nav_function'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap();
-        (page_size as u64, root as u64)
-    };
-    assert!(!project_dir.join("nav.db-wal").exists());
-    let mut bytes = std::fs::read(&nav_file).unwrap();
+    for ((json, listing), want) in listings.iter().zip(&expected) {
+        for mode in [Mode::Unset, Mode::Require] {
+            damage_index(&nav_file, "nav_function", drop_table);
+            let out = run(&target, mode, *json, listing);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{mode:?} {listing:?}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(text(&out.stdout), text(&want.stdout), "{mode:?} {listing:?}");
+            let store = open_project(&project_dir);
+            assert!(
+                matches!(nav::open_fresh(&store), Ok(Ok(_))),
+                "{mode:?} {listing:?}: the index is fresh again"
+            );
+        }
+    }
+}
+
+/// Damage the index so that its key still matches: drop `table`, or
+/// overwrite its root page.
+fn damage_index(nav_file: &Path, table: &str, drop_table: bool) {
+    let conn = rusqlite::Connection::open(nav_file).unwrap();
+    if drop_table {
+        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        return;
+    }
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .unwrap() as u64;
+    let root: u64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+            [table],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as u64;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+    let mut bytes = std::fs::read(nav_file).unwrap();
     let start = ((root - 1) * page_size) as usize;
     bytes[start..start + page_size as usize].fill(0xff);
-    std::fs::write(&nav_file, bytes).unwrap();
+    std::fs::write(nav_file, bytes).unwrap();
+}
 
-    for (json, listing) in &listings {
-        let out = run(&target, Mode::Unset, *json, listing);
-        assert_eq!(out.status.code(), Some(1), "{listing:?}");
-        assert_eq!(text(&out.stdout), "", "{listing:?}");
+#[test]
+fn a_corrupt_index_page_is_rebuilt_and_answers() {
+    a_damaged_index_table_is_rebuilt_and_answers(false);
+}
+
+/// `explain`, `inspect` and `disasm --function` read the index through a
+/// resolver, after its open check: a corrupt page of `nav_xref` is found
+/// by a later read. The call rebuilds the index and answers as before, and
+/// the index is fresh again.
+#[test]
+fn explain_inspect_and_disasm_rebuild_a_damaged_xref_table() {
+    let dir = scratch_dir("resolver-readers");
+    let target = analyzed_fixture(&dir, "arm64-symbolized");
+    let project_dir = project_dir_of(&target);
+    let functions = json_of(&target, Mode::Off, &args(&["functions", "--name", "main"]));
+    let address = functions["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| string_field(row, "address"))
+        .next()
+        .expect("main");
+    let commands = [
+        args(&["explain", &address]),
+        args(&["inspect", &address]),
+        args(&["disasm", "--function", &address]),
+    ];
+    let nav_file = project_dir.join("nav.db");
+    for command in &commands {
+        let want = run(&target, Mode::Unset, true, command);
+        assert_eq!(want.status.code(), Some(0), "{command:?}: {}", text(&want.stderr));
+        damage_index(&nav_file, "nav_xref", false);
+        let out = run(&target, Mode::Unset, true, command);
+        assert_eq!(out.status.code(), Some(0), "{command:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), text(&want.stdout), "{command:?}");
+        let store = open_project(&project_dir);
         assert!(
-            text(&out.stderr).contains("DAMSEL_NAV_INDEX=off"),
-            "{listing:?}: {}",
-            text(&out.stderr)
-        );
-        let out = run(&target, Mode::Require, *json, listing);
-        assert_eq!(out.status.code(), Some(1), "{listing:?}");
-        assert!(
-            text(&out.stderr).contains("store_error"),
-            "{listing:?}: {}",
-            text(&out.stderr)
+            matches!(nav::open_fresh(&store), Ok(Ok(_))),
+            "{command:?}: the index is fresh again"
         );
     }
+}
+
+#[test]
+fn a_dropped_index_table_is_rebuilt_and_answers() {
+    a_damaged_index_table_is_rebuilt_and_answers(true);
 }
 
 /// `search` without `string` in `--kind` does not load the target binary:

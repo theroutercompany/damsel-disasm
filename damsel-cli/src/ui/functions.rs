@@ -314,7 +314,7 @@ pub(super) async fn project_functions(
     } else {
         // From the navigation index, brought up to date first; when it
         // cannot be had the answer is an error, not a scan of the facts.
-        damsel_project::nav::open_for_reader(&store).and_then(|nav| indexed_page(&nav, &request))
+        damsel_project::nav::read_for_reader(&store, |nav| indexed_page(nav, &request))
     };
     let (mut rows, total) = match found {
         Ok(found) => found,
