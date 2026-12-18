@@ -420,7 +420,8 @@ const DESCENDANT_KILL: Duration = Duration::from_secs(3);
 /// After a run that was stopped: every child of this process that was
 /// not there before the run (and is not `perf`) is a descendant of the
 /// program that lost its parent. Send each SIGTERM, then SIGKILL after a
-/// grace, and reap them. A run that ended by itself does not come here.
+/// grace (at once to one first seen after the grace), and reap them. A
+/// run that ended by itself does not come here.
 fn end_descendants(before: &[Process], perf: u32) {
     let me = std::process::id();
     sweep_descendants(
@@ -452,21 +453,30 @@ fn sweep_descendants(
     let mut told: Vec<Process> = Vec::new();
     loop {
         let mut alive = Vec::new();
+        let mut reaped = false;
         for process in list() {
             if reap(process.pid) {
+                reaped = true;
                 continue;
             }
             alive.push(process);
         }
-        if alive.is_empty() || started.elapsed() > grace + kill {
+        // A child that ended after the list was read is reaped in this
+        // pass, and its own children became children of this process after
+        // the read, so they are not in the list. Only a pass that reaped
+        // nothing and found nothing alive shows that none is left.
+        if (alive.is_empty() && !reaped) || started.elapsed() > grace + kill {
             return;
         }
+        let late = started.elapsed() > grace;
         for process in alive {
-            if !told.contains(&process) {
+            if late {
+                // Also one first seen now: one that starts a successor on
+                // each termination signal is otherwise never killed.
+                signal(process, Signal::Kill);
+            } else if !told.contains(&process) {
                 told.push(process);
                 signal(process, Signal::Term);
-            } else if started.elapsed() > grace {
-                signal(process, Signal::Kill);
             }
         }
         std::thread::sleep(poll);
