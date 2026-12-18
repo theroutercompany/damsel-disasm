@@ -646,27 +646,17 @@ fn returned_value(
         return ReturnedValue::Merged;
     }
     match start.checked_sub(1).map(|previous| &statements[previous]) {
-        Some(IrStatement::Call { target, .. }) => {
-            let returns = match target {
-                IrCallTarget::Named {
-                    name,
-                    origin: CallOrigin::MachOImport | CallOrigin::ElfImport,
-                    ..
-                } => crate::prototypes::prototype(name).map(|prototype| prototype.returns),
-                _ => None,
-            };
-            match returns {
-                Some(crate::prototypes::Returns::Void) => ReturnedValue::Void,
-                Some(crate::prototypes::Returns::Bits(bits)) => ReturnedValue::CallResult {
-                    known: true,
-                    bits: Some(bits),
-                },
-                None => ReturnedValue::CallResult {
-                    known: false,
-                    bits: None,
-                },
-            }
-        }
+        Some(IrStatement::Call { target, .. }) => match call_returns(target) {
+            Some(crate::prototypes::Returns::Void) => ReturnedValue::Void,
+            Some(crate::prototypes::Returns::Bits(bits)) => ReturnedValue::CallResult {
+                known: true,
+                bits: Some(bits),
+            },
+            None => ReturnedValue::CallResult {
+                known: false,
+                bits: None,
+            },
+        },
         // The block writes the register but not in this segment (an unknown
         // instruction or an entry sits between): the value is not the
         // register's start value either.
@@ -675,17 +665,34 @@ fn returned_value(
     }
 }
 
-/// Whether any statement writes the return register (any view of it).
+/// What the prototype table says a call returns; `None` when it is not known.
+fn call_returns(target: &IrCallTarget) -> Option<crate::prototypes::Returns> {
+    match target {
+        IrCallTarget::Named {
+            name,
+            origin: CallOrigin::MachOImport | CallOrigin::ElfImport,
+            ..
+        } => crate::prototypes::prototype(name).map(|prototype| prototype.returns),
+        _ => None,
+    }
+}
+
+/// Whether any statement writes the return register (any view of it), or is
+/// a call that may return a value.
 fn writes_return_register(statements: &[IrStatement], arm64: bool) -> bool {
     use crate::registers::{Register, classify};
     let register = if arm64 { "x0" } else { "rax" };
-    statements.iter().any(|statement| {
-        let (IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. }) =
-            statement
-        else {
-            return false;
-        };
-        matches!(classify(destination), Register::View(view) if view.canonical == register)
+    statements.iter().any(|statement| match statement {
+        // A call whose prototype is not void (or not known) may leave a
+        // value in the register, even when an unknown instruction or a
+        // join keeps the `ret` from reading it as the call result.
+        IrStatement::Call { target, .. } => {
+            !matches!(call_returns(target), Some(crate::prototypes::Returns::Void))
+        }
+        IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. } => {
+            matches!(classify(destination), Register::View(view) if view.canonical == register)
+        }
+        _ => false,
     })
 }
 
