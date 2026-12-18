@@ -1868,12 +1868,26 @@ fn a_damaged_name_index_is_rebuilt_for_a_name_target() {
         .iter()
         .map(|(command, rest)| project.text(Mode::Default, command, rest))
         .collect();
-    let index = project.dir.join("nav.db");
+    // Each command meets the damage itself, rebuilds the index and answers
+    // as it did before the damage.
+    for ((command, rest), before) in runs.iter().zip(&before) {
+        damage_name_index(&project.dir.join("nav.db"));
+        let after = project.text(Mode::Default, command, rest);
+        assert_eq!(after.code, Some(0), "{command}: {after:?}");
+        assert!(!after.stdout.is_empty(), "{command}: {after:?}");
+        assert_eq!(after.stdout, before.stdout, "{command}");
+    }
+}
+
+/// Overwrite the root page of `nav_function_name` in the index at `index`,
+/// so that only a lookup by name sees the damage.
+fn damage_name_index(index: &std::path::Path) {
+    let dir = index.parent().unwrap();
     for side in ["nav.db-wal", "nav.db-shm"] {
-        let _ = std::fs::remove_file(project.dir.join(side));
+        let _ = std::fs::remove_file(dir.join(side));
     }
     let (page, page_size): (i64, i64) = {
-        let conn = rusqlite::Connection::open(&index).unwrap();
+        let conn = rusqlite::Connection::open(index).unwrap();
         let page = conn
             .query_row(
                 "SELECT rootpage FROM sqlite_master WHERE name = 'nav_function_name'",
@@ -1886,19 +1900,9 @@ fn a_damaged_name_index_is_rebuilt_for_a_name_target() {
             .unwrap();
         (page, size)
     };
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        let mut file = std::fs::OpenOptions::new().write(true).open(&index).unwrap();
-        file.seek(SeekFrom::Start(((page - 1) * page_size) as u64))
-            .unwrap();
-        file.write_all(&vec![0xAA; page_size as usize]).unwrap();
-    }
-    // The first command finds the damage, rebuilds the index and answers;
-    // each answers as it did before the damage.
-    for ((command, rest), before) in runs.iter().zip(&before) {
-        let after = project.text(Mode::Default, command, rest);
-        assert_eq!(after.code, Some(0), "{command}: {after:?}");
-        assert!(!after.stdout.is_empty(), "{command}: {after:?}");
-        assert_eq!(after.stdout, before.stdout, "{command}");
-    }
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().write(true).open(index).unwrap();
+    file.seek(SeekFrom::Start(((page - 1) * page_size) as u64))
+        .unwrap();
+    file.write_all(&vec![0xAA; page_size as usize]).unwrap();
 }
