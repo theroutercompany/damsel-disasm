@@ -374,31 +374,37 @@ fn neighbours(
     start: u64,
     bound: Option<(u64, u64)>,
 ) -> Result<Neighbours, damsel_project::StoreError> {
-    if let Some(index) = resolver.index() {
-        let mut targets = BTreeSet::new();
-        if let Some((from, end)) = bound {
-            let mut after: Option<XrefCursor> = None;
-            loop {
-                let page = index.xrefs_from(from, end - 1, after, 4096)?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.cursor);
-                targets.extend(page.iter().filter_map(|xref| data_target(&xref.target)));
+    let read =
+        |index: &damsel_project::nav::Nav| -> Result<Neighbours, damsel_project::StoreError> {
+            let mut targets = BTreeSet::new();
+            if let Some((from, end)) = bound {
+                let mut after: Option<XrefCursor> = None;
+                loop {
+                    let page = index.xrefs_from(from, end - 1, after, 4096)?;
+                    let Some(last) = page.last() else { break };
+                    after = Some(last.cursor);
+                    targets.extend(page.iter().filter_map(|xref| data_target(&xref.target)));
+                }
             }
-        }
-        let mut strings = Vec::new();
-        for target in targets {
-            if let Some(string) = index
-                .string_at_or_before(target)?
-                .filter(|string| string.address == target)
-            {
-                strings.push(string);
+            let mut strings = Vec::new();
+            for target in targets {
+                if let Some(string) = index
+                    .string_at_or_before(target)?
+                    .filter(|string| string.address == target)
+                {
+                    strings.push(string);
+                }
             }
-        }
-        return Ok(Neighbours {
-            callers: index.callers(start)?,
-            callees: index.callees(start)?,
-            strings,
-        });
+            Ok(Neighbours {
+                callers: index.callers(start)?,
+                callees: index.callees(start)?,
+                strings,
+            })
+        };
+    // Damage of the index is reported, and the read runs once more on the
+    // index built again.
+    if let Some(neighbours) = resolver.read_index(read) {
+        return neighbours;
     }
 
     let facts = store.facts_of_kinds(&["function_bound", "xref", "string", "string_class"])?;

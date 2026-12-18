@@ -208,7 +208,8 @@ fn handle_neighbours(
     let (address, index) = resolve_with_index(store, mode, target)?;
     let found = neighbourhood_on(
         store,
-        index.as_ref(),
+        mode,
+        index,
         address,
         direction,
         depth,

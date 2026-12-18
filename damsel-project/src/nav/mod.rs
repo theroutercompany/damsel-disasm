@@ -153,18 +153,153 @@ pub fn open_for_reader(store: &SqliteStore) -> Result<Nav, StoreError> {
     })
 }
 
+/// Run `read` on the index of `store`, brought up to date first
+/// ([`open_for_reader`]). When the read hits damage of the index (a
+/// corrupt page, a file that is not a database, a missing nav table or
+/// column; see [`Nav::report`]) the index is invalidated, built again by
+/// the reopen, and `read` runs once more on the new index. Damage the
+/// second time, or an error of another cause, is the error of the call:
+/// [`StoreError::IndexDamaged`] for damage, which names the index and
+/// `damsel index --force`. The facts are never read instead.
+///
+/// `read` runs twice at most, so it must not have effects that cannot
+/// be repeated.
+pub fn read_for_reader<T>(
+    store: &SqliteStore,
+    mut read: impl FnMut(&Nav) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let nav = open_for_reader(store)?;
+    match read(&nav).map_err(|error| nav.report(error)) {
+        Err(StoreError::IndexDamaged(_)) => {
+            // The index is stale now: the reopen builds it again.
+            drop(nav);
+            let nav = open_for_reader(store)?;
+            read(&nav).map_err(|error| nav.report(error))
+        }
+        other => other,
+    }
+}
+
+/// The text of [`StoreError::IndexDamaged`].
+fn damaged_text(cause: &dyn std::fmt::Display) -> String {
+    format!("the navigation index is damaged: {cause}; run `damsel index --force` to rebuild it")
+}
+
+/// True for an error that a missing or changed nav table or column causes:
+/// the index opened and its key matched, but it is not what this build
+/// wrote.
+fn names_nav_table(error: &rusqlite::Error) -> bool {
+    let text = error.to_string();
+    (text.starts_with("no such table:") || text.starts_with("no such column:"))
+        && (text.contains("nav_") || text.contains("name_fts"))
+}
+
+/// Whether the result of a quick check of the index says it is damaged.
+fn check_found_damage(result: Result<String, rusqlite::Error>) -> bool {
+    match result {
+        Ok(result) => result != "ok",
+        // A check that cannot run (busy, say) found nothing; one that
+        // fails on damage found it.
+        Err(error) => is_damaged(&error),
+    }
+}
+
 /// An open, fresh navigation index.
 pub struct Nav {
     conn: Connection,
+    /// The key of the project state that the index held when this
+    /// connection opened it, and the token of the build that wrote it:
+    /// [`Nav::invalidate`] deletes that key only while both are unchanged,
+    /// so that an index another process built since is kept, also one
+    /// built again from the same project state.
+    key: Option<String>,
+    built: Option<String>,
 }
 
 impl Nav {
+    fn over(conn: Connection) -> Self {
+        let key = nav_key(&conn).ok().flatten();
+        let built = key.as_ref().and_then(|_| {
+            conn.query_row("SELECT value FROM nav_meta WHERE key = 'built'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+        });
+        Nav { conn, key, built }
+    }
+
     /// True when the project has a function under a spelling of its
     /// address other than `{:#x}`. A reader that looks one function up by
     /// the object key as every producer writes it does not see that
     /// spelling.
     pub fn other_spellings(&self) -> Result<bool, StoreError> {
         Ok(!patches(&self.conn)?)
+    }
+
+    /// Tell whether `error`, which a read of this index returned, is
+    /// damage of the index itself, by what this connection finds:
+    /// a missing nav table or column is; a corrupt page or a file that is
+    /// not a database is only when a quick check of this index fails too,
+    /// so that the same error of `project.db` is not taken for it.
+    fn is_damaged_by(&self, error: &StoreError) -> bool {
+        let StoreError::Sqlite(error) = error else {
+            return false;
+        };
+        if names_nav_table(error) {
+            return true;
+        }
+        if !is_damaged(error) {
+            return false;
+        }
+        check_found_damage(
+            self.conn
+                .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)),
+        )
+    }
+
+    /// Make the next open of the index build it again, without removing
+    /// the file under another connection: the key of the project state is
+    /// deleted, so that the index is stale for everyone, but only while it
+    /// still is the key this connection read, written by the same build.
+    /// Another process that built the index again meanwhile wrote a new
+    /// build token (and maybe a new key), which stays.
+    ///
+    /// The wait for a busy file is short. A busy index is being written
+    /// by a builder, which leaves a fresh index; nothing is unlinked then.
+    /// A file that cannot be written at all (not a database, a damaged
+    /// page of the key) is left to the next open, which removes and builds
+    /// it as `ensure` does for any file that does not open.
+    fn invalidate(&self) {
+        let Some(key) = &self.key else {
+            return;
+        };
+        let _ = self.conn.busy_timeout(INVALIDATE_WAIT);
+        // An index from before build tokens has none: the key alone decides.
+        let _ = self.conn.execute(
+            "DELETE FROM nav_meta WHERE key = 'key' AND value = ?1
+               AND (SELECT value FROM nav_meta WHERE key = 'built') IS ?2",
+            rusqlite::params![key, self.built],
+        );
+        let _ = self.conn.busy_timeout(BUSY_WAIT);
+    }
+
+    /// Classify an error that a read of this index returned. For damage of
+    /// the index the index is invalidated, so that the next open builds it
+    /// again, and the result is the [`StoreError::IndexDamaged`] that names
+    /// the index and `damsel index --force`. Any other error (also an error
+    /// of `project.db`) is given back unchanged.
+    ///
+    /// A reader that cannot rebuild and retry in place (see
+    /// [`read_for_reader`] for one that can) returns this as its error;
+    /// its next call then finds the index built again.
+    pub fn report(&self, error: StoreError) -> StoreError {
+        if matches!(error, StoreError::IndexDamaged(_)) || !self.is_damaged_by(&error) {
+            return error;
+        }
+        self.invalidate();
+        StoreError::IndexDamaged(damaged_text(&error))
     }
 
     /// A key of what this index holds: the project state it was built
@@ -462,7 +597,7 @@ fn probe(store: &SqliteStore, display: Option<&str>) -> Result<Result<Nav, NotRe
             // From here on it is an index connection like any other.
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
             conn.busy_timeout(BUSY_WAIT)?;
-            Ok(Ok(Nav { conn }))
+            Ok(Ok(Nav::over(conn)))
         }
         Ok(None) => Ok(Err(NotReady::Stale)),
         Err(error) => Ok(Err(match error.sqlite_error_code() {
@@ -570,6 +705,9 @@ fn is_damaged(error: &rusqlite::Error) -> bool {
 /// How long a connection to the index waits for a busy file.
 const BUSY_WAIT: Duration = Duration::from_secs(600);
 
+/// How long an invalidation waits for a busy index.
+const INVALIDATE_WAIT: Duration = Duration::from_millis(500);
+
 /// Time left until `deadline`.
 fn left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
@@ -673,7 +811,7 @@ fn ensure_at(
     let conn = connect(path, deadline)?;
     if !force && is_fresh(&conn, &store_key(store)?, shows)? {
         conn.busy_timeout(BUSY_WAIT)?;
-        return Ok((Nav { conn }, NavStatus::Fresh));
+        return Ok((Nav::over(conn), NavStatus::Fresh));
     }
     if in_batch {
         return Err(StoreError::Io(std::io::Error::other(
@@ -709,7 +847,7 @@ fn ensure_at(
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
                 conn.busy_timeout(BUSY_WAIT)?;
             }
-            Ok((Nav { conn }, status))
+            Ok((Nav::over(conn), status))
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -846,6 +984,96 @@ mod tests {
             .collect();
         files.sort();
         files
+    }
+
+    /// A built index of an empty project, and the connection of a second
+    /// process to it.
+    fn index_and_other_connection(root: &Path) -> (Nav, Connection) {
+        use crate::{AnalysisProjectMeta, Create, ProjectId, open_store};
+
+        let dir = root.join("p.damsel");
+        std::fs::create_dir(&dir).unwrap();
+        let meta = AnalysisProjectMeta {
+            project_id: ProjectId::new("p"),
+            name: "p".to_string(),
+            analyzer_version: "test".to_string(),
+        };
+        let store = open_store(&dir.join("project.db"), Create::New, &meta).unwrap();
+        let nav = rebuild(&store).unwrap();
+        let other = Connection::open(nav.conn.path().unwrap()).unwrap();
+        (nav, other)
+    }
+
+    fn key_of_index(conn: &Connection) -> Option<String> {
+        conn.query_row("SELECT value FROM nav_meta WHERE key = 'key'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn invalidating_deletes_the_key_this_connection_read() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        assert!(key_of_index(&other).is_some());
+        nav.invalidate();
+        assert_eq!(key_of_index(&other), None);
+    }
+
+    #[test]
+    fn invalidating_keeps_a_key_that_another_connection_wrote() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        // Another process built the index again meanwhile.
+        other
+            .execute("UPDATE nav_meta SET value = 'fresh' WHERE key = 'key'", [])
+            .unwrap();
+        nav.invalidate();
+        assert_eq!(key_of_index(&other).as_deref(), Some("fresh"));
+        assert!(Path::new(nav.conn.path().unwrap()).exists());
+    }
+
+    #[test]
+    fn invalidating_keeps_a_rebuild_of_the_same_state() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        let key = key_of_index(&other);
+        // Another process built the index again from the same project
+        // state: the same key, another build.
+        other
+            .execute(
+                "UPDATE nav_meta SET value = 'another build' WHERE key = 'built'",
+                [],
+            )
+            .unwrap();
+        nav.invalidate();
+        assert_eq!(key_of_index(&other), key, "the fresh build is kept");
+    }
+
+    #[test]
+    fn invalidating_behind_a_writer_neither_waits_nor_unlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let (nav, other) = index_and_other_connection(root.path());
+        // Another process is rebuilding: it holds the write lock.
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        nav.invalidate();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(Path::new(nav.conn.path().unwrap()).exists());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(key_of_index(&other).is_some(), "the key is not deleted");
+    }
+
+    #[test]
+    fn only_a_quick_check_that_says_not_ok_is_damage() {
+        assert!(!check_found_damage(Ok("ok".to_string())));
+        assert!(check_found_damage(Ok("*** in database main ***".to_string())));
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(!check_found_damage(Err(busy)));
     }
 
     #[test]

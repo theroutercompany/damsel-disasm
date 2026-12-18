@@ -15,7 +15,7 @@
 
 use super::common::{
     AnalysisProjectMetaShim, CliRunError, IndexGuard, analyzer_version, map_store_error,
-    resolve_project_dir, resolve_query_target_with,
+    resolve_project_dir, resolve_query_target_with, unique_indexed_name,
 };
 use super::listing_source::{IndexMode, index_error, open_index};
 use crate::output;
@@ -227,8 +227,21 @@ pub(crate) fn resolve_with_index(
         let root = resolve_query_target_with(store, None, target)?;
         return Ok((root, open_index(store, mode)?));
     }
-    let index = open_index(store, mode)?;
-    let root = resolve_query_target_with(store, index.as_ref(), target)?;
+    let mut index = open_index(store, mode)?;
+    // A name lookup that finds the index damaged invalidates it; the index
+    // is opened again (which builds it) and the name looked up once more.
+    let named = |index: &Nav| unique_indexed_name(index, target).map_err(|e| index.report(e));
+    let mut found = index.as_ref().map(named).transpose();
+    if matches!(found, Err(StoreError::IndexDamaged(_))) {
+        drop(index);
+        index = open_index(store, mode)?;
+        found = index.as_ref().map(named).transpose();
+    }
+    let found = found.map_err(|error| index_error(&map_store_error(error).message))?;
+    if let Some(address) = found.flatten() {
+        return Ok((address, index));
+    }
+    let root = resolve_query_target_with(store, None, target)?;
     Ok((root, index))
 }
 
@@ -244,31 +257,42 @@ pub(crate) fn neighbourhood(
     max_nodes: usize,
 ) -> Result<Neighbourhood, CliRunError> {
     let index = open_index(store, mode)?;
-    neighbourhood_on(
-        store,
-        index.as_ref(),
-        root,
-        direction,
-        depth,
-        max_nodes,
-    )
+    neighbourhood_on(store, mode, index, root, direction, depth, max_nodes)
 }
 
 /// [`neighbourhood`] on an index that is already open (`None` for the
-/// facts).
+/// facts). An index that proves damaged on the read is invalidated, opened
+/// again (which builds it) and read once more.
 pub(crate) fn neighbourhood_on(
     store: &StoreHandle,
-    index: Option<&Nav>,
+    mode: IndexMode,
+    index: Option<Nav>,
     root: u64,
     direction: Direction,
     depth: usize,
     max_nodes: usize,
 ) -> Result<Neighbourhood, CliRunError> {
-    if let Some(index) = index {
-        return from_index(index, root, direction, depth, max_nodes)
-            .map_err(|error| index_error(&map_store_error(error).message));
+    let Some(mut index) = index else {
+        return from_facts(store, root, direction, depth, max_nodes);
+    };
+    let mut tried = 0;
+    loop {
+        let found = from_index(&index, root, direction, depth, max_nodes)
+            .map_err(|error| index.report(error));
+        match found {
+            Err(StoreError::IndexDamaged(_)) if tried == 0 => {
+                tried += 1;
+                drop(index);
+                let Some(fresh) = open_index(store, mode)? else {
+                    return from_facts(store, root, direction, depth, max_nodes);
+                };
+                index = fresh;
+            }
+            other => {
+                return other.map_err(|error| index_error(&map_store_error(error).message));
+            }
+        }
     }
-    from_facts(store, root, direction, depth, max_nodes)
 }
 
 fn from_index(
@@ -668,7 +692,8 @@ pub(crate) fn handle_callgraph(
     let (root, index) = resolve_with_index(&store, mode, &args.root)?;
     let found = neighbourhood_on(
         &store,
-        index.as_ref(),
+        mode,
+        index,
         root,
         args.direction,
         depth,

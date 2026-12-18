@@ -14,11 +14,12 @@ GitHub prerelease conventions:
   address (0.3 s to 4 ms on a project with 100,000 functions); the errors
   (unknown, ambiguous, with their suggestions) are unchanged. `summary` already
   did this and is not changed. Effects on the index: with `auto` or
-  `require`, a busy, unopenable or damaged index is now reported
-  (`store_error`) before an unknown or ambiguous name (`function_not_found`,
-  `ambiguous_function`), because the index is opened and read first; with
-  `auto`, an unknown name now builds a missing index, as any successful
-  query does.
+  `require`, a busy or unopenable index is now reported (`store_error`)
+  before an unknown or ambiguous name (`function_not_found`,
+  `ambiguous_function`), because the index is opened and read first; a
+  damaged index is rebuilt and the name looked up once more, as other
+  readers do; with `auto`, an unknown name now builds a missing index, as
+  any successful query does.
   The JSON of `query` trees and `callgraph` is written as it is produced with
   the same bytes: a 1,000,000-node answer peaks at 80 MB, not 1.8 GB.
   The MCP tool `damsel_query` takes `callees_of`, `depth` (1 to 32) and
@@ -30,6 +31,19 @@ GitHub prerelease conventions:
   only its root.
 
 ### Fixed
+- A navigation index that opens but has a damaged page or a missing table
+  is built again when a read finds it, and the same call reads once more
+  from the new index (listings, `explain`, `inspect`, the comments of
+  `disasm` and the other readers of the resolver), instead of failing on
+  every read until someone ran `damsel index --force` (#580). Where a read
+  cannot be repeated (`observe` names, a resolver that is already open),
+  the error names the navigation index and `damsel index --force`, and the
+  next call builds the index. Marking the index stale deletes only the key
+  of the build the reader saw, waits at most half a second for a busy
+  index and never removes the file under another process, so a reader does
+  not undo an index that another process has just built. A quick check of
+  the index that fails to run (for example because the file is busy) is
+  not taken for damage. Errors of `project.db` do not carry that hint.
 - A command or web UI request that starts while another process builds the
   navigation index waits for that build and answers from the index it
   makes, as `damsel index` does (up to 600 s), instead of failing after

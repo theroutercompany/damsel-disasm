@@ -1851,15 +1851,23 @@ fn a_name_target_fails_the_same_way_with_and_without_the_index() {
     assert_eq!(summary[2], summary[1]);
 }
 
-/// A damaged name index is an error for a name target, as it is for every
-/// other reader of the index: it is not read around through the function
+/// A damaged name index is rebuilt for a name target, as it is for every
+/// other reader of the index, and is not read around through the function
 /// summaries. The page of `nav_function_name` is overwritten, so only the
 /// lookup by name can see the damage.
 #[test]
-fn a_damaged_name_index_is_an_error_for_a_name_target() {
+fn a_damaged_name_index_is_rebuilt_for_a_name_target() {
     let project = loops();
     let built = project.text(Mode::Default, "index", &[]);
     assert_eq!(built.code, Some(0), "{built:?}");
+    let runs = [
+        ("query", ["--callers-of", "_leaf"]),
+        ("callgraph", ["--root", "_leaf"]),
+    ];
+    let before: Vec<_> = runs
+        .iter()
+        .map(|(command, rest)| project.text(Mode::Default, command, rest))
+        .collect();
     let index = project.dir.join("nav.db");
     for side in ["nav.db-wal", "nav.db-shm"] {
         let _ = std::fs::remove_file(project.dir.join(side));
@@ -1885,13 +1893,12 @@ fn a_damaged_name_index_is_an_error_for_a_name_target() {
             .unwrap();
         file.write_all(&vec![0xAA; page_size as usize]).unwrap();
     }
-    for (command, rest) in [
-        ("query", ["--callers-of", "_leaf"]),
-        ("callgraph", ["--root", "_leaf"]),
-    ] {
-        let failed = project.text(Mode::Default, command, &rest);
-        assert_eq!(failed.code, Some(1), "{command}: {failed:?}");
-        assert!(failed.stderr.contains("store_error"), "{command}: {failed:?}");
-        assert!(failed.stdout.is_empty(), "{command}: {failed:?}");
+    // The first command finds the damage, rebuilds the index and answers;
+    // each answers as it did before the damage.
+    for ((command, rest), before) in runs.iter().zip(&before) {
+        let after = project.text(Mode::Default, command, rest);
+        assert_eq!(after.code, Some(0), "{command}: {after:?}");
+        assert!(!after.stdout.is_empty(), "{command}: {after:?}");
+        assert_eq!(after.stdout, before.stdout, "{command}");
     }
 }
