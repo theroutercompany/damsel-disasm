@@ -185,7 +185,8 @@ fn summaries_from_facts(facts: &[AnalysisFact]) -> Vec<FunctionSummary> {
 /// of [`function_summaries`] (address, then source), as that function's
 /// rows would answer. `keep` is asked once per function in that order
 /// until the limit is reached; an unnamed function is asked about as
-/// `None`.
+/// `None`. When a damaged index is rebuilt the read runs once more and `keep`
+/// is asked again from the first function.
 ///
 /// `window` is an address window `from..=to`: the functions that start
 /// in it and those that start at the highest function start at or before
@@ -198,18 +199,21 @@ pub fn list_functions(
     store: &crate::StoreHandle,
     window: Option<std::ops::RangeInclusive<u64>>,
     limit: usize,
-    keep: impl FnMut(Option<&str>) -> bool,
+    mut keep: impl FnMut(Option<&str>) -> bool,
 ) -> Result<Vec<crate::nav::FunctionRow>, StoreError> {
     let widened = |first: Option<u64>| match &window {
         None => 0..=u64::MAX,
         Some(window) => first.unwrap_or(*window.start())..=*window.end(),
     };
-    let nav = crate::nav::open_for_reader(store)?;
-    let first = match &window {
-        Some(window) => nav.function_start_at_or_before(*window.start())?,
-        None => None,
-    };
-    nav.scan_functions(widened(first), limit, keep)
+    // A damaged index is rebuilt and the read runs again: `keep` is asked
+    // again from the first function.
+    crate::nav::read_for_reader(store, |nav| {
+        let first = match &window {
+            Some(window) => nav.function_start_at_or_before(*window.start())?,
+            None => None,
+        };
+        nav.scan_functions(widened(first), limit, &mut keep)
+    })
 }
 
 /// The function a lookup found at or before an address.
@@ -352,7 +356,8 @@ impl FactState {
 ///   writes facts that way.
 pub struct FunctionLookup<'a> {
     store: &'a crate::StoreHandle,
-    nav: crate::nav::Nav,
+    /// Replaced by a rebuilt index when a read finds this one damaged.
+    nav: std::cell::RefCell<crate::nav::Nav>,
     facts: std::cell::OnceCell<Vec<FunctionSummary>>,
     /// What the questions of a function window read from the facts: the
     /// summaries with the bounds, extents and annotations.
@@ -368,7 +373,7 @@ impl<'a> FunctionLookup<'a> {
     pub fn open(store: &'a crate::StoreHandle) -> Result<Self, StoreError> {
         Ok(Self {
             store,
-            nav: crate::nav::open_for_reader(store)?,
+            nav: std::cell::RefCell::new(crate::nav::open_for_reader(store)?),
             facts: std::cell::OnceCell::new(),
             state: std::cell::OnceCell::new(),
             spellings: std::cell::Cell::new(None),
@@ -379,11 +384,29 @@ impl<'a> FunctionLookup<'a> {
     /// lookup reads the index through here or [`FunctionLookup::narrow`],
     /// so that an error of the index (also one of a narrow read of the
     /// facts made inside it) is the error of the lookup.
+    ///
+    /// A read that finds the index damaged (see
+    /// [`crate::nav::Nav::report`]) invalidates it, opens the index again,
+    /// which builds it, and runs `read` once more on that one. The lookup
+    /// holds the rebuilt index from then on. Damage found again is the
+    /// error, [`StoreError::IndexDamaged`].
     fn indexed<T>(
         &self,
-        read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>,
+        read: impl Fn(&crate::nav::Nav) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        read(&self.nav)
+        let first = {
+            let nav = self.nav.borrow();
+            read(&nav).map_err(|error| nav.report(error))
+        };
+        if !matches!(first, Err(StoreError::IndexDamaged(_))) {
+            return first;
+        }
+        let fresh = crate::nav::open_for_reader(self.store)?;
+        *self.nav.borrow_mut() = fresh;
+        // Whether the project has other spellings is read from the index.
+        self.spellings.set(None);
+        let nav = self.nav.borrow();
+        read(&nav).map_err(|error| nav.report(error))
     }
 
     /// True once a lookup has read the summaries from the facts. A lookup
@@ -634,7 +657,7 @@ impl<'a> FunctionLookup<'a> {
     /// by design. An error of the index is the error of the lookup.
     fn narrow<T>(
         &self,
-        read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>,
+        read: impl Fn(&crate::nav::Nav) -> Result<T, StoreError>,
     ) -> Result<Option<T>, StoreError> {
         self.indexed(|nav| {
             let spellings = match self.spellings.get() {

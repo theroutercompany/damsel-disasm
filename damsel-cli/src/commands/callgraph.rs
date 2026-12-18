@@ -225,10 +225,28 @@ pub(crate) fn neighbourhood(
     depth: usize,
     max_nodes: usize,
 ) -> Result<Neighbourhood, CliRunError> {
-    match open_index(store, mode)? {
-        Some(index) => from_index(&index, root, direction, depth, max_nodes)
-            .map_err(|error| index_error(&map_store_error(error).message)),
-        None => from_facts(store, root, direction, depth, max_nodes),
+    let Some(mut index) = open_index(store, mode)? else {
+        return from_facts(store, root, direction, depth, max_nodes);
+    };
+    // An index that proves damaged on the read is invalidated, opened
+    // again (which builds it) and read once more.
+    let mut tried = 0;
+    loop {
+        let found = from_index(&index, root, direction, depth, max_nodes)
+            .map_err(|error| index.report(error));
+        match found {
+            Err(StoreError::IndexDamaged(_)) if tried == 0 => {
+                tried += 1;
+                drop(index);
+                let Some(fresh) = open_index(store, mode)? else {
+                    return from_facts(store, root, direction, depth, max_nodes);
+                };
+                index = fresh;
+            }
+            other => {
+                return other.map_err(|error| index_error(&map_store_error(error).message));
+            }
+        }
     }
 }
 

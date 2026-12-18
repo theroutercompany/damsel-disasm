@@ -412,39 +412,38 @@ fn recordings(
     resolver: &Resolver<'_>,
     address: u64,
 ) -> Result<Recordings, CliRunError> {
-    if let Some(index) = resolver.index() {
-        let from = index
-            .xrefs_from(address, address, None, MAX_REFERENCES)
-            .map_err(map_store_error)?;
-        let from_total = if from.len() < MAX_REFERENCES {
-            from.len()
-        } else {
-            index
-                .xrefs_from(address, address, None, usize::MAX >> 1)
-                .map_err(map_store_error)?
-                .len()
+    let read =
+        |index: &damsel_project::nav::Nav| -> Result<Recordings, damsel_project::StoreError> {
+            let from = index.xrefs_from(address, address, None, MAX_REFERENCES)?;
+            let from_total = if from.len() < MAX_REFERENCES {
+                from.len()
+            } else {
+                index
+                    .xrefs_from(address, address, None, usize::MAX >> 1)?
+                    .len()
+            };
+            let to = index.xrefs_to(&XrefTarget::Address(address), None, None, MAX_REFERENCES)?;
+            let to_total = index.xrefs_to_count(&XrefTarget::Address(address), None)? as usize;
+            let recorded = |rows: Vec<damsel_project::nav::NavXref>| {
+                rows.into_iter()
+                    .map(|row| Recorded {
+                        from: row.from,
+                        kind: row.kind,
+                        target: row.target,
+                    })
+                    .collect()
+            };
+            Ok(Recordings {
+                from: recorded(from),
+                from_total,
+                to: recorded(to),
+                to_total,
+            })
         };
-        let to = index
-            .xrefs_to(&XrefTarget::Address(address), None, None, MAX_REFERENCES)
-            .map_err(map_store_error)?;
-        let to_total = index
-            .xrefs_to_count(&XrefTarget::Address(address), None)
-            .map_err(map_store_error)? as usize;
-        let recorded = |rows: Vec<damsel_project::nav::NavXref>| {
-            rows.into_iter()
-                .map(|row| Recorded {
-                    from: row.from,
-                    kind: row.kind,
-                    target: row.target,
-                })
-                .collect()
-        };
-        return Ok(Recordings {
-            from: recorded(from),
-            from_total,
-            to: recorded(to),
-            to_total,
-        });
+    // Damage of the index is reported, and the read runs once more on the
+    // index built again.
+    if let Some(recordings) = resolver.read_index(read) {
+        return recordings.map_err(map_store_error);
     }
     let mut from = Vec::new();
     let mut to = Vec::new();
