@@ -130,14 +130,15 @@ impl Rows for damsel_project::nav::Nav {
     }
 }
 
-/// Run `count` on the navigation index, brought up to date first. When
-/// the index cannot be had or read, the error is the answer: the facts
-/// are not counted instead.
+/// Run `count` on the navigation index, brought up to date first. A
+/// damaged index is built again and `count` runs once more. When the index
+/// cannot be had or read, the error is the answer: the facts are not
+/// counted instead.
 pub(super) fn with_rows<T>(
     store: &damsel_project::StoreHandle,
     count: impl Fn(&dyn Rows) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    count(&damsel_project::nav::open_for_reader(store)?)
+    damsel_project::nav::read_for_reader(store, |nav| count(nav))
 }
 
 /// The width of the buckets of a section of `size` bytes asked to be cut

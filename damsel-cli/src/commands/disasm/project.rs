@@ -188,9 +188,9 @@ pub(crate) fn user_comments(
     store: &StoreHandle,
     resolver: &Resolver<'_>,
 ) -> Result<BTreeMap<u64, Vec<String>>, CliRunError> {
-    let rows: Vec<(String, String, String)> = match resolver.index() {
-        Some(index) => index
-            .annotations()
+    let rows: Vec<(String, String, String)> = match resolver.read_index(|index| index.annotations())
+    {
+        Some(rows) => rows
             .map_err(map_store_error)?
             .into_iter()
             .map(|row| (row.object, row.kind, row.value))

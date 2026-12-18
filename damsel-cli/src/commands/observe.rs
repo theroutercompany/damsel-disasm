@@ -499,13 +499,13 @@ pub(crate) trait FunctionSource {
 impl FunctionSource for damsel_project::nav::Nav {
     fn start_of(&self, address: u64) -> Result<Option<u64>, String> {
         self.function_containing(address)
-            .map_err(|error| error.to_string())
+            .map_err(|error| self.report(error).to_string())
     }
 
     fn name_of(&self, start: u64) -> Result<Option<String>, String> {
         Ok(self
             .function_at(start)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| self.report(error).to_string())?
             .and_then(|function| function.name))
     }
 

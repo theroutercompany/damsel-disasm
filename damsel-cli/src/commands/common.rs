@@ -798,13 +798,23 @@ pub(crate) fn map_store_error(error: damsel_project::StoreError) -> CliRunError 
         damsel_project::StoreError::ProjectNotFound(p) => {
             CliRunError::command("project_not_found", p)
         }
-        damsel_project::StoreError::Sqlite(error) if names_nav_table(&error.to_string()) => CliRunError {
+        // Damage that a read of the navigation index found, as the nav
+        // layer reports it: never an error of `project.db`.
+        damsel_project::StoreError::IndexDamaged(text) => CliRunError {
             code: "store_error",
-            message: format!(
-                "the navigation index is damaged: {error}; run `damsel index --force` to rebuild it"
-            ),
+            message: text,
             details: None,
         },
+        // A missing nav table that no reader of the nav layer classified.
+        damsel_project::StoreError::Sqlite(error) if names_nav_table(&error.to_string()) => {
+            CliRunError {
+                code: "store_error",
+                message: format!(
+                    "the navigation index is damaged: {error}; run `damsel index --force` to rebuild it"
+                ),
+                details: None,
+            }
+        }
         other => CliRunError {
             code: "store_error",
             message: other.to_string(),

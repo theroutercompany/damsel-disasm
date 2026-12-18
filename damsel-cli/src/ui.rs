@@ -252,12 +252,11 @@ async fn project_xrefs(
     // So this reader can build the index, and then it writes `nav.db`.
     // The UI runtime is current-thread: while one request builds, the
     // other routes wait until the build ends.
-    let xrefs = match damsel_project::nav::open_for_reader(&store)
-        .and_then(|nav| indexed_xrefs_to(&nav, to_addr))
-    {
-        Ok(xrefs) => xrefs,
-        Err(error) => return store_failure(error).into_response(),
-    };
+    let xrefs =
+        match damsel_project::nav::read_for_reader(&store, |nav| indexed_xrefs_to(nav, to_addr)) {
+            Ok(xrefs) => xrefs,
+            Err(error) => return store_failure(error).into_response(),
+        };
     Json(json!({ "xrefs": xrefs, "count": xrefs.len() })).into_response()
 }
 
@@ -1899,7 +1898,7 @@ fn project_fuzzy_search(db: &std::path::Path, query: &HashMap<String, String>) -
         else {
             return unknown_project().into_response();
         };
-        match damsel_project::nav::open_for_reader(&store).and_then(|nav| indexed_names(&nav)) {
+        match damsel_project::nav::read_for_reader(&store, indexed_names) {
             Ok(names) => names,
             Err(error) => return store_failure(error).into_response(),
         }
@@ -2009,9 +2008,9 @@ async fn project_strings(
         .unwrap_or(100)
         .min(MAX_STRINGS_PAGE);
     // One more than the page tells whether another page follows.
-    let (mut page, total) = match damsel_project::nav::open_for_reader(&store)
-        .and_then(|nav| indexed_strings(&nav, after, class, limit + 1))
-    {
+    let (mut page, total) = match damsel_project::nav::read_for_reader(&store, |nav| {
+        indexed_strings(nav, after, class, limit + 1)
+    }) {
         Ok(found) => found,
         Err(error) => return store_failure(error).into_response(),
     };
@@ -2460,31 +2459,61 @@ async fn project_callgraph(
 
     let store = project_store(&project_id)?;
     // The index, brought up to date first; when it cannot be had the
-    // answer is an error, never a scan of the facts.
-    let nav = damsel_project::nav::open_for_reader(&store).map_err(store_failure)?;
-    let address = match typed {
-        Some(address) => address,
-        None => {
-            // The current names of every source's functions, then the
-            // symbol names of renamed functions.
-            let named = indexed_functions_named(&nav, selector).map_err(store_failure)?;
-            let found = if named.is_empty() {
-                let lookup = damsel_project::FunctionLookup::open(&store).map_err(store_failure)?;
-                one_address(
-                    lookup
-                        .symbol_named_addresses(selector)
-                        .map_err(store_failure)?,
-                )?
-            } else {
-                one_address(named)?
+    // answer is an error, never a scan of the facts. A damaged index is
+    // built again and the read made once more (`read_for_reader`).
+    enum Step {
+        Answer(serde_json::Value),
+        /// The index lists a bound of the function that is not the whole
+        /// of it: the facts say what it is, by design.
+        Scan(u64),
+    }
+    let step = damsel_project::nav::read_for_reader(
+        &store,
+        |nav| -> Result<Result<Step, ApiError>, damsel_project::StoreError> {
+            let address = match typed {
+                Some(address) => address,
+                None => {
+                    // The current names of every source's functions, then
+                    // the symbol names of renamed functions.
+                    let named = indexed_functions_named(nav, selector)?;
+                    let found = if named.is_empty() {
+                        let lookup = damsel_project::FunctionLookup::open(&store)?;
+                        one_address(lookup.symbol_named_addresses(selector)?)
+                    } else {
+                        one_address(named)
+                    };
+                    match found {
+                        Ok(Some(address)) => address,
+                        Ok(None) => {
+                            return Ok(Err(ApiError::not_found(
+                                "function_not_found",
+                                format!("no function is named `{selector}`"),
+                            )));
+                        }
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
             };
-            found.ok_or_else(|| {
-                ApiError::not_found(
+            let Some(found) = indexed_call_edges(nav, address, dir)? else {
+                return Ok(Ok(Step::Scan(address)));
+            };
+            if !found.node {
+                return Ok(Err(ApiError::not_found(
                     "function_not_found",
-                    format!("no function is named `{selector}`"),
-                )
-            })?
-        }
+                    format!("no function starts at {address:#x}"),
+                )));
+            }
+            let name_of = |address: u64| -> Result<Option<String>, damsel_project::StoreError> {
+                Ok(nav.function_at(address)?.and_then(|function| function.name))
+            };
+            callgraph_answer(address, dir, &found, after, limit, &name_of)
+                .map(|answer| Ok(Step::Answer(answer)))
+        },
+    )
+    .map_err(store_failure)??;
+    let address = match step {
+        Step::Answer(answer) => return Ok(Json(answer)),
+        Step::Scan(address) => address,
     };
     let not_a_function = || {
         ApiError::not_found(
@@ -2492,18 +2521,6 @@ async fn project_callgraph(
             format!("no function starts at {address:#x}"),
         )
     };
-
-    if let Some(found) = indexed_call_edges(&nav, address, dir).map_err(store_failure)? {
-        if !found.node {
-            return Err(not_a_function());
-        }
-        let name_of = |address: u64| -> Result<Option<String>, damsel_project::StoreError> {
-            Ok(nav.function_at(address)?.and_then(|function| function.name))
-        };
-        return callgraph_answer(address, dir, &found, after, limit, &name_of)
-            .map(Json)
-            .map_err(store_failure);
-    }
     // The index lists a bound of the function that is not the whole of it
     // (`indexed_call_edges` is None): the facts say what the bound is, by
     // design. This is no fallback for an index that failed.
