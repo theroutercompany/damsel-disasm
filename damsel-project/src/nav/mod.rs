@@ -122,8 +122,10 @@ pub type ReaderOpen = fn(&SqliteStore, Duration) -> Result<Result<Nav, NotReady>
 
 static READER_OPEN: std::sync::OnceLock<ReaderOpen> = std::sync::OnceLock::new();
 
-/// How long a reader waits for another process that builds the index.
-pub const READER_WAIT: Duration = Duration::from_millis(250);
+/// How long a reader waits for another process that builds the index: as
+/// long as [`open`] waits. A reader that starts beside a build answers
+/// from the index that build makes.
+pub const READER_WAIT: Duration = BUSY_WAIT;
 
 /// Set how [`open_for_reader`] opens the index in this process, so a
 /// build by a library reader holds the same readable names as a build by
