@@ -11083,10 +11083,19 @@ function overviewFacts(answer) {
   // `items` are the names as the answer holds them; the row shows the first
   // OVERVIEW_ITEMS_SHOWN of them (each cut) and counts the rest in `more`.
   const listRow = (id, label, names, cut) =>
-    row(id, label, names.length === 0 ? "none" : `${names.length}${cut ? "+ (list cut)" : ""}`, {
-      items: names.slice(0, OVERVIEW_ITEMS_SHOWN).map((name) => name()),
-      more: Math.max(0, names.length - OVERVIEW_ITEMS_SHOWN),
-    });
+    row(
+      id,
+      label,
+      names.length === 0
+        ? cut
+          ? "unknown (list incomplete)"
+          : "none"
+        : `${names.length}${cut ? "+ (list cut)" : ""}`,
+      {
+        items: names.slice(0, OVERVIEW_ITEMS_SHOWN).map((name) => name()),
+        more: Math.max(0, names.length - OVERVIEW_ITEMS_SHOWN),
+      },
+    );
   const facts = [
     row("format", "Format", shown(answer.format)),
     row("architecture", "Architecture", shown(answer.architecture)),
