@@ -147,7 +147,9 @@ fn load_from_source(
         &mut dyld.metadata,
         &mut diagnostics,
     ) {
-        if !symbol_names_readable(&object_file) {
+        // A fault of the table itself degrades. Only a symbol the table
+        // names, with a name that cannot be read, is a symbol table fault.
+        if !indirect_symbol_names_readable(&object_file, symbol_strings.as_ref()) {
             return Err(error);
         }
         (dyld.metadata.import_bindings, dyld.metadata.stubs) = before;
@@ -872,6 +874,39 @@ fn symbol_names_readable<'a>(file: &object::File<'a, &'a [u8]>) -> bool {
     file.symbols().all(|symbol| symbol.name_bytes().is_ok())
 }
 
+/// True when the name of every symbol that the indirect symbol table
+/// points at can be read. A table that cannot be read, or an entry past the
+/// symbol table, names no symbol: that is a fault of the table, and the
+/// names of the symbols it does not use do not matter.
+fn indirect_symbol_names_readable<'a>(file: &object::File<'a, &'a [u8]>, bytes: &[u8]) -> bool {
+    let Ok(macho_file) = MachOFile64::<object::Endianness, &[u8]>::parse(bytes) else {
+        return true;
+    };
+    let Ok(endian) = macho_file.macho_header().endian() else {
+        return true;
+    };
+    let Ok(mut commands) = macho_file.macho_load_commands() else {
+        return true;
+    };
+    let mut table = None;
+    while let Ok(Some(command)) = commands.next() {
+        if let Ok(Some(dysymtab)) = command.dysymtab() {
+            table = dysymtab.indirect_symbols(endian, bytes).ok();
+            break;
+        }
+    }
+    let Some(table) = table else {
+        return true;
+    };
+    table.iter().all(|entry| {
+        let index = entry.get(endian).0;
+        is_special_indirect_symbol(index)
+            || file
+                .symbol_by_index(SymbolIndex(index as usize))
+                .map_or(true, |symbol| symbol.name_bytes().is_ok())
+    })
+}
+
 fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
@@ -1307,14 +1342,26 @@ fn augment_dysymtab_bindings_and_stubs(
     }
 
     let stubs_before = dyld.stubs.clone();
-    if let Err(error) = populate_stub_helpers(&macho_file, &lazy_bindings_by_sequence, dyld) {
+    let lazy_bind_skipped = diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.table == LoadTable::LazyBind);
+    if let Err(error) = populate_stub_helpers(
+        &macho_file,
+        &lazy_bindings_by_sequence,
+        lazy_bind_skipped,
+        dyld,
+    ) {
         // The helpers and the helper address of each stub go together.
         dyld.stubs = stubs_before;
         dyld.stub_helpers.clear();
-        diagnostics.push(LoadDiagnostic {
-            table: LoadTable::StubHelpers,
-            message: format!("stub helpers skipped: {error}"),
-        });
+        // Helpers that find no lazy bind record, because the stream was
+        // skipped, are a consequence of that diagnostic and not another.
+        if let StubHelperError::Fault(error) = error {
+            diagnostics.push(LoadDiagnostic {
+                table: LoadTable::StubHelpers,
+                message: format!("stub helpers skipped: {error}"),
+            });
+        }
     }
 
     dyld.import_bindings.sort_by_key(|binding| {
@@ -1398,11 +1445,27 @@ fn stub_kind_rank(kind: &StubKind) -> u8 {
     }
 }
 
+/// Why the stub helpers were not read.
+enum StubHelperError {
+    /// The helper section or its entries are bad.
+    Fault(MachoError),
+    /// The lazy bind stream was skipped, so a helper has no record to match;
+    /// the skipped stream has its own diagnostic.
+    LazyBindSkipped,
+}
+
+impl From<MachoError> for StubHelperError {
+    fn from(error: MachoError) -> Self {
+        Self::Fault(error)
+    }
+}
+
 fn populate_stub_helpers(
     macho_file: &MachOFile64<'_, object::Endianness>,
     lazy_bindings_by_sequence: &BTreeMap<u32, LazyBindMetadata<'_>>,
+    lazy_bind_skipped: bool,
     dyld: &mut DyldMetadata,
-) -> Result<()> {
+) -> std::result::Result<(), StubHelperError> {
     let Some(helper_section) = macho_file
         .sections()
         .find(|section| section.name().unwrap_or_default() == "__stub_helper")
@@ -1441,18 +1504,22 @@ fn populate_stub_helpers(
     if helper_entries.is_empty() {
         return Err(MachoError::MalformedDyldPayload(
             "__stub_helper section did not contain any decodable helper entries".to_string(),
-        ));
+        )
+        .into());
     }
 
     for helper_entry in helper_entries {
-        let lazy_binding = lazy_bindings_by_sequence
-            .get(&helper_entry.lazy_bind_offset)
-            .ok_or_else(|| {
-                MachoError::MalformedDyldPayload(format!(
-                    "missing lazy bind sequence for helper offset {:#x}",
-                    helper_entry.lazy_bind_offset
-                ))
-            })?;
+        let Some(lazy_binding) = lazy_bindings_by_sequence.get(&helper_entry.lazy_bind_offset)
+        else {
+            if lazy_bind_skipped {
+                return Err(StubHelperError::LazyBindSkipped);
+            }
+            return Err(MachoError::MalformedDyldPayload(format!(
+                "missing lazy bind sequence for helper offset {:#x}",
+                helper_entry.lazy_bind_offset
+            ))
+            .into());
+        };
         let stub = lazy_stubs_by_pointer
             .get_mut(&lazy_binding.address)
             .ok_or_else(|| {

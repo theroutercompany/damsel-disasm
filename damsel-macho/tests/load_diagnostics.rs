@@ -341,3 +341,130 @@ fn diagnostics_keep_the_order_of_the_tables() {
     let image = load_bounded(bytes).expect("the image loads");
     assert_eq!(table_names(&image), vec!["imports", "export_trie"]);
 }
+
+/// The file offset of `n_strx` of symbol `index`, read from `LC_SYMTAB`.
+fn symbol_name_field(bytes: &[u8], index: usize) -> usize {
+    let symoff = word(bytes, command(bytes, &[LC_SYMTAB]) + 8) as usize;
+    symoff + index * 16
+}
+
+/// Make the name of symbol `index` unreadable: a string offset far past the
+/// string table.
+fn break_symbol_name(bytes: &mut [u8], index: usize) {
+    let at = symbol_name_field(bytes, index);
+    put(bytes, at, 0x7fff_fff0);
+}
+
+/// `import-lazy` has two local symbols (index 0 and 1) that no indirect
+/// symbol entry names, and nine undefined symbols from index 4 on that the
+/// indirect table names.
+fn assert_local_symbols_are_unrelated(bytes: &[u8]) {
+    assert_eq!(word(bytes, dysymtab_field(bytes, 0)), 0, "ilocalsym");
+    assert!(word(bytes, dysymtab_field(bytes, 1)) >= 2, "nlocalsym");
+    assert_eq!(word(bytes, dysymtab_field(bytes, 4)), 4, "iundefsym");
+}
+
+#[test]
+fn a_bad_indirect_table_degrades_whatever_an_unrelated_local_name_is() {
+    // The indirect symbol table is optional: its fault is a diagnostic. An
+    // unreadable name of a local symbol, which the table does not use, does
+    // not turn that fault into a load error.
+    let reference = good("import-lazy");
+    // Fault 1: the table starts outside the file. Fault 2: an entry names a
+    // symbol index past the symbol table.
+    for fault in ["offset", "entry"] {
+        let mut bytes = fixture("import-lazy");
+        assert_local_symbols_are_unrelated(&bytes);
+        let table = dysymtab_field(&bytes, 12);
+        match fault {
+            "offset" => put(&mut bytes, table, 0xFFFF_FFFE),
+            _ => {
+                let first = word(&bytes, table) as usize;
+                put(&mut bytes, first, 100_000);
+            }
+        }
+        break_symbol_name(&mut bytes, 0);
+        let image = load_bounded(bytes)
+            .unwrap_or_else(|error| panic!("{fault}: a bad indirect table must degrade: {error}"));
+        assert_eq!(table_names(&image), vec!["indirect_symbols"], "{fault}");
+        assert!(image.dyld().stubs.is_empty(), "{fault}");
+        assert_eq!(
+            image.dyld().function_starts,
+            reference.dyld().function_starts,
+            "{fault}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_local_name_alone_does_not_fail_the_load() {
+    // The behaviour the case above must not change: nothing reads the name.
+    let mut bytes = fixture("import-lazy");
+    assert_local_symbols_are_unrelated(&bytes);
+    break_symbol_name(&mut bytes, 0);
+    let image = load_bounded(bytes).expect("the image loads");
+    assert_eq!(table_names(&image), Vec::<&str>::new());
+}
+
+#[test]
+fn an_unreadable_name_of_a_symbol_the_indirect_table_needs_is_a_load_error() {
+    // Symbol 4 (`___snprintf_chk`) is named by a stub and a lazy pointer.
+    let mut bytes = fixture("import-lazy");
+    assert_local_symbols_are_unrelated(&bytes);
+    break_symbol_name(&mut bytes, 4);
+    assert!(load_bounded(bytes).is_err());
+}
+
+#[test]
+fn an_indirect_entry_naming_a_defined_symbol_with_an_unreadable_name_is_a_load_error() {
+    // Unlike the case above, the unreadable name is read by the indirect
+    // table step, not by the import table. The first indirect entry points
+    // at local symbol 0, which defines a name no import covers, and the name
+    // cannot be read: the load must stay an error, not degrade to an
+    // `indirect_symbols` diagnostic.
+    let mut bytes = fixture("import-lazy");
+    assert_local_symbols_are_unrelated(&bytes);
+    let table = dysymtab_field(&bytes, 12);
+    let first = word(&bytes, table) as usize;
+    put(&mut bytes, first, 0);
+    break_symbol_name(&mut bytes, 0);
+    let error = load_bounded(bytes).expect_err("an unreadable name the table needs must fail");
+    let message = error.to_string();
+    assert!(
+        message.contains("indirect symbol 0 name"),
+        "the error comes from the indirect table step: {message}"
+    );
+}
+
+#[test]
+fn a_skipped_lazy_bind_stream_is_one_diagnostic() {
+    // The stub helpers name the lazy bind records by sequence. With the
+    // stream skipped there are none, so the helpers cannot be matched: that
+    // is a consequence of the one fault, not a second fault, and it is not
+    // reported as one.
+    let reference = good("import-lazy");
+    assert!(!reference.dyld().stub_helpers.is_empty());
+    let mut bytes = fixture("import-lazy");
+    let size = dyld_info_field(&bytes, 7);
+    assert!(word(&bytes, size) > 0, "the fixture has a lazy bind stream");
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
+    let (image, tables) = tables(bytes);
+    assert_eq!(tables, vec![LoadTable::LazyBind]);
+    assert!(image.diagnostics()[0].message.contains("outside the file"));
+    assert_still_usable(&reference, &image);
+}
+
+#[test]
+fn a_bad_stub_helper_section_is_still_named_next_to_a_skipped_lazy_bind_stream() {
+    // A second, independent fault stays reported: the helper section is cut
+    // short as well as the lazy bind stream being skipped.
+    let mut bytes = fixture("malformed-stub-helper-size");
+    let size = dyld_info_field(&bytes, 7);
+    assert!(word(&bytes, size) > 0, "the fixture has a lazy bind stream");
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
+    let (_, tables) = tables(bytes);
+    assert!(tables.contains(&LoadTable::LazyBind), "{tables:?}");
+    assert!(tables.contains(&LoadTable::StubHelpers), "{tables:?}");
+}
