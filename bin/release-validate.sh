@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: bin/release-validate.sh --channel <nightly|beta> [--tag <tag>]
+Usage: bin/release-validate.sh --channel <nightly|beta|stable> [--tag <tag>]
 
 Validates private release inputs and emits key=value metadata lines to stdout for
 GitHub Actions consumption.
@@ -66,7 +66,7 @@ if [[ -z "$channel" ]]; then
 fi
 
 case "$channel" in
-  nightly|beta)
+  nightly|beta|stable)
     ;;
   *)
     echo "unsupported channel: $channel" >&2
@@ -85,6 +85,7 @@ require_file "$root/bin/disasm-external-compare.sh"
 require_file "$root/bin/disassembler-v2-alpha-validate.sh"
 require_file "$root/bin/disassembler-v2-alpha-validate-test.sh"
 require_file "$root/bin/release-package.sh"
+require_file "$root/bin/changelog-section.sh"
 require_file "$root/bin/render-release-notes.sh"
 require_file "$root/bin/shared-cache-evidence-audit.sh"
 require_file "$root/bin/shared-cache-evidence-audit-test.sh"
@@ -93,6 +94,7 @@ require_file "$root/bin/shared-cache-evidence-package-test.sh"
 require_file "$root/bin/shared-cache-real-smoke.sh"
 require_file "$root/.github/release-notes/nightly.md.tmpl"
 require_file "$root/.github/release-notes/beta.md.tmpl"
+require_file "$root/.github/release-notes/stable.md.tmpl"
 
 artifact_platform="macos-arm64"
 binary_source="target/release/damsel-cli"
@@ -114,6 +116,26 @@ if [[ "$channel" == "beta" ]]; then
   artifact_name="damsel-${tag}-${artifact_platform}.tar.gz"
   template_path=".github/release-notes/beta.md.tmpl"
   prerelease="true"
+  mutable_release="false"
+elif [[ "$channel" == "stable" ]]; then
+  if [[ -z "$tag" ]]; then
+    echo "--tag is required for stable releases" >&2
+    exit 1
+  fi
+  if [[ "$tag" != "v${version}" ]]; then
+    echo "stable tag must be exactly v${version}; got: $tag" >&2
+    exit 1
+  fi
+  if ! "$root/bin/changelog-section.sh" "$root/CHANGELOG.md" "$version" >/dev/null; then
+    echo "a stable release needs a non-empty '## [${version}]' section in CHANGELOG.md" >&2
+    exit 1
+  fi
+  display_version="$version"
+  release_tag="$tag"
+  release_name="damsel ${tag}"
+  artifact_name="damsel-${tag}-${artifact_platform}.tar.gz"
+  template_path=".github/release-notes/stable.md.tmpl"
+  prerelease="false"
   mutable_release="false"
 else
   if [[ -n "$tag" ]]; then

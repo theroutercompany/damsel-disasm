@@ -36,6 +36,8 @@ impl UiServer {
             .args(["ui", "--no-open", "--port", "0"])
             // Annotation writes are attributed to this variable's value.
             .env_remove("DAMSEL_ACTOR")
+            // A held index stands for a stuck build: give up on it quickly.
+            .env("DAMSEL_NAV_WAIT_MS", "250")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -526,8 +528,8 @@ fn ui_pseudocode_lines_carry_id_and_block() {
     assert!(lines[lines.len() - 1]["block"].is_null());
     let puts = lines
         .iter()
-        .find(|line| line["text"] == "  puts();")
-        .or_else(|| lines.iter().find(|line| line["text"] == "puts();"))
+        .find(|line| line["text"] == "  puts(0x100000500);")
+        .or_else(|| lines.iter().find(|line| line["text"] == "puts(0x100000500);"))
         .expect("a puts line");
     assert_eq!(puts["addresses"], serde_json::json!(["0x1000004d0"]));
     assert_eq!(puts["block"], "0x1000004b8");

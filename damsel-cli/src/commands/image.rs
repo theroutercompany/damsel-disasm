@@ -224,6 +224,7 @@ impl From<ObjcSelectorSourceArg> for ObjcSelectorSource {
 
 #[derive(Debug, Args)]
 #[group(id = "Info")]
+#[command(about = "Show the header of a Mach-O file: format, architecture, entry point")]
 pub(crate) struct InfoArgs {
     path: PathBuf,
 }
@@ -240,6 +241,7 @@ pub(crate) fn handle_info(
 
 #[derive(Debug, Args)]
 #[group(id = "Sections")]
+#[command(about = "List the sections of a Mach-O file")]
 pub(crate) struct SectionsArgs {
     path: PathBuf,
     #[arg(long = "exec")]
@@ -283,6 +285,7 @@ pub(crate) fn handle_sections(
 
 #[derive(Debug, Args)]
 #[group(id = "Symbols")]
+#[command(about = "List the symbol table of a Mach-O file")]
 pub(crate) struct SymbolsArgs {
     path: PathBuf,
     #[arg(long)]
@@ -387,6 +390,7 @@ pub(crate) fn handle_symbols(
 
 #[derive(Debug, Args)]
 #[group(id = "Imports")]
+#[command(about = "List the imported symbols of a Mach-O file and their libraries")]
 pub(crate) struct ImportsArgs {
     path: PathBuf,
     #[arg(long)]
@@ -442,6 +446,7 @@ pub(crate) fn handle_imports(
 
 #[derive(Debug, Args)]
 #[group(id = "Relocs")]
+#[command(about = "List the relocations of a Mach-O file")]
 pub(crate) struct RelocsArgs {
     path: PathBuf,
     #[arg(long)]
@@ -473,6 +478,7 @@ pub(crate) fn handle_relocs(
 
 #[derive(Debug, Args)]
 #[group(id = "Dyld")]
+#[command(about = "Show the dyld load data of a Mach-O file: libraries, run paths, exports, binds, stubs")]
 pub(crate) struct DyldArgs {
     path: PathBuf,
     #[arg(long)]
@@ -571,6 +577,7 @@ pub(crate) fn handle_dyld(
 
 #[derive(Debug, Args)]
 #[group(id = "Slices")]
+#[command(about = "List the architecture slices of a Mach-O or universal file")]
 pub(crate) struct SlicesArgs {
     path: PathBuf,
 }
@@ -587,6 +594,7 @@ pub(crate) fn handle_slices(
 
 #[derive(Debug, Args)]
 #[group(id = "Objc")]
+#[command(about = "List the Objective-C classes, protocols, categories and methods of a Mach-O file")]
 pub(crate) struct ObjcArgs {
     path: PathBuf,
     #[arg(long, value_enum, default_value_t = ObjcDetailArg::All)]

@@ -1,15 +1,80 @@
 # Changelog
 
-This project is still private. Public release notes are not published yet.
-
 GitHub prerelease conventions:
 - `nightly` is a mutable private prerelease lane used for continuous internal validation.
 - `beta` releases are semver-tagged private prereleases such as `v0.1.0-beta.1`.
+- stable releases are tagged `vX.Y.Z`; the `## [X.Y.Z]` section below is their release notes.
 - This changelog tracks user-visible changes that should survive beyond a single nightly.
 
 ## [Unreleased]
 
+### Fixed
+- A command or web UI request that starts while another process builds the
+  navigation index waits for that build and answers from the index it
+  makes, as `damsel index` does (up to 600 s), instead of failing after
+  250 ms with `the navigation index is not ready (Busy)`. Before the readers
+  stopped reading the facts this wait ended in a facts read; since then it
+  failed ordinary concurrent first use (#593). `DAMSEL_NAV_WAIT_MS` bounds
+  the wait in milliseconds, up to 600000; any other value is an error.
+
+## [1.0.0] - 2026-12-12
+
+First stable release. damsel analyzes Mach-O (including dyld shared caches)
+and ELF64 binaries on arm64, arm64e and x86_64: a CLI, a web interface
+(`damsel ui`), an MCP server (`damsel serve`), a decompiler with
+address-carrying pseudocode, persistent analysis projects with renames,
+comments and undo, and live process observation on Linux
+(`damsel observe`). The macOS app in `damsel-app` builds from source.
+
+The workspace is `UNLICENSED`: this release grants no license beyond what
+the owner states.
+
+### Known issues
+
+- A listing command (`functions`, `xrefs`, `search`, `strings`) run while
+  another process builds a project's navigation index for the first time
+  can exit with `the navigation index is not ready (Busy)`. Run it again,
+  or set `DAMSEL_NAV_INDEX=off` to read the facts directly. A fix is in
+  progress.
+- On macOS, two CLI tests can collide on a scratch directory when run in
+  parallel (test-only; the tool is not affected).
+- The newest macOS app panes (Bytes, Imports, Sections, Inspector data,
+  the export sheet) and the dyld shared cache path on a real Apple cache
+  have automated tests but have not yet been checked by hand on a Mac.
+- The commands that read a file directly (`info`, `sections`, `symbols`,
+  `imports`, `relocs`, `dyld`, `slices`, `objc`, plain `disasm`) are
+  Mach-O only. For an ELF file, run `damsel analyze` and use the project
+  commands.
+- The release binary is macOS arm64 only and unsigned unless signing is
+  configured. On Linux, build from source with
+  `cargo build -p damsel-cli --release --locked`.
+- Many command flags have no help text yet.
+
 ### Added
+- `damsel --version` (and `-V`). Every command and `cache` subcommand has
+  a one-line description in `--help`, and a Mach-O-only command given an
+  ELF file says to run `damsel analyze` (#588).
+- Stable releases: a `vX.Y.Z` tag publishes a release whose notes are this
+  changelog's section for that version (#583).
+- Decompiler: a direct call prints its arguments. The integer argument
+  registers (arm64 `x0`-`x7`, System V x86_64 `rdi`, `rsi`, `rdx`, `rcx`,
+  `r8`, `r9`) written in the same block since the previous call give the
+  arguments, in order up to the first register not written, marked
+  `/* inferred: N args */`; a constant shows as the constant and any other
+  value as the register. An import with a prototype in the new table of
+  about 60 libc, libSystem and Objective-C runtime functions (`printf`,
+  `puts`, `malloc`, `memcpy`, `strlen`, `fopen`, `objc_retain`,
+  `pthread_create`, ...; matched by exact C name, imports only) shows
+  exactly its fixed arity. A variadic call shows its fixed arguments and the
+  extra registers it sets (`/* + N variadic inferred */`); on Apple arm64
+  variadic arguments are on the stack, so the call shows the fixed ones and
+  `/* variadic args on stack not shown */` (the stores are not tracked, so
+  it does not say whether there are any). Registers written in another
+  block, or above a point where the code can be entered, are not used.
+  Floating-point and stack arguments are not shown. `IrFunction` gains
+  `architecture` (recorded by the lifter; stored IR without it reads as
+  arm64) and `IrCallTarget::Named` gains `origin` (symbol, Mach-O import,
+  ELF import; stored IR without it reads as symbol).
 - `decompile` folds the exact prologue and epilogue boilerplate into one
   line under the signature, `// elided: <reasons> (<N> instructions)`: the
   save and restore of callee-saved registers (arm64 `x19` to `x30`; x86_64
@@ -327,7 +392,7 @@ GitHub prerelease conventions:
 - Segment-register TLS access (fs:/gs:).
 - Memory-destination arithmetic as read-modify-write.
 - xchg, imul, movzx/movsx, cdq, leave, movs, stos instruction modeling.
-- Private GitHub release hardening with nightly and beta lanes.
+- GitHub release pipeline with nightly and beta channels.
 - Release validation, packaging, checksum, and notes-generation helpers.
 - Disassembler validation harnesses for LLVM fixture comparison and local
   real-cache smoke coverage.
@@ -495,6 +560,19 @@ GitHub prerelease conventions:
   2 (#407).
 
 ### Fixed
+- Loader gaps (#564, #590). The ELF loader looks an address up in its load table
+  by search, not by scan: reading every section of an object file with
+  65,000 sections by address took 19 s in a debug build. A file whose
+  `e_phnum` is `PN_XNUM` (0xffff, the count in `sh_info` of section 0) has
+  an address map from the same program header table as its segment list; it
+  was empty. `DT_FLAGS_1` is read into `ElfDynamicEntry::Flags` (`NOW PIE`),
+  and `ElfSymbol::version_default` tells `foo@@V2` from `foo@V1`. The Mach-O
+  loader places each section against an index of the segments: opening a
+  file with 60,000 segments took 78 s in a debug build and now takes under
+  a second. The web panels do not use the new ELF facts yet. An ELF file
+  without section headers is now refused as malformed when its `e_phentsize`
+  is not 56; it used to load with a 56-byte stride (the same file with
+  section headers was already refused).
 - Commands and web UI routes no longer answer from a scan of the project
   facts when the navigation index (`nav.db`) is missing, stale or damaged.
   They build the index first and answer from it, or fail with an error
@@ -523,6 +601,11 @@ GitHub prerelease conventions:
   busy) is not taken for damage. Errors of `project.db` do not carry that
   hint.
 
+- Mach-O stubs and indirect-symbol bindings keep the exact name of their
+  symbol when several imports of one library fold to the same name (`_exit`,
+  `__exit`, `_Exit`, or `_F9` and `__f9` from dynamic lookup). They took the
+  name of the first of them, so `decompile` showed one callee for different
+  functions; the import rows were right (#586).
 - Every command that builds or reads the navigation index now checks, before
   it returns, that the project store it read is still there. A project that
   is deleted (or emptied) while a command runs makes the command fail with
@@ -732,4 +815,4 @@ GitHub prerelease conventions:
 
 - Beta releases should summarize user-visible behavior changes since the previous beta.
 - Nightly releases are intentionally mutable and should point readers back to the current commit SHA and this changelog.
-- Once public releases are enabled, stable version sections will be added below `Unreleased`.
+- Stable version sections sit below `Unreleased`; a stable tag publishes its section as the release notes.

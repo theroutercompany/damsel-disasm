@@ -450,6 +450,7 @@ mod tests {
             instruction_count,
             unknown_count: 0,
             mnemonics: Default::default(),
+            architecture: Default::default(),
         }
     }
 

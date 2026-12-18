@@ -51,9 +51,18 @@ fn main_renders_with_calls_frame_and_honest_unknowns() {
     let calls: Vec<&str> = text
         .iter()
         .map(|l| l.trim())
-        .filter(|l| l.ends_with("();"))
+        .filter(|l| l.starts_with("puts(") || l.starts_with("sub_"))
         .collect();
-    assert_eq!(calls, ["puts();", "sub_100000460();"], "got: {text:?}");
+    // `puts` takes one argument, from its prototype; the call to the
+    // function of the image shows the two registers set before it.
+    assert_eq!(
+        calls,
+        [
+            "puts(0x100000500);",
+            "sub_100000460(0x2, 0x3 /* inferred: 2 args */);"
+        ],
+        "got: {text:?}"
+    );
 
     // cset models as a conditional-set assignment (6.14).
     assert!(text.iter().any(|l| l.contains("cond:")));

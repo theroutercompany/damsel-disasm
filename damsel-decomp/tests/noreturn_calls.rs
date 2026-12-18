@@ -109,7 +109,7 @@ fn assert_ends_path(function: &IrFunction, call_text: &str, next: u64) {
     let listing = lines(function);
     let call = listing
         .iter()
-        .position(|line| line.ends_with("();") && line.contains(call_text))
+        .position(|line| line.ends_with(");") && line.contains(call_text))
         .unwrap_or_else(|| panic!("no call to `{call_text}` in {listing:#?}"));
     assert_eq!(listing[call + 1], "// does not return", "{listing:#?}");
     assert!(!listing.contains(&"trap;".to_string()), "{listing:#?}");

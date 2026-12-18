@@ -240,6 +240,7 @@ pub fn lift_x86_64(instructions: &[DecodedInstruction]) -> IrFunction {
         instruction_count: instructions.len(),
         unknown_count,
         mnemonics,
+        architecture: super::IrArchitecture::X86_64,
     }
 }
 

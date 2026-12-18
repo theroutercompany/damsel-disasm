@@ -299,7 +299,7 @@ fn plain_disasm_prints_the_recorded_bytes_on_fixtures() {
 }
 
 /// An ELF file given directly to `disasm` is refused as before, with the
-/// same code, message and exit status.
+/// same code and exit status; the message points to `analyze`.
 #[test]
 fn plain_disasm_of_an_elf_file_is_refused_as_before() {
     let mut failures = Vec::new();

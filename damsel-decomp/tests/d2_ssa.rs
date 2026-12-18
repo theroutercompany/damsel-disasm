@@ -91,6 +91,7 @@ fn phi_candidates_flag_multi_def_registers_at_merges() {
         instruction_count: 6,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let report = build_ssa(&function);
     // Block 2 has two predecessors (blocks 0 and 1).
@@ -137,6 +138,7 @@ fn register_renaming_versions_per_block() {
         instruction_count: 3,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
 
     let renamed = rename_registers(&function);
@@ -218,6 +220,7 @@ fn phi_nodes_merge_cross_block_versions() {
         instruction_count: 5,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
 
     let renamed = rename_registers(&function);
