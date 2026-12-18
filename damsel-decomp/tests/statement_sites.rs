@@ -708,7 +708,8 @@ fn ir_json_from_before_sites_is_read_from_text() {
             "x0 = 0x1;",
             "x1 = *(&sp[0x8]);",
             "*(&sp[0x8]) = x0;",
-            "return;",
+            // No site for the `ret`: it may be an entry, so the value is marked.
+            "return x0; /* x0 may differ by path */",
             "}"
         ]
     );

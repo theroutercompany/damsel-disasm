@@ -15,7 +15,14 @@ GitHub prerelease conventions:
   `rax`/`eax`) since its start or the previous call, `return x0;` / `return rax;`
   after a call (with a marker when the callee has no prototype), and `return;`
   when the block sets nothing (with a marker when the function returns a value
-  elsewhere).
+  elsewhere). A `ret` that a branch or call can enter (or any `ret` when an
+  indirect branch hides the entries) never prints a constant or a call-result
+  claim: it prints `return x0; /* x0 may differ by path */` (`rax` on x86_64)
+  when the function writes the register anywhere. A write before an unknown
+  instruction or a mid-block entry now carries that marker instead of a bare
+  `return;`, an unhandled instruction that writes all of `rax` names `rax` and
+  not `eax`, and a call to a function with a 32-bit prototype returns `w0` /
+  `eax`.
 - A command or web UI request that starts while another process builds the
   navigation index waits for that build and answers from the index it
   makes, as `damsel index` does (up to 600 s), instead of failing after

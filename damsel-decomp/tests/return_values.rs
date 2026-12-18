@@ -236,7 +236,7 @@ fn x86_64_gcc_null_check_ret_as_branch_target_is_marked() {
 #[test]
 fn arm64_ret_as_branch_target_after_a_constant_is_marked() {
     // cbz x1, 1f; mov w0, #1; 1: ret
-    let lines = arm64(&[0xb4000061, 0x52800020, 0xd65f03c0], None);
+    let lines = arm64(&[0xb4000041, 0x52800020, 0xd65f03c0], None);
     assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
     assert_marked_return(&lines);
 }
@@ -295,11 +295,12 @@ fn arm64_ret_as_branch_target_after_a_call_does_not_claim_a_call_result() {
 fn arm64_ret_as_branch_target_after_a_void_call_is_not_a_bare_return() {
     #[rustfmt::skip]
     let lines = arm64(&[
-        0xb4000041, // 1000: cbz x1, 0x1008
-        0x94000002, // 1004: bl _free (0x100c)
-        0xd65f03c0, // 1008: ret
-        0xd65f03c0, // 100c: ret (callee)
-    ], Some((0x1004, "_free")));
+        0x528000e0, // 1000: mov w0, #7
+        0xb4000041, // 1004: cbz x1, 0x100c
+        0x94000002, // 1008: bl _free (0x1010)
+        0xd65f03c0, // 100c: ret
+        0xd65f03c0, // 1010: ret (callee)
+    ], Some((0x1008, "_free")));
     assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
 }
 
@@ -328,7 +329,7 @@ fn x86_64_write_before_rep_stosb_is_marked() {
 #[test]
 fn arm64_write_above_a_mid_block_entry_is_marked() {
     // cbz x1, 1f; mov w0, #1; 1: mov x1, #0; ret
-    let lines = arm64(&[0xb4000061, 0x52800020, 0xd2800001, 0xd65f03c0], None);
+    let lines = arm64(&[0xb4000041, 0x52800020, 0xd2800001, 0xd65f03c0], None);
     assert!(
         has(&lines, "return; /* x0 not set in this block */"),
         "{}",
