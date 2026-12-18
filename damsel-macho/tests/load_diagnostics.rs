@@ -416,6 +416,27 @@ fn an_unreadable_name_of_a_symbol_the_indirect_table_needs_is_a_load_error() {
 }
 
 #[test]
+fn an_indirect_entry_naming_a_defined_symbol_with_an_unreadable_name_is_a_load_error() {
+    // Unlike the case above, the unreadable name is read by the indirect
+    // table step, not by the import table. The first indirect entry points
+    // at local symbol 0, which defines a name no import covers, and the name
+    // cannot be read: the load must stay an error, not degrade to an
+    // `indirect_symbols` diagnostic.
+    let mut bytes = fixture("import-lazy");
+    assert_local_symbols_are_unrelated(&bytes);
+    let table = dysymtab_field(&bytes, 12);
+    let first = word(&bytes, table) as usize;
+    put(&mut bytes, first, 0);
+    break_symbol_name(&mut bytes, 0);
+    let error = load_bounded(bytes).expect_err("an unreadable name the table needs must fail");
+    let message = error.to_string();
+    assert!(
+        message.contains("indirect symbol 0 name"),
+        "the error comes from the indirect table step: {message}"
+    );
+}
+
+#[test]
 fn a_skipped_lazy_bind_stream_is_one_diagnostic() {
     // The stub helpers name the lazy bind records by sequence. With the
     // stream skipped there are none, so the helpers cannot be matched: that
