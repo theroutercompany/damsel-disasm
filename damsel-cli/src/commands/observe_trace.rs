@@ -670,10 +670,31 @@ fn run_strace(
 }
 
 /// A project named with `--project`, by the file name it is for.
-struct GivenProject {
-    dir: PathBuf,
-    file_name: Option<String>,
-    used: bool,
+pub(crate) struct GivenProject {
+    pub(crate) dir: PathBuf,
+    pub(crate) file_name: Option<String>,
+    pub(crate) used: bool,
+}
+
+/// The projects named with `--project`, each by the file name its
+/// directory is for.
+pub(crate) fn given_projects(projects: &[PathBuf]) -> Result<Vec<GivenProject>, CliRunError> {
+    projects
+        .iter()
+        .map(|project| {
+            let dir = resolve_project_dir(project)?;
+            let file_name = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".damsel"))
+                .map(str::to_string);
+            Ok(GivenProject {
+                dir,
+                file_name,
+                used: false,
+            })
+        })
+        .collect()
 }
 
 /// The project to name the frames of `module` with: one named with
@@ -687,7 +708,15 @@ fn trace_project_of(
     if module.state != "read" {
         return None;
     }
-    let path = Path::new(&module.path);
+    project_of_file(Path::new(&module.path), given, own_uid)
+}
+
+/// The project for the file at `path`: see [`trace_project_of`].
+pub(crate) fn project_of_file(
+    path: &Path,
+    given: &mut [GivenProject],
+    own_uid: Option<u32>,
+) -> Option<ProjectUse> {
     let file_name = path.file_name()?.to_str()?;
     let project_use = |dir: &Path, used: bool, detail: &str| ProjectUse {
         path: dir.display().to_string(),
@@ -739,22 +768,7 @@ fn add_trace_project_names(
     report: &mut TraceReport,
     projects: &[PathBuf],
 ) -> Result<Vec<String>, CliRunError> {
-    let mut given = projects
-        .iter()
-        .map(|project| {
-            let dir = resolve_project_dir(project)?;
-            let file_name = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".damsel"))
-                .map(str::to_string);
-            Ok(GivenProject {
-                dir,
-                file_name,
-                used: false,
-            })
-        })
-        .collect::<Result<Vec<_>, CliRunError>>()?;
+    let mut given = given_projects(projects)?;
     let own_uid = KernelSettings::read().effective_uid;
 
     // The project of each module that has one to use, opened once.

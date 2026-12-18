@@ -13,9 +13,12 @@
 
 mod elf;
 mod error;
+pub mod heat;
 #[cfg(target_os = "linux")]
 mod linux;
 mod model;
+pub mod perf;
+pub mod perf_run;
 pub mod procfs;
 mod report;
 mod resolve;
@@ -114,5 +117,25 @@ pub fn trace_report(log: strace::StraceLog) -> Result<TraceReport, strace_run::T
     {
         let _ = log;
         Err(strace_run::TraceError::UnsupportedPlatform)
+    }
+}
+
+/// Place the samples of a profile in the files they are in, as they are
+/// on this machine now, and in their functions: heat and coverage.
+/// `project` may give the functions of the projects of those files.
+pub fn heat_report(
+    profile: &perf::Profile,
+    project: Option<&mut dyn heat::FunctionSource>,
+    limits: heat::HeatLimits,
+) -> Result<heat::HeatReport, perf_run::PerfError> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut files = linux::TraceFiles::new();
+        Ok(heat::build_heat(profile, &mut files, project, limits))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (profile, project, limits);
+        Err(perf_run::PerfError::UnsupportedPlatform)
     }
 }

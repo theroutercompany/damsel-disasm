@@ -215,7 +215,7 @@ pub fn thread_logs(prefix: &Path) -> Result<Vec<(u32, PathBuf)>, TraceError> {
 /// name a pipe or a device, which can block or have effects when
 /// opened, and what a path names can change between a look and an
 /// open: on Linux the path is resolved once and nothing else is opened.
-fn open_log(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn open_log(path: &Path) -> Result<std::fs::File, String> {
     const NOT_A_FILE: &str = "not a regular file";
     #[cfg(target_os = "linux")]
     {
