@@ -31,7 +31,20 @@ GitHub prerelease conventions:
   only its root.
 
 ### Fixed
-
+- Web panels use the loader facts of #590 (#564). The overview says
+  `PIE executable` for an ELF with `DF_1_PIE` in `DT_FLAGS_1`, a static PIE
+  included; it said `shared object or PIE`. The exports route sends
+  `versionDefault`, and the page shows `foo@@V2` for a default version and
+  `foo@V1` for a hidden one (both showed one `@`); the filter finds
+  `foo@@V2`. A `PROGBITS` section of an object file whose offset is past the
+  end of the file is `unreadable` in the sections route, not `zero-fill`;
+  only `SHT_NOBITS` is zero-fill (`ElfSection::sh_type` is new). A Mach-O
+  dylib command whose name offset lies inside the command header is no
+  longer dropped silently: the overview sets `librariesTruncated`, and the
+  page says `unknown (list incomplete)` for an empty list that is
+  incomplete, not `none`. `DF_1_PIE` wins over a SONAME in the file type: a
+  PIE with a SONAME is a `PIE executable`, not a `shared object`. The time
+  of the sections route for 60,000 sections is tracked in #607.
 - The decompiler no longer prints `return;` at every `ret` (DEC-F14). A `ret`
   prints `return <value>;` when the block sets the return register (`x0`/`w0`,
   `rax`/`eax`) since its start or the previous call, `return x0;` / `return rax;`

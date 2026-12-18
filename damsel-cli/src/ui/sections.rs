@@ -577,10 +577,14 @@ fn elf_rows(image: &ElfImage) -> Vec<(SectionRow, &[u8])> {
                         address: region.address,
                         size: region.size,
                         file_size: bytes.len() as u64,
-                        backing: if bytes.is_empty() {
+                        // A PROGBITS section the file does not hold (its
+                        // offset is past the end) is not zero-fill.
+                        backing: if !bytes.is_empty() {
+                            Backing::File
+                        } else if region.nobits {
                             Backing::ZeroFill
                         } else {
-                            Backing::File
+                            Backing::Unreadable
                         },
                         note: None,
                         read: Some(true),
@@ -681,7 +685,8 @@ fn sections_answer(image: &ServedImage) -> serde_json::Value {
 /// the section, both as hex text (a size can be past 2^53). `fileBacked` is
 /// `"file"`, `"zero-fill"` (no bytes in the file by design: `.bss`,
 /// `__bss`) or `"unreadable"` (the image says the section has bytes the
-/// file cannot give: outside the file, or an ELF section outside every
+/// file cannot give: outside the file (a `PROGBITS` section of an object file
+/// whose offset is past the end too), or an ELF section outside every
 /// `PT_LOAD`). `entropy` is Shannon entropy in bits per byte over the file
 /// bytes, `null` when there are none; `sampled` says that only evenly
 /// spaced chunks were read. All the entropy of one request is read within

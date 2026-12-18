@@ -350,6 +350,7 @@ mod tests {
             kind: "text".to_string(),
             executable: true,
             allocated: true,
+            sh_type: 1,
         }
     }
 

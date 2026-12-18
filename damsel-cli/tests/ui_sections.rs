@@ -704,3 +704,140 @@ fn sections_from_a_foreign_origin_or_host_is_refused() {
         .expect("foreign host request");
     assert_eq!(foreign_host.status(), StatusCode::FORBIDDEN);
 }
+
+// --- Object files (ET_REL) and PN_XNUM images built from bytes.
+
+/// `elf64` turned into an object file: ET_REL, no program headers.
+fn object64(data: &[u8], sections: &[Header]) -> Vec<u8> {
+    let mut bytes = elf64(data, &[], sections);
+    bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
+    bytes
+}
+
+/// A server bound to the project `damsel analyze` makes of an object file
+/// (an upload of one is refused), and the id of its image.
+fn serve_object(tag: &str, bytes: &[u8]) -> (UiServer, String, TempDir) {
+    let dir = std::env::temp_dir().join(format!("damsel-ui-sections-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let target = dir.join("image.o");
+    std::fs::write(&target, bytes).expect("write object");
+    let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .arg("analyze")
+        .arg(&target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run analyze");
+    assert!(status.success(), "analyze failed");
+    let project = format!("{}.damsel", target.display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
+        .args(["ui", "--no-open", "--port", "0", "--project", &project])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ui server");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout pipe"))
+        .read_line(&mut line)
+        .expect("read ui server line");
+    let printed = line.split_whitespace().last().expect("ui server url");
+    let (base, fragment) = printed.split_once('#').expect("token in the url");
+    let base_url = base.trim_end_matches('/').to_string();
+    let token = fragment.strip_prefix("token=").expect("token").to_string();
+    let port = base_url
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("port");
+    let server = UiServer {
+        child,
+        base_url,
+        token,
+        port,
+    };
+    let session: Value = server
+        .client()
+        .get(server.url("/api/session"))
+        .send()
+        .expect("session")
+        .json()
+        .expect("session json");
+    let id = session["project"]["image"]["imageId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no image in {session}"))
+        .to_string();
+    (server, id, TempDir(dir))
+}
+
+#[test]
+fn an_object_file_progbits_section_past_the_end_of_the_file_is_unreadable() {
+    let data = vec![0x41u8; 64];
+    let past = 1 << 20;
+    let bytes = object64(
+        &data,
+        &[
+            (SHT_PROGBITS, SHF_ALLOC, 0, 64, 16),
+            (SHT_PROGBITS, SHF_ALLOC, 0, past, 16),
+            (SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, 0, 32),
+        ],
+    );
+    let (server, image, _dir) = serve_object("relpast", &bytes);
+    let answer = server.sections_ok(&image);
+    let rows = answer["sections"].as_array().expect("sections");
+    let backing: Vec<&Value> = rows.iter().map(|row| &row["fileBacked"]).collect();
+    assert_eq!(backing, ["file", "unreadable", "zero-fill"], "{answer}");
+}
+
+#[test]
+fn an_object_file_with_60000_sections_is_answered_with_every_row() {
+    const COUNT: usize = 60_000;
+    let data = vec![0x5au8; 4096];
+    let headers: Vec<Header> = (0..COUNT)
+        .map(|_| (SHT_PROGBITS, SHF_ALLOC, 0, 64, 8))
+        .collect();
+    let bytes = object64(&data, &headers);
+    let (server, image, _dir) = serve_object("rel60k", &bytes);
+    // A smoke test: the route answers for 60,000 sections, with every row.
+    // The bound is a generous backstop against a hang, not a speed
+    // guarantee (the answer takes about 2 s in a debug build; see #607).
+    let started = Instant::now();
+    let response = server.sections(&image);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(30),
+        "{COUNT} object sections took {took:?}"
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer: Value = response.json().expect("json body");
+    assert_eq!(
+        answer["sections"].as_array().expect("sections").len(),
+        COUNT
+    );
+}
+
+#[test]
+fn a_pn_xnum_image_gives_the_same_bytes_in_the_route_and_in_the_loader() {
+    // e_phnum = 0xffff; the real count (1) is in section 0's sh_info.
+    let data: Vec<u8> = (0..256).map(|at| at as u8 ^ 0x5a).collect();
+    let base = 64 + 56;
+    let address = 0x10000u64;
+    let mut bytes = elf64(
+        &data,
+        &[(LOAD, 5, 0, address - base as u64, 4096, 4096)],
+        &[(SHT_PROGBITS, SHF_ALLOC, address + 16, 0, 32)],
+    );
+    let headers_at = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    bytes[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
+    bytes[headers_at + 44..headers_at + 48].copy_from_slice(&1u32.to_le_bytes());
+
+    let image = damsel_elf::load_bytes(None, bytes.clone()).expect("load");
+    let expected = image.bytes_from_vaddr(address + 16, 32).to_vec();
+    assert_eq!(expected.len(), 32, "the loader maps the section");
+
+    let server = UiServer::spawn();
+    let (id, _dir) = open_built(&server, "xnum", &bytes);
+    let answer = server.sections_ok(&id);
+    let row = section(&answer, ".s", None);
+    assert_eq!(row["fileBacked"], "file", "{row}");
+    assert_eq!(row["fileSize"], "0x20", "{row}");
+}

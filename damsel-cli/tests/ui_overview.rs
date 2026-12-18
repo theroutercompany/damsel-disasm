@@ -652,3 +652,48 @@ fn overview_of_an_image_whose_file_changed_is_refused() {
     let response = server.overview(&image);
     assert_ne!(response.status(), StatusCode::OK);
 }
+
+#[test]
+fn a_static_pie_is_a_pie_executable_by_its_dt_flags_1() {
+    // `elf-plt-x86_64` is a PIE with `DF_1_PIE` and no SONAME. Without its
+    // interpreter (PT_INTERP turned into PT_NULL) it is what a static PIE is
+    // in `e_type` and the dynamic section: ET_DYN, no interpreter, no SONAME.
+    let mut bytes = fixture_bytes("elf-plt-x86_64");
+    let word = |bytes: &[u8], at: usize, size: usize| {
+        let mut value = [0u8; 8];
+        value[..size].copy_from_slice(&bytes[at..at + size]);
+        u64::from_le_bytes(value) as usize
+    };
+    let (table, count, entry) = (
+        word(&bytes, 0x20, 8),
+        word(&bytes, 0x38, 2),
+        word(&bytes, 0x36, 2),
+    );
+    let interp = (0..count)
+        .map(|index| table + index * entry)
+        .find(|at| word(&bytes, *at, 4) == 3)
+        .expect("a PT_INTERP");
+    bytes[interp..interp + 4].fill(0);
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "staticpie", &bytes);
+    let answer = server.overview_ok(&image);
+    assert!(answer["interpreter"].is_null(), "{answer}");
+    assert_eq!(answer["fileType"], "PIE executable", "{answer}");
+}
+
+#[test]
+fn a_dylib_command_whose_name_is_inside_its_header_marks_the_list_incomplete() {
+    const LC_LOAD_DYLIB: u32 = 0xc;
+    let mut bytes = fixture_bytes("import-lazy");
+    let (_, at) = load_commands(&bytes)
+        .into_iter()
+        .find(|(found, _)| *found == LC_LOAD_DYLIB)
+        .expect("a dylib command");
+    // The name offset is read from the dylib_command; 16 is inside it.
+    bytes[at + 8..at + 12].copy_from_slice(&16u32.to_le_bytes());
+    let server = UiServer::spawn();
+    let (image, _dir) = open_built(&server, "dylibhdr", &bytes);
+    let answer = server.overview_ok(&image);
+    assert_eq!(answer["libraries"], json!([]), "{answer}");
+    assert_eq!(answer["librariesTruncated"], true, "{answer}");
+}

@@ -34,6 +34,8 @@ pub(super) struct ExportRow {
     section: Option<Arc<str>>,
     /// The version of a versioned ELF symbol (`.gnu.version`), if any.
     version: Option<String>,
+    /// `version` is the default one (`foo@@V2`), not a hidden one (`foo@V1`).
+    version_default: bool,
 }
 
 /// The exports of an image, sorted by name and then by address.
@@ -47,6 +49,7 @@ impl ExportRow {
             "kind": self.kind,
             "section": self.section.as_deref(),
             "version": self.version,
+            "versionDefault": self.version_default,
         })
     }
 }
@@ -202,6 +205,7 @@ pub(super) fn image_exports(image: &ServedImage) -> ExportRows {
                             .as_deref()
                             .and_then(|name| names.get(name).cloned()),
                         version: None,
+                        version_default: false,
                     }
                 })
                 .collect::<Vec<_>>()
@@ -267,6 +271,7 @@ pub(super) fn image_exports(image: &ServedImage) -> ExportRows {
                         section: section
                             .and_then(|section| names.get(section.name.as_str()).cloned()),
                         version: symbol.version.clone(),
+                        version_default: symbol.version.is_some() && symbol.version_default,
                     }
                 })
                 .collect()
@@ -295,13 +300,15 @@ fn name_matches(name: &str, needle: &str) -> bool {
 }
 
 /// Whether `row` shows `needle` (in lower case): in its name, or in
-/// `name@version`, the text the page displays for a versioned export.
+/// `name@version` (`name@@version` for a default version), the text the page
+/// displays for a versioned export.
 fn row_matches(row: &ExportRow, needle: &str) -> bool {
     name_matches(&row.name, needle)
-        || row
-            .version
-            .as_deref()
-            .is_some_and(|version| name_matches(&format!("{}@{version}", row.name), needle))
+        || row.version.as_deref().is_some_and(|version| {
+            name_matches(&format!("{}@{version}", row.name), needle)
+                || (row.version_default
+                    && name_matches(&format!("{}@@{version}", row.name), needle))
+        })
 }
 
 /// The page of the rows whose name contains `needle` (any case; all rows
@@ -338,7 +345,8 @@ fn page_of<'a>(
 ///
 /// ```json
 /// { "exports": [{ "name": "_main", "address": "0x1000004b8",
-///                 "kind": "code", "section": "__text", "version": null }],
+///                 "kind": "code", "section": "__text", "version": null,
+///                 "versionDefault": false }],
 ///   "total": 3, "offset": 0, "limit": 100 }
 /// ```
 ///
@@ -346,6 +354,10 @@ fn page_of<'a>(
 /// absolute symbol has no section). `version` is the ELF symbol version
 /// (`foo@VERS_1` and `foo@@VERS_2` are two rows of the name `foo` at
 /// different addresses), `null` for an unversioned symbol and in Mach-O.
+/// `versionDefault` is true for the default version of a symbol the image
+/// defines (`foo@@VERS_2`, which the page shows with two `@`), false for a
+/// hidden one (`foo@VERS_1`), an unversioned symbol and a file without
+/// section headers.
 ///
 /// What counts as an export (see `elf_exported`): a defined symbol of
 /// external (Mach-O) or global, weak or unique (ELF) binding and default or
@@ -436,6 +448,7 @@ mod tests {
             kind: None,
             section: None,
             version: None,
+            version_default: false,
         };
         let rows = vec![row("_A", 9), row("_b", 1), row("_b", 2)];
         let (all, total) = page_of(&rows, " ", 1, 5);

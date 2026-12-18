@@ -777,3 +777,43 @@ fn the_filter_matches_the_name_with_its_version_as_displayed() {
     assert!(one("?q=plain@VERS_1").is_empty());
     assert!(one("?q=foo@VERS_3").is_empty());
 }
+
+#[test]
+fn a_default_version_is_told_from_a_hidden_one() {
+    // `versioned-exports.so` defines `foo@VERS_1` (hidden) and `foo@@VERS_2`
+    // and `plain@@VERS_2` (default).
+    let server = UiServer::spawn();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/versioned-exports.so");
+    let image = server.open_path(&path);
+    let answer = server.exports_ok(&image, "?q=foo");
+    let rows = answer["exports"].as_array().expect("exports");
+    let default_of = |version: &str| {
+        rows.iter()
+            .find(|row| row["name"] == "foo" && row["version"] == version)
+            .map(|row| row["versionDefault"].clone())
+            .unwrap_or_else(|| panic!("no foo@{version} in {answer}"))
+    };
+    assert_eq!(default_of("VERS_1"), false, "{answer}");
+    assert_eq!(default_of("VERS_2"), true, "{answer}");
+    let plain = server.exports_ok(&image, "?q=plain");
+    assert_eq!(entry(&plain, "plain")["versionDefault"], true, "{plain}");
+    // An unversioned symbol has none.
+    let macho = server.open("arm64-symbolized");
+    let answer = server.exports_ok(&macho, "");
+    assert_eq!(entry(&answer, "_main")["versionDefault"], false, "{answer}");
+}
+
+#[test]
+fn the_filter_matches_a_default_version_as_displayed_with_two_at_signs() {
+    let server = UiServer::spawn();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/versioned-exports.so");
+    let image = server.open_path(&path);
+    let one = |query: &str| name_versions(&server.exports_ok(&image, query));
+    let foo_2 = vec![("foo".to_owned(), Some("VERS_2".to_owned()))];
+    assert_eq!(one("?q=foo@@VERS_2"), foo_2);
+    assert_eq!(one("?q=foo%40%40vers_2"), foo_2);
+    // The hidden version is displayed with one: two do not match it.
+    assert!(one("?q=foo@@VERS_1").is_empty());
+    // One `@` still matches both spellings' common text, as before.
+    assert_eq!(one("?q=foo@VERS_2"), foo_2);
+}

@@ -474,6 +474,9 @@ pub struct ElfSection {
     /// reading them through `read_at_vaddr` would read unrelated bytes.
     /// In an object file an allocated section of size 0 has address 0 too.
     pub allocated: bool,
+    /// `sh_type` (`SHT_NOBITS` is 8): tells a section the file holds no
+    /// bytes for by design (`.bss`) from one whose bytes it lacks.
+    pub sh_type: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

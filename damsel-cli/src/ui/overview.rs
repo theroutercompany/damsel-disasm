@@ -205,7 +205,9 @@ fn macho_commands(slice: &[u8]) -> MachoCommands {
                         });
                     }
                     (_, Some(_)) => found.libraries_cut = true,
-                    (_, None) => {}
+                    // A name the command does not hold: a library the list
+                    // cannot show.
+                    (_, None) => found.libraries_cut = true,
                 }
             }
             LC_UUID if size >= 24 && found.uuid.is_none() => {
@@ -375,19 +377,21 @@ fn elf_file_type(
     position_independent: bool,
     interpreter: bool,
     soname: bool,
+    pie_flag: bool,
 ) -> &'static str {
     if relocatable {
         "object file"
     } else if position_independent {
-        // The loader keeps no `DF_1_PIE`, so the two are told apart by what
-        // they name: a shared library has a SONAME (libc names an
-        // interpreter too); a PIE executable has an interpreter and no
-        // SONAME. With neither (a static PIE, a library linked without a
-        // SONAME) the file does not say.
-        match (interpreter, soname) {
-            (_, true) => "shared object",
-            (true, false) => "PIE executable",
-            (false, false) => "shared object or PIE",
+        // `DF_1_PIE` of `DT_FLAGS_1` says it is an executable, a static PIE
+        // included, whatever it names (glibc will not `dlopen` it). Without
+        // it (a linker that does not write it) the two are told apart by what they name: a shared library has a SONAME
+        // (libc names an interpreter too); a PIE executable has an
+        // interpreter and no SONAME. With neither the file does not say.
+        match (pie_flag, interpreter, soname) {
+            (true, _, _) => "PIE executable",
+            (false, _, true) => "shared object",
+            (false, true, false) => "PIE executable",
+            (false, false, false) => "shared object or PIE",
         }
     } else {
         "executable"
@@ -401,6 +405,10 @@ fn elf_overview(image: &ElfImage, served: &ServedImage) -> Value {
         image.is_position_independent,
         interpreter.is_some(),
         image.soname.is_some(),
+        image.dynamic.iter().any(|entry| {
+            matches!(entry, ElfDynamicEntry::Flags(text)
+                if text.split_whitespace().any(|flag| flag == "PIE"))
+        }),
     );
     let loads = || {
         image
@@ -515,9 +523,10 @@ fn overview_answer(image: &ServedImage) -> Value {
 /// `format` is `ELF` or `Mach-O` (the page does not open a dyld shared
 /// cache). Addresses are `"0x.."` text. A fact the image does not give is
 /// `null`; the page says "unknown". `fileType` is `executable`,
-/// `PIE executable` (an ELF `ET_DYN` with an interpreter and no `DT_SONAME`),
+/// `PIE executable` (an ELF `ET_DYN` with `DF_1_PIE` in `DT_FLAGS_1`, or, where
+/// the file has no such flag, with an interpreter and no `DT_SONAME`),
 /// `shared object` (an `ET_DYN` with a `DT_SONAME`), `shared object or PIE`
-/// (an `ET_DYN` with neither: the file does not say), `object file`, `dylib`, `bundle` and the other Mach-O file types.
+/// (an `ET_DYN` with none of those: the file does not say), `object file`, `dylib`, `bundle` and the other Mach-O file types.
 /// `entryPoint` is null for an object file and for an image with none;
 /// `imageBase` is the lowest `PT_LOAD` address (ELF) or the `__TEXT`
 /// address (Mach-O), null for an object file. `buildId.kind` is
@@ -539,7 +548,9 @@ fn overview_answer(image: &ServedImage) -> Value {
 /// version }`) and `sdk` are Mach-O facts; null for an ELF.
 ///
 /// Lists are cut at 1000 entries (`librariesTruncated`, `rpathsTruncated`)
-/// and each text at 1024 bytes. The answer is built by the first request and
+/// and each text at 1024 bytes. A Mach-O dylib command that holds no name
+/// (its name offset lies inside the command header) is left out of the list
+/// and sets `librariesTruncated`. The answer is built by the first request and
 /// kept with the image.
 pub(super) async fn image_overview(
     State(state): State<AppState>,
@@ -684,6 +695,8 @@ mod tests {
         let found = macho_commands(&macho(2, 0, &[bad, low, dylib(LC_LOAD_DYLIB, "/ok")]));
         assert_eq!(found.libraries.len(), 1);
         assert_eq!(found.libraries[0].name, "/ok");
+        // The dropped command leaves the list incomplete.
+        assert!(found.libraries_cut);
     }
 
     #[test]
@@ -738,18 +751,48 @@ mod tests {
     }
 
     #[test]
-    fn an_elf_with_an_interpreter_and_a_soname_is_a_shared_object() {
+    fn an_elf_with_an_interpreter_and_a_soname_is_a_shared_object_unless_df_1_pie_says_otherwise() {
         // Position independent, `ld.so` named: a PIE executable has no
         // SONAME; a shared library that names an interpreter (libc) does.
-        assert_eq!(elf_file_type(false, true, true, false), "PIE executable");
-        assert_eq!(elf_file_type(false, true, true, true), "shared object");
-        assert_eq!(elf_file_type(false, true, false, true), "shared object");
+        assert_eq!(
+            elf_file_type(false, true, true, false, false),
+            "PIE executable"
+        );
+        assert_eq!(
+            elf_file_type(false, true, true, true, false),
+            "shared object"
+        );
+        assert_eq!(
+            elf_file_type(false, true, false, true, false),
+            "shared object"
+        );
         // Neither fact: a static PIE or a library with no SONAME.
         assert_eq!(
-            elf_file_type(false, true, false, false),
+            elf_file_type(false, true, false, false, false),
             "shared object or PIE"
         );
-        assert_eq!(elf_file_type(true, true, false, false), "object file");
-        assert_eq!(elf_file_type(false, false, true, false), "executable");
+        // `DF_1_PIE` says it: a static PIE has no interpreter either.
+        assert_eq!(
+            elf_file_type(false, true, false, false, true),
+            "PIE executable"
+        );
+        // The flag wins over a SONAME: glibc refuses to `dlopen` such a file
+        // as a position-independent executable.
+        assert_eq!(
+            elf_file_type(false, true, true, true, true),
+            "PIE executable"
+        );
+        assert_eq!(
+            elf_file_type(false, true, false, true, true),
+            "PIE executable"
+        );
+        assert_eq!(
+            elf_file_type(true, true, false, false, false),
+            "object file"
+        );
+        assert_eq!(
+            elf_file_type(false, false, true, false, false),
+            "executable"
+        );
     }
 }

@@ -147,6 +147,10 @@ pub fn load_bytes(label: Option<String>, bytes: Vec<u8>) -> Result<ElfImage> {
             kind: kind.to_string(),
             executable,
             allocated,
+            sh_type: file
+                .elf_section_table()
+                .section(section.index())
+                .map_or(0, |header| header.sh_type.get(endian).0),
         });
     }
 
