@@ -10,17 +10,17 @@
 
 #![cfg(unix)]
 
+mod support;
+
 use assert_cmd::Command;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+use support::WorkDir;
 
 #[path = "support/store_gone.rs"]
 mod store_gone;
-
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One test at a time. Each test writes a program or a script and runs
 /// it at once. A process started by another thread in between inherits
@@ -34,23 +34,8 @@ fn alone() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A new directory, by its real path: the kernel reports mapped files by
-/// real path.
-fn work_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "damsel-observe-cli-{name}-{}-{nanos}-{}",
-        std::process::id(),
-        DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create work dir");
-    // Whatever the umask: a project is taken only from a directory no
-    // one else can write.
-    set_mode(&dir, 0o755);
-    dir.canonicalize().expect("real path of the work dir")
+fn work_dir(name: &str) -> WorkDir {
+    support::work_dir("damsel-observe-cli", name)
 }
 
 fn set_mode(path: &Path, mode: u32) {
