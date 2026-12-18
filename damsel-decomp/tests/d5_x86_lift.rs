@@ -41,7 +41,14 @@ fn x86_blob_lifts_call_and_return() {
     let pseudocode = render_pseudocode(&function, Some("exported_func"));
     let texts: Vec<&str> = pseudocode.lines.iter().map(|l| l.text.as_str()).collect();
     assert!(texts.iter().any(|t| t.contains(&format!("sub_{:x}", 0x40 + helper))));
-    assert!(texts.iter().any(|t| t.starts_with("return")));
+    assert!(
+        texts.iter().any(|t| *t == "return rax; /* callee result, if it returns one */"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| *t == "return; /* rax not set in this block */"),
+        "{texts:?}"
+    );
     assert!(texts.iter().any(|t| t.contains("*(uint64_t *)(sp")), "push/pop render as stack ops");
 }
 

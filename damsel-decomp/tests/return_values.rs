@@ -93,7 +93,7 @@ fn arm64_call_result_is_returned_from_the_register() {
         0xd65f03c0, // 1008: ret (callee)
     ], Some((0x1000, "_helper")));
     assert!(
-        lines.iter().any(|l| l.starts_with("return x0;")),
+        has(&lines, "return x0; /* callee result, if it returns one */"),
         "{}",
         listing(&lines)
     );
@@ -106,7 +106,10 @@ fn arm64_call_result_is_returned_from_the_register() {
 
 #[test]
 fn arm64_void_prototype_call_returns_nothing() {
-    let lines = arm64(&[0x94000002, 0xd65f03c0, 0xd65f03c0], Some((0x1000, "_free")));
+    let lines = arm64(
+        &[0x94000002, 0xd65f03c0, 0xd65f03c0],
+        Some((0x1000, "_free")),
+    );
     assert!(has(&lines, "return;"), "{}", listing(&lines));
 }
 
@@ -139,7 +142,10 @@ fn arm64_definition_in_another_block_gives_no_constant_and_a_marker() {
 
 #[test]
 fn arm64_noreturn_end_has_no_return() {
-    let lines = arm64(&[0x52800020, 0x94000002, 0xd65f03c0], Some((0x1004, "_exit")));
+    let lines = arm64(
+        &[0x52800020, 0x94000002, 0xd65f03c0],
+        Some((0x1004, "_exit")),
+    );
     assert!(
         !lines.iter().any(|l| l.starts_with("return 0x1")),
         "{}",
@@ -157,13 +163,7 @@ fn x86_64_constant_in_eax_is_returned() {
 #[test]
 fn x86_64_xor_zeroing_eax_is_returned() {
     let lines = x86_64(&[0x31, 0xc0, 0xc3], None);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "return 0x0;" || l == "return eax;"),
-        "{}",
-        listing(&lines)
-    );
+    assert!(has(&lines, "return eax;"), "{}", listing(&lines));
 }
 
 #[test]
@@ -177,7 +177,220 @@ fn x86_64_call_result_is_returned_from_rax() {
     // call 0x1010; ret
     let lines = x86_64(&[0xe8, 0x0b, 0, 0, 0, 0xc3], Some((0x1000, "_helper")));
     assert!(
-        lines.iter().any(|l| l.starts_with("return rax;")),
+        has(&lines, "return rax; /* callee result, if it returns one */"),
+        "{}",
+        listing(&lines)
+    );
+}
+
+const MERGED_ARM64: &str = "return x0; /* x0 may differ by path */";
+const MERGED_X86_64: &str = "return rax; /* rax may differ by path */";
+
+/// No `return <constant>;` and every `return` line carries a marker.
+fn assert_marked_return(lines: &[String]) {
+    assert!(
+        !lines.iter().any(|l| l.starts_with("return 0x")),
+        "{}",
+        listing(lines)
+    );
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("return"))
+            .all(|l| l.contains("/*")),
+        "{}",
+        listing(lines)
+    );
+}
+
+// Finding 1: a `ret` that a branch jumps to bypasses the writes above it.
+
+#[test]
+fn arm64_clang_null_check_ret_as_branch_target_is_marked() {
+    // int h(int *p){ if (!p) return 0; *p = 3; return 1; } (clang -O2)
+    let lines = arm64(
+        &[0xb4000080, 0x52800068, 0xb9000008, 0x52800020, 0xd65f03c0],
+        None,
+    );
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn x86_64_gcc_null_check_ret_as_branch_target_is_marked() {
+    // The same function, gcc -Os.
+    #[rustfmt::skip]
+    let lines = x86_64(&[
+        0xf3, 0x0f, 0x1e, 0xfa,                   // endbr64
+        0x31, 0xc0,                               // xor eax, eax
+        0x48, 0x85, 0xff,                         // test rdi, rdi
+        0x74, 0x0b,                               // jz ret
+        0xc7, 0x07, 0x03, 0x00, 0x00, 0x00,       // mov dword [rdi], 3
+        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xc3,                                     // ret
+    ], None);
+    assert!(has(&lines, MERGED_X86_64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_ret_as_branch_target_after_a_constant_is_marked() {
+    // cbz x1, 1f; mov w0, #1; 1: ret
+    let lines = arm64(&[0xb4000061, 0x52800020, 0xd65f03c0], None);
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn x86_64_ret_as_branch_target_after_a_constant_is_marked() {
+    // test rdi, rdi; jz 1f; mov eax, 1; 1: ret
+    let lines = x86_64(
+        &[0x48, 0x85, 0xff, 0x74, 0x05, 0xb8, 1, 0, 0, 0, 0xc3],
+        None,
+    );
+    assert!(has(&lines, MERGED_X86_64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_two_arm_merge_does_not_return_the_last_arm_constant() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xb4000081, // 1000: cbz x1, 0x1010
+        0x52800020, // 1004: mov w0, #1
+        0x14000002, // 1008: b 0x1010 .. 2f
+        0x52800040, // 100c: mov w0, #2
+        0xd65f03c0, // 1010: ret
+    ], None);
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_indirect_branch_makes_every_ret_a_possible_entry() {
+    // br x8; mov w0, #1; ret
+    let lines = arm64(&[0xd61f0100, 0x52800020, 0xd65f03c0], None);
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_ret_as_branch_target_after_a_call_does_not_claim_a_call_result() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xb4000041, // 1000: cbz x1, 0x1008
+        0x94000002, // 1004: bl _helper (0x100c)
+        0xd65f03c0, // 1008: ret
+        0xd65f03c0, // 100c: ret (callee)
+    ], Some((0x1004, "_helper")));
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert!(
+        !lines.iter().any(|l| l.contains("callee result")),
+        "{}",
+        listing(&lines)
+    );
+}
+
+#[test]
+fn arm64_ret_as_branch_target_after_a_void_call_is_not_a_bare_return() {
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xb4000041, // 1000: cbz x1, 0x1008
+        0x94000002, // 1004: bl _free (0x100c)
+        0xd65f03c0, // 1008: ret
+        0xd65f03c0, // 100c: ret (callee)
+    ], Some((0x1004, "_free")));
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+}
+
+// Finding 2: a write in the block before an unknown instruction or an entry.
+
+#[test]
+fn x86_64_write_before_cdq_is_marked() {
+    let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0x99, 0xc3], None); // mov eax,5; cdq; ret
+    assert!(
+        has(&lines, "return; /* rax not set in this block */"),
+        "{}",
+        listing(&lines)
+    );
+}
+
+#[test]
+fn x86_64_write_before_rep_stosb_is_marked() {
+    let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0xf3, 0xaa, 0xc3], None);
+    assert!(
+        has(&lines, "return; /* rax not set in this block */"),
+        "{}",
+        listing(&lines)
+    );
+}
+
+#[test]
+fn arm64_write_above_a_mid_block_entry_is_marked() {
+    // cbz x1, 1f; mov w0, #1; 1: mov x1, #0; ret
+    let lines = arm64(&[0xb4000061, 0x52800020, 0xd2800001, 0xd65f03c0], None);
+    assert!(
+        has(&lines, "return; /* x0 not set in this block */"),
+        "{}",
+        listing(&lines)
+    );
+}
+
+#[test]
+fn arm64_write_then_indirect_branch_then_ret_is_marked() {
+    // cbz x1, 1f; br x8; 1: mov w0, #1; mov x1, #2; ret
+    let lines = arm64(
+        &[0xb4000041, 0xd61f0100, 0x52800020, 0xd2800041, 0xd65f03c0],
+        None,
+    );
+    assert_marked_return(&lines);
+}
+
+// Finding 3: the widest view written by the same instruction names the value.
+
+#[test]
+fn x86_64_movsxd_after_a_32_bit_write_returns_rax() {
+    // mov eax, 5; movsxd rax, edi; ret
+    let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0x48, 0x63, 0xc7, 0xc3], None);
+    assert!(has(&lines, "return rax;"), "{}", listing(&lines));
+}
+
+// Known prototypes and x86 markers.
+
+#[test]
+fn arm64_known_64_bit_prototype_returns_x0_unmarked() {
+    let lines = arm64(
+        &[0x94000002, 0xd65f03c0, 0xd65f03c0],
+        Some((0x1000, "_strlen")),
+    );
+    assert!(has(&lines, "return x0;"), "{}", listing(&lines));
+}
+
+#[test]
+fn arm64_known_32_bit_prototype_returns_w0() {
+    let lines = arm64(
+        &[0x94000002, 0xd65f03c0, 0xd65f03c0],
+        Some((0x1000, "_atoi")),
+    );
+    assert!(has(&lines, "return w0;"), "{}", listing(&lines));
+}
+
+#[test]
+fn x86_64_known_32_bit_prototype_returns_eax() {
+    let lines = x86_64(&[0xe8, 0x0b, 0, 0, 0, 0xc3], Some((0x1000, "_atoi")));
+    assert!(has(&lines, "return eax;"), "{}", listing(&lines));
+}
+
+#[test]
+fn x86_64_ret_that_sets_nothing_is_marked_when_another_returns_a_value() {
+    // test rdi,rdi; jz 1f; mov eax,1; ret; 1: ret
+    let lines = x86_64(
+        &[0x48, 0x85, 0xff, 0x74, 0x06, 0xb8, 1, 0, 0, 0, 0xc3, 0xc3],
+        None,
+    );
+    assert!(has(&lines, "return 0x1;"), "{}", listing(&lines));
+    assert!(
+        has(&lines, "return; /* rax not set in this block */"),
         "{}",
         listing(&lines)
     );
