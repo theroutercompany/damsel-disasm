@@ -187,22 +187,26 @@ fn explain_in_require_builds_a_missing_index() {
     assert!(project.nav().is_file(), "require builds the index");
 }
 
-/// While another connection holds the index, `auto` and `off` answer from
-/// the facts; `require` reports `store_error`.
+/// While another connection holds the index, `off` answers from the facts;
+/// `auto` and `require` report `store_error`.
 #[test]
 fn explain_with_a_held_index_follows_the_mode() {
     let project = ExplainProject::new("held");
     let reference = project.explain(Some("off"));
     assert!(reference.status.success());
     let _held = hold_index(&project.dir);
-    for mode in [None, Some("auto"), Some("off")] {
+    let output = project.explain(Some("off"));
+    assert!(output.status.success(), "off: {}", text(&output.stderr));
+    assert_eq!(output.stdout, reference.stdout, "off");
+    for mode in [None, Some("auto")] {
         let output = project.explain(mode);
+        assert_eq!(output.status.code(), Some(1), "{mode:?}");
+        assert!(output.stdout.is_empty(), "{mode:?}");
+        let stderr = text(&output.stderr);
         assert!(
-            output.status.success(),
-            "{mode:?}: {}",
-            text(&output.stderr)
+            stderr.contains("store_error") && stderr.contains("DAMSEL_NAV_INDEX=off"),
+            "{mode:?}: {stderr}"
         );
-        assert_eq!(output.stdout, reference.stdout, "{mode:?}");
     }
     let output = project.explain(Some("require"));
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout));

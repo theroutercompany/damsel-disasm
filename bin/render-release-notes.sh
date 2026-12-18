@@ -6,7 +6,7 @@ usage() {
 Usage: bin/render-release-notes.sh \
   --template <path> \
   --output <path> \
-  --channel <nightly|beta> \
+  --channel <nightly|beta|stable> \
   --display-version <version> \
   --release-tag <tag> \
   --artifact-name <name.tar.gz> \

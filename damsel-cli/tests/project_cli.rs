@@ -7,6 +7,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Tells apart scratch directories made in the same clock tick: the
+/// clock of some hosts counts only microseconds, and tests run in parallel.
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -19,7 +23,8 @@ fn smoke_dir(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("damsel-project-cli-{name}-{nanos}"));
+    let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("damsel-project-cli-{name}-{nanos}-{seq}"));
     std::fs::create_dir_all(&dir).expect("create smoke dir");
     dir
 }
@@ -447,7 +452,7 @@ fn decompile_command_renders_pseudocode_with_provenance() {
     assert_eq!(body["pseudocode"]["name"], "_main");
     let lines = body["pseudocode"]["lines"].as_array().unwrap();
     let texts: Vec<&str> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
-    assert!(texts.iter().any(|t| t.trim() == "_exported_sum();"));
+    assert!(texts.iter().any(|t| t.trim().starts_with("_exported_sum(")));
     assert!(texts.iter().any(|t| *t == "return;"));
     // cset now models as a conditional-set assignment (6.14) — the
     // adrp unknown from earlier versions is also gone.
@@ -1981,10 +1986,11 @@ fn diff_pseudocode_surfaces_real_changes() {
         .collect();
     assert!(texts.iter().any(|t| t.contains("w8 + 0x5")), "{texts:#?}");
     assert!(texts.iter().any(|t| t.contains("w8 + 0x7")), "{texts:#?}");
-    // exported_sum: helper(1) became helper(2).
+    // exported_sum: helper(1) became helper(2): the argument register's
+    // write and the call that shows it both change.
     let sum = by_name("_exported_sum");
-    assert_eq!(sum["added"], 1);
-    assert_eq!(sum["removed"], 1);
+    assert_eq!(sum["added"], 2);
+    assert_eq!(sum["removed"], 2);
     // main: the 11-compare became 12.
     let main = by_name("_main");
     assert_eq!(main["added"], 2);

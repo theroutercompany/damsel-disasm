@@ -183,12 +183,13 @@ fn bound_window(payload: &str) -> Option<std::ops::Range<u64>> {
 }
 
 /// [`summarize_named`], answered from the navigation index when the
-/// project has a fresh one and a single source, and from the facts
-/// otherwise. The report is the same either way for the facts the
-/// analyzers write; with the index only the function's own rows are
-/// read. The index is as fresh as [`damsel_project::nav::open_fresh`]
-/// says: facts put after the last build without a rebuild are not in its
-/// rows.
+/// project has a single source, and from the facts otherwise (the index
+/// does not record the source of a reference or a string). The index is
+/// brought up to date first ([`damsel_project::nav::open_for_reader`]); an
+/// index that cannot be had is an error, not a reason to read the facts.
+/// The report is the same either way for the facts the analyzers write;
+/// with the index only the function's own rows are read. Facts put after
+/// the last build without a rebuild are not in its rows.
 pub fn summarize_named_indexed(
     store: &damsel_project::StoreHandle,
     source_id: i64,
@@ -201,9 +202,9 @@ pub fn summarize_named_indexed(
 }
 
 /// The summary from the navigation index alone. `None` when the index
-/// cannot answer for the facts: there is none, it is stale or busy, or
-/// the project has another source than `source_id` (the index does not
-/// record the source of a reference or a string). `Some(Err(..))` is the
+/// cannot answer for the facts: the project has another source than
+/// `source_id` (the index does not record the source of a reference or a
+/// string). An index that cannot be brought up to date is an error. `Some(Err(..))` is the
 /// answer the facts would give for a function that is not there.
 pub fn summarize_from_index(
     store: &damsel_project::StoreHandle,
@@ -216,9 +217,7 @@ pub fn summarize_from_index(
     if sources.len() != 1 || sources[0].source_id != source_id {
         return Ok(None);
     }
-    let Ok(nav) = nav::open_fresh(store)? else {
-        return Ok(None);
-    };
+    let nav = nav::open_for_reader(store)?;
 
     let not_found = |what: String| Ok(Some(Err(SummaryError::FunctionNotFound(what))));
     let own = if let Some(hex) = selector.strip_prefix("0x") {

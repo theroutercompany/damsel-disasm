@@ -21,10 +21,10 @@
 //!    digit is required, so a mistyped name (`each`) is never an address.
 //! 7. A base (rules 1 to 6) and `+` or `-` one number.
 //!
-//! A [`Resolver`] reads the navigation index when a fresh one exists and
-//! the seed and annotation facts otherwise. Both give the same answers.
-//! It never builds or writes an index, and a missing, stale, busy or
-//! damaged one is not an error. Everything else comes from the project
+//! A [`Resolver`] reads the navigation index ([`Resolver::open`] brings it
+//! up to date first and fails when it cannot) or, when asked explicitly,
+//! the seed and annotation facts ([`Resolver::open_on_facts`]). Both give
+//! the same answers. Everything else comes from the project
 //! store by object key. The binary is never read: names and segments that
 //! only the binary has are not known here.
 
@@ -719,15 +719,15 @@ pub struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    /// Open the resolver of `store`'s project: on its navigation index
-    /// when a fresh one exists and can be read, else on its facts.
+    /// Open the resolver of `store`'s project on its navigation index,
+    /// brought up to date first ([`super::open_for_reader`]). An index
+    /// that cannot be had or read is the error, never a reason to read the
+    /// facts: for that, [`Resolver::open_on_facts`] is the explicit way.
     pub fn open(store: &'a SqliteStore) -> Result<Self, StoreError> {
-        let index = match open_fresh(store)? {
-            // An index that opens but cannot be read is damaged.
-            Ok(nav) if nav.function_count(None).is_ok() => Some(nav),
-            _ => None,
-        };
-        Self::over(store, index)
+        let nav = super::open_for_reader(store)?;
+        // An index that opens but cannot be read is damaged.
+        nav.function_count(None)?;
+        Self::over(store, Some(nav))
     }
 
     /// Open the resolver on the navigation index only: the reason when

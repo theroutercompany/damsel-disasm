@@ -1,4 +1,4 @@
 exit: Some(1)
 stdout:
 stderr:
-{"schema_version":1,"command":"error","data":{"code":"unsupported_input","message":"unsupported input kind: Elf64","details":null}}
+{"schema_version":1,"command":"error","data":{"code":"unsupported_input","message":"unsupported input kind: Elf64; this command reads Mach-O files. For an ELF file run `damsel analyze <file>`, then the project commands (functions, decompile, disasm --function, strings, xrefs)","details":null}}

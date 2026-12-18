@@ -119,7 +119,8 @@ fn a_call_between_the_definition_and_the_use_blocks_the_fold() {
     let pseudocode = arm64(&[0xd280_00e0, 0x9400_0002, 0x9100_0401, RET]);
     let lines = texts(&pseudocode);
     assert_eq!(lines[0], "x0 = 0x7;");
-    assert!(lines[1].ends_with("();"), "{lines:?}");
+    // The call shows the constant it is given; x0 after it is its result.
+    assert_eq!(lines[1], "sub_100c(0x7 /* inferred: 1 args */);");
     assert_eq!(lines[2], "x1 = (x0 + 0x1);");
 }
 

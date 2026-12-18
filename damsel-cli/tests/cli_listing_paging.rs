@@ -2,7 +2,8 @@
 //! navigation index (`nav.db`) and print what the fact path prints
 //! (issue #211). `DAMSEL_NAV_INDEX=require` reads the index only (an
 //! unusable index is an error), `off` reads the facts only, and the default
-//! uses the index when it can and the facts otherwise.
+//! uses the index, built first when it is missing, stale or damaged, and
+//! fails with an error that names the index when it cannot be had.
 //!
 //! Every test runs the real binary on projects made by `damsel analyze`, or
 //! on projects written through `damsel_project` for shapes no fixture has
@@ -1063,9 +1064,9 @@ fn listings_answer_without_the_facts_table() {
     }
 }
 
-/// `require` turns an index that cannot be used into `store_error`; the
-/// default uses the facts then, with the same output and nothing on stderr.
-/// An unknown `DAMSEL_NAV_INDEX` value is refused like any invalid argument.
+/// An index that cannot be used is a `store_error` in `require` and in the
+/// default alike (the default does not read the facts instead); `off` reads
+/// the facts. An unknown `DAMSEL_NAV_INDEX` value is refused like any invalid argument.
 #[test]
 fn require_mode_reports_an_unusable_index() {
     let dir = scratch_dir("require");
@@ -1109,9 +1110,17 @@ fn require_mode_reports_an_unusable_index() {
             text(&out.stderr)
         );
         let out = run(&target, Mode::Unset, false, listing);
+        assert_eq!(out.status.code(), Some(1), "{listing:?}");
+        assert_eq!(text(&out.stdout), "", "{listing:?}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("store_error"), "{listing:?}: {stderr}");
+        assert!(
+            stderr.contains("navigation index") && stderr.contains("DAMSEL_NAV_INDEX=off"),
+            "{listing:?}: {stderr}"
+        );
+        let out = run(&target, Mode::Off, false, listing);
         assert_eq!(out.status.code(), Some(0), "{listing:?}");
         assert_eq!(text(&out.stdout), text(&want.stdout), "{listing:?}");
-        assert_eq!(text(&out.stderr), "", "{listing:?}");
     }
 
     // A listing builds a missing index once, silently.
@@ -1122,8 +1131,9 @@ fn require_mode_reports_an_unusable_index() {
     assert!(project_dir.join("nav.db").is_file(), "a listing builds it");
 }
 
-/// Acceptance item 5: a missing, garbage, stale or directory `nav.db`
-/// changes nothing in the default mode.
+/// Acceptance item 5: a missing, garbage or stale `nav.db` changes nothing
+/// in the default mode (the index is built again); a directory where it
+/// belongs is an error that names the index.
 #[test]
 fn a_missing_garbage_or_stale_index_changes_nothing() {
     let dir = scratch_dir("states");
@@ -1177,7 +1187,16 @@ fn a_missing_garbage_or_stale_index_changes_nothing() {
 
     remove_index(&project_dir);
     std::fs::create_dir(project_dir.join("nav.db")).unwrap();
-    check("directory");
+    for (json, listing) in &listings {
+        let out = run(&target, Mode::Unset, *json, listing);
+        assert_eq!(out.status.code(), Some(1), "directory {listing:?}");
+        assert_eq!(text(&out.stdout), "", "directory {listing:?}");
+        assert!(
+            text(&out.stderr).contains("DAMSEL_NAV_INDEX=off"),
+            "directory {listing:?}: {}",
+            text(&out.stderr)
+        );
+    }
 }
 
 /// Several listings at once on a project without an index: one builds it,
@@ -1225,9 +1244,10 @@ fn concurrent_first_listings_agree() {
 }
 
 /// An index whose freshness check passes but one of whose tables is
-/// damaged: the default mode answers from the facts, `require` reports it.
+/// damaged: the default mode and `require` report it, naming the index;
+/// neither answers from the facts.
 #[test]
-fn a_damaged_index_table_falls_back_to_the_facts() {
+fn a_damaged_index_table_is_an_error_not_a_scan() {
     let dir = scratch_dir("damaged");
     let target = analyzed_fixture(&dir, "arm64-symbolized");
     let project_dir = project_dir_of(&target);
@@ -1251,10 +1271,6 @@ fn a_damaged_index_table_falls_back_to_the_facts() {
         (true, args(&["functions", "--name", "main"])),
         (true, args(&["xrefs", "--to", &called])),
     ];
-    let expected: Vec<Output> = listings
-        .iter()
-        .map(|(json, listing)| run(&target, Mode::Off, *json, listing))
-        .collect();
     let nav_file = project_dir.join("nav.db");
     let (page_size, root): (u64, u64) = {
         let conn = rusqlite::Connection::open(&nav_file).unwrap();
@@ -1276,11 +1292,15 @@ fn a_damaged_index_table_falls_back_to_the_facts() {
     bytes[start..start + page_size as usize].fill(0xff);
     std::fs::write(&nav_file, bytes).unwrap();
 
-    for ((json, listing), want) in listings.iter().zip(&expected) {
+    for (json, listing) in &listings {
         let out = run(&target, Mode::Unset, *json, listing);
-        assert_eq!(out.status.code(), Some(0), "{listing:?}");
-        assert_eq!(text(&out.stdout), text(&want.stdout), "{listing:?}");
-        assert_eq!(text(&out.stderr), "", "{listing:?}");
+        assert_eq!(out.status.code(), Some(1), "{listing:?}");
+        assert_eq!(text(&out.stdout), "", "{listing:?}");
+        assert!(
+            text(&out.stderr).contains("DAMSEL_NAV_INDEX=off"),
+            "{listing:?}: {}",
+            text(&out.stderr)
+        );
         let out = run(&target, Mode::Require, *json, listing);
         assert_eq!(out.status.code(), Some(1), "{listing:?}");
         assert!(
@@ -1442,28 +1462,31 @@ fn fresh_index_and_facts_output() -> (ScratchDir, PathBuf, PathBuf, Vec<Output>)
     (dir, target, project_dir, expected)
 }
 
-/// With the index held by another connection a listing in `auto` reads
-/// the facts at once: the same bytes and exit status as `off`.
+/// With the index held by another connection a listing in `auto` does not
+/// wait: it fails at once with a `store_error` that names the index, and
+/// `off` reads the facts.
 #[test]
 fn listings_do_not_wait_behind_a_locked_index() {
     let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
     let _held = hold_index(&project_dir);
     for mode in [None, Some("auto")] {
-        for (listing, want) in four_listings().iter().zip(&expected) {
+        for listing in &four_listings() {
             let out =
                 run_limited(&target, mode, listing, LOCK_LIMIT).unwrap_or_else(|m| panic!("{m}"));
-            assert_eq!(
-                out.status.code(),
-                want.status.code(),
-                "{mode:?} {listing:?}"
+            assert_eq!(out.status.code(), Some(1), "{mode:?} {listing:?}");
+            assert_eq!(text(&out.stdout), "", "{mode:?} {listing:?}");
+            let stderr = text(&out.stderr);
+            assert!(
+                stderr.contains("store_error") && stderr.contains("DAMSEL_NAV_INDEX=off"),
+                "{mode:?} {listing:?}: {stderr}"
             );
-            assert_eq!(
-                text(&out.stdout),
-                text(&want.stdout),
-                "{mode:?} {listing:?}"
-            );
-            assert_eq!(text(&out.stderr), "", "{mode:?} {listing:?}");
         }
+    }
+    for (listing, want) in four_listings().iter().zip(&expected) {
+        let out = run_limited(&target, Some("off"), listing, LOCK_LIMIT)
+            .unwrap_or_else(|m| panic!("{m}"));
+        assert_eq!(out.status.code(), want.status.code(), "off {listing:?}");
+        assert_eq!(text(&out.stdout), text(&want.stdout), "off {listing:?}");
     }
 }
 
@@ -1506,11 +1529,11 @@ fn directory_state(dir: &Path) -> Vec<(String, u64, SystemTime)> {
 
 /// While another connection builds the index (it holds the write lock of
 /// a stale index, or the whole file of a new one), a listing in `auto`
-/// reads the facts within the limit and neither builds a second index nor
-/// touches the files of the first.
+/// fails within the limit with a `store_error` and neither builds a second
+/// index nor touches the files of the first.
 #[test]
 fn no_second_build_while_another_process_builds() {
-    let (_dir, target, project_dir, expected) = fresh_index_and_facts_output();
+    let (_dir, target, project_dir, _expected) = fresh_index_and_facts_output();
     let nav_file = project_dir.join("nav.db");
 
     for state in ["stale", "missing"] {
@@ -1534,12 +1557,16 @@ fn no_second_build_while_another_process_builds() {
             }
         };
         let before = directory_state(&project_dir);
-        for (listing, want) in four_listings().iter().zip(&expected) {
+        for listing in &four_listings() {
             let out = run_limited(&target, None, listing, LOCK_LIMIT)
                 .unwrap_or_else(|m| panic!("{state}: {m}"));
-            assert_eq!(out.status.code(), Some(0), "{state} {listing:?}");
-            assert_eq!(text(&out.stdout), text(&want.stdout), "{state} {listing:?}");
-            assert_eq!(text(&out.stderr), "", "{state} {listing:?}");
+            assert_eq!(out.status.code(), Some(1), "{state} {listing:?}");
+            assert_eq!(text(&out.stdout), "", "{state} {listing:?}");
+            assert!(
+                text(&out.stderr).contains("store_error"),
+                "{state} {listing:?}: {}",
+                text(&out.stderr)
+            );
         }
         assert_eq!(
             directory_state(&project_dir),

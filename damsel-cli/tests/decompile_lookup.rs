@@ -223,8 +223,8 @@ fn decompile_all(target: &Path, selectors: &[&str]) -> Vec<(String, Run)> {
 /// The index is built by `analyze`. It is taken aside; the project then
 /// changes (bound starts no seed claims, written without an event, and
 /// renames, which write one); the index of before comes back, stale; it
-/// goes, missing; and it is built again, fresh. No state makes the command
-/// build or write an index.
+/// goes, missing; and it is built again, fresh. The command builds the
+/// index in the stale and the missing state, and answers the same in all.
 fn runs_in_every_state(
     fixture: &str,
     bounds: &[(u64, u64)],
@@ -242,10 +242,15 @@ fn runs_in_every_state(
     project.restore_nav();
     assert_eq!(project.nav_state(), Err(NotReady::Stale));
     let stale = decompile_all(&project.target, selectors);
+    assert_eq!(
+        project.nav_state(),
+        Ok(()),
+        "decompile rebuilds a stale index"
+    );
 
     project.remove_nav();
     let missing = decompile_all(&project.target, selectors);
-    assert!(!project.nav_exists(), "decompile builds no index");
+    assert!(project.nav_exists(), "decompile builds a missing index");
 
     damsel()
         .arg("index")
@@ -354,9 +359,10 @@ fn elf_output_does_not_depend_on_the_index() {
     );
 }
 
-/// An index that is fresh by its key and lost a table does not fail the
-/// command: it answers as it does without an index.
-fn damaged_index_runs_as_without_an_index(table: &str) {
+/// An index that is fresh by its key and lost a table is an error that
+/// names the cause for the command that needs the table: it is not read
+/// around, as it was when the command answered from the facts.
+fn damaged_index_is_an_error(table: &str, read_by_decompile: bool) {
     let project = analyzed("elf-x86_64-sample");
     project.rename("checked_div", "mydiv");
     let selectors = [
@@ -392,17 +398,32 @@ fn damaged_index_runs_as_without_an_index(table: &str) {
     assert_eq!(project.nav_state(), Ok(()), "the damaged index is fresh");
 
     let damaged = decompile_all(&project.target, &selectors);
-    assert_eq!(damaged, missing);
+    let mut failed = 0;
+    for ((label, damaged), (_, missing)) in damaged.iter().zip(&missing) {
+        if damaged == missing {
+            continue;
+        }
+        failed += 1;
+        assert_eq!(damaged.code, Some(1), "{label}: {damaged:?}");
+        assert!(
+            damaged.stderr.contains("store_error")
+                && damaged.stderr.contains(table)
+                && damaged.stderr.contains("damsel index --force"),
+            "{label}: {damaged:?}"
+        );
+    }
+    // A table the command does not read is no reason for it to fail.
+    assert_eq!(failed > 0, read_by_decompile, "{table}");
 }
 
 #[test]
-fn an_index_without_its_function_table_runs_as_without_an_index() {
-    damaged_index_runs_as_without_an_index("nav_function");
+fn an_index_without_its_function_table_is_an_error() {
+    damaged_index_is_an_error("nav_function", true);
 }
 
 #[test]
-fn an_index_without_its_annotation_table_runs_as_without_an_index() {
-    damaged_index_runs_as_without_an_index("nav_annotation");
+fn an_unread_damaged_table_does_not_fail_the_command() {
+    damaged_index_is_an_error("nav_annotation", false);
 }
 
 /// The bytes the process `args` and its children read, as the kernel

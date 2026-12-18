@@ -1,5 +1,8 @@
 use crate::bind::{BindRecord, read_binds};
-use crate::dyld::{DyldAnalysis, FLAT_LOOKUP_DYLIB, collect_dyld_metadata, detect_platform};
+use crate::dyld::{
+    DyldAnalysis, FLAT_LOOKUP_DYLIB, MAIN_EXECUTABLE_DYLIB, SELF_DYLIB, collect_dyld_metadata,
+    detect_platform,
+};
 use crate::errors::{MachoError, Result};
 use crate::objc::collect_objc_metadata;
 use crate::object_compat;
@@ -110,10 +113,24 @@ fn load_from_source(
         &goblin_mach.segments,
         if goblin_mach.is_64 { 8 } else { 4 },
     );
-    let mut imports = collect_imports(&object_file, &goblin_mach, &binds, &mut diagnostics)?;
+    // The dyld tables are named after the import table in the diagnostics,
+    // so theirs are kept apart until the imports are read.
+    let mut dyld_diagnostics = Vec::new();
+    let mut dyld =
+        collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut dyld_diagnostics)?;
+    // The bind rows and the chained imports both say whether a symbol is
+    // looked up dynamically; the ambiguous ordinal 0xfe is decided by them.
+    let flat_lookup_names = flat_lookup_only_names(&binds, &dyld);
+    let mut imports = collect_imports(
+        &object_file,
+        &goblin_mach,
+        &binds,
+        &flat_lookup_names,
+        &mut diagnostics,
+    )?;
+    diagnostics.append(&mut dyld_diagnostics);
     let relocations = collect_relocations(&object_file)?;
     let objc = collect_objc_metadata(slice_bytes, &sections, &symbols);
-    let mut dyld = collect_dyld_metadata(&goblin_mach, slice_bytes, &segments, &mut diagnostics)?;
     // The indirect symbol table and the stub helpers add to the metadata a
     // piece at a time, so a failure puts back what the step started with.
     let before = (
@@ -126,6 +143,7 @@ fn load_from_source(
         &goblin_mach,
         &binds,
         &imports,
+        &flat_lookup_names,
         &mut dyld.metadata,
         &mut diagnostics,
     ) {
@@ -635,6 +653,7 @@ fn collect_sections<'a>(
     file_len: u64,
     segments: &[Segment],
 ) -> Vec<Section> {
+    let index = SegmentIndex::new(segments);
     file.sections()
         .map(|section| {
             let segment_name = section
@@ -646,8 +665,7 @@ fn collect_sections<'a>(
             // A section whose segment holds no file bytes (the program's
             // `__TEXT` in a dSYM) has none either, whatever offset its
             // header gives.
-            let in_empty_segment =
-                segment_without_file_bytes(&segment_name, section.address(), segments);
+            let in_empty_segment = index.without_file_bytes(&segment_name, section.address());
             let file_range = section.file_range().filter(|_| !in_empty_segment);
             let (raw_file_offset, raw_file_size) = file_range.unwrap_or((0, 0));
             let file_size = clamped_file_size(raw_file_offset, raw_file_size, file_len);
@@ -677,7 +695,7 @@ fn collect_sections<'a>(
                 // the segment that holds its address. Any other section
                 // is clamped to the bytes the file holds.
                 size: if zerofill {
-                    zerofill_size(section.address(), section.size(), segments)
+                    index.zerofill_size(section.address(), section.size())
                 } else {
                     section.size().min(file_size)
                 },
@@ -690,37 +708,106 @@ fn collect_sections<'a>(
         .collect()
 }
 
-/// True when the segment named `segment_name` that holds `address` has
-/// no file bytes. A section whose segment is not found (an object file's
-/// one unnamed segment) is not judged here.
-pub(crate) fn segment_without_file_bytes(
-    segment_name: &str,
-    address: u64,
-    segments: &[Segment],
-) -> bool {
-    segments.iter().any(|segment| {
-        segment.name == segment_name
-            && segment.file_size == 0
-            && segment.size > 0
-            && address >= segment.address
-            && address - segment.address < segment.size
-    })
+thread_local! {
+    // Per thread: the loader does not fan out, so a load counts on the thread
+    // that called it, and tests in one binary do not see each other's probes.
+    static SEGMENT_INDEX_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// VM size of a zerofill section at `address`: its declared size, cut at
-/// the end of the segment that holds `address`, and 0 outside every
-/// segment.
-pub(crate) fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
-    segments
-        .iter()
-        .filter_map(|segment| {
-            let end = segment.address.checked_add(segment.size)?;
-            (segment.address..end)
-                .contains(&address)
-                .then(|| size.min(end - address))
+/// How many searches of a [`SegmentIndex`] the calling thread has made. For
+/// tests of the open's cost, which should not depend on the clock.
+#[doc(hidden)]
+pub fn segment_index_probes() -> u64 {
+    SEGMENT_INDEX_PROBES.with(std::cell::Cell::get)
+}
+
+/// The segments of a file by address, for the questions each section asks
+/// of them. A scan of the segment list per section makes a file with many
+/// segments quadratic to open.
+pub(crate) struct SegmentIndex {
+    /// Per segment name, the segments with no file bytes and a size, by
+    /// address.
+    empty: std::collections::HashMap<String, Cover>,
+    /// Every segment whose end fits the address space.
+    all: Cover,
+}
+
+/// Ranges ordered by start, with the largest end so far: the largest end of
+/// the ranges that hold an address is found by one search.
+#[derive(Default)]
+struct Cover {
+    starts: Vec<u64>,
+    max_ends: Vec<u128>,
+}
+
+impl Cover {
+    fn new(mut ranges: Vec<(u64, u128)>) -> Self {
+        ranges.sort_unstable();
+        let mut max_end = 0u128;
+        let max_ends = ranges
+            .iter()
+            .map(|&(_, end)| {
+                max_end = max_end.max(end);
+                max_end
+            })
+            .collect();
+        Self {
+            starts: ranges.iter().map(|&(start, _)| start).collect(),
+            max_ends,
+        }
+    }
+
+    /// The largest end of the ranges that hold `address`.
+    fn end_holding(&self, address: u64) -> Option<u128> {
+        SEGMENT_INDEX_PROBES.with(|probes| probes.set(probes.get() + 1));
+        let at = self.starts.partition_point(|&start| start <= address);
+        let end = *self.max_ends.get(at.checked_sub(1)?)?;
+        (end > u128::from(address)).then_some(end)
+    }
+}
+
+impl SegmentIndex {
+    pub(crate) fn new(segments: &[Segment]) -> Self {
+        let mut empty: std::collections::HashMap<String, Vec<(u64, u128)>> = Default::default();
+        let mut all = Vec::new();
+        for segment in segments {
+            if segment.file_size == 0 && segment.size > 0 {
+                empty.entry(segment.name.clone()).or_default().push((
+                    segment.address,
+                    u128::from(segment.address) + u128::from(segment.size),
+                ));
+            }
+            if let Some(end) = segment.address.checked_add(segment.size) {
+                all.push((segment.address, u128::from(end)));
+            }
+        }
+        Self {
+            empty: empty
+                .into_iter()
+                .map(|(name, ranges)| (name, Cover::new(ranges)))
+                .collect(),
+            all: Cover::new(all),
+        }
+    }
+
+    /// True when the segment named `segment_name` that holds `address` has
+    /// no file bytes. A section whose segment is not found (an object file's
+    /// one unnamed segment) is not judged here.
+    pub(crate) fn without_file_bytes(&self, segment_name: &str, address: u64) -> bool {
+        self.empty
+            .get(segment_name)
+            .is_some_and(|cover| cover.end_holding(address).is_some())
+    }
+
+    /// VM size of a zerofill section at `address`: its declared size, cut at
+    /// the end of the segment that holds `address`, and 0 outside every
+    /// segment.
+    pub(crate) fn zerofill_size(&self, address: u64, size: u64) -> u64 {
+        self.all.end_holding(address).map_or(0, |end| {
+            // `end` is above `address` and within the address space.
+            size.min((end - u128::from(address)) as u64)
         })
-        .max()
-        .unwrap_or(0)
+    }
 }
 
 pub(crate) fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
@@ -789,6 +876,7 @@ fn collect_imports<'a>(
     file: &object::File<'a, &'a [u8]>,
     macho: &goblin::mach::MachO<'_>,
     binds: &[BindRecord<'_>],
+    flat_lookup_names: &HashSet<String>,
     diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<Vec<Import>> {
     // An import without a library ordinal: in a linked flat-namespace
@@ -840,10 +928,10 @@ fn collect_imports<'a>(
     // found. The binds read above are then all the image has.
     //
     // A bad library ordinal degrades like a bad range and does not fail the
-    // load. The dependency rejects any ordinal past the linked libraries,
-    // and a valid linked image can carry one it does not count (flat or
-    // dynamic lookup, executable ordinals), so a hard error would refuse
-    // images that dyld loads. The symbol names stay a hard error.
+    // load. The dependency rejects any ordinal past the linked libraries
+    // (the reserved self, dynamic lookup and executable ordinals are named
+    // and never reach this), so a hard error would refuse an image over one
+    // bad symbol. The symbol names stay a hard error.
     let file_imports = match crate::dysymtab_symbols::imports_of_file(file) {
         Ok(file_imports) => file_imports,
         Err(error) => {
@@ -864,6 +952,10 @@ fn collect_imports<'a>(
     for import in file_imports {
         let dylib = if import.library().is_empty() {
             Cow::Borrowed(dylib_fallback)
+        } else if import.ambiguous_lookup()
+            && flat_lookup_names.contains(String::from_utf8_lossy(import.name()).as_ref())
+        {
+            Cow::Borrowed(FLAT_LOOKUP_DYLIB)
         } else {
             String::from_utf8_lossy(import.library())
         };
@@ -893,6 +985,38 @@ fn collect_imports<'a>(
         ))
     });
     Ok(imports)
+}
+
+/// The names that, for an ambiguous ordinal 0xfe (254 or more libraries),
+/// stand for dynamic lookup and not for the 254th library: every bind row
+/// and every chained import of the exact name says flat lookup, and none
+/// names a library. A symbol with neither keeps the legacy reading (the
+/// 254th library).
+fn flat_lookup_only_names(binds: &[BindRecord<'_>], dyld: &DyldAnalysis) -> HashSet<String> {
+    flat_lookup_only(
+        binds.iter().map(|bind| (bind.name, bind.dylib)).chain(
+            dyld.import_hints
+                .iter()
+                .map(|hint| (hint.name.as_str(), hint.dylib.as_str())),
+        ),
+    )
+}
+
+/// The names are compared as they are: `_Foo`, `__foo` and `foo` are three
+/// symbols.
+fn flat_lookup_only<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
+    let mut flat = HashSet::new();
+    let mut library = HashSet::new();
+    for (name, dylib) in rows {
+        if dylib == FLAT_LOOKUP_DYLIB {
+            flat.insert(name);
+        } else {
+            library.insert(name);
+        }
+    }
+    flat.difference(&library)
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 fn merge_import_hints(imports: &mut Vec<Import>, dyld: &DyldAnalysis) {
@@ -963,6 +1087,7 @@ fn augment_dysymtab_bindings_and_stubs(
     macho: &goblin::mach::MachO<'_>,
     binds: &[BindRecord<'_>],
     imports: &[Import],
+    flat_lookup_names: &HashSet<String>,
     dyld: &mut DyldMetadata,
     diagnostics: &mut Vec<LoadDiagnostic>,
 ) -> Result<()> {
@@ -997,6 +1122,14 @@ fn augment_dysymtab_bindings_and_stubs(
             acc
         },
     );
+    let imports_by_dylib_and_exact_name = imports.iter().fold(
+        BTreeMap::<(String, String), &Import>::new(),
+        |mut acc, import| {
+            acc.entry((import.name.clone(), import.dylib.clone()))
+                .or_insert(import);
+            acc
+        },
+    );
     let lazy_bindings_by_sequence = binds
         .iter()
         .filter(|import| import.is_lazy)
@@ -1011,7 +1144,7 @@ fn augment_dysymtab_bindings_and_stubs(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho);
+    let indirect_symbol_metadata = build_indirect_symbol_metadata(macho, flat_lookup_names);
 
     let mut pointer_slots_by_symbol_index = BTreeMap::<u32, Vec<PointerSlotMetadata>>::new();
     for section in macho_file.sections() {
@@ -1057,6 +1190,7 @@ fn augment_dysymtab_bindings_and_stubs(
                 &indirect_symbol_metadata,
                 &imports_by_name,
                 &imports_by_dylib_and_name,
+                &imports_by_dylib_and_exact_name,
             )?
             else {
                 continue;
@@ -1134,6 +1268,7 @@ fn augment_dysymtab_bindings_and_stubs(
                 &indirect_symbol_metadata,
                 &imports_by_name,
                 &imports_by_dylib_and_name,
+                &imports_by_dylib_and_exact_name,
             )?
             else {
                 continue;
@@ -1370,6 +1505,8 @@ fn normalize_import_name(name: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct IndirectSymbolMetadata {
+    /// The symbol name as the symbol table spells it.
+    raw_name: String,
     normalized_name: String,
     ordinal: Option<u32>,
     dylib: Option<String>,
@@ -1671,16 +1808,68 @@ fn read_u32_le(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_import_name, resolve_dylib_name_from_ordinal, resolve_import_for_indirect_symbol,
+        flat_lookup_only, normalize_import_name, resolve_dylib_name_from_ordinal,
+        resolve_import_for_indirect_symbol,
     };
     use damsel_core::Import;
     use std::collections::BTreeMap;
 
     #[test]
+    fn flat_lookup_names_are_compared_exactly() {
+        let rows = [
+            ("_Foo", "flat-lookup"),
+            ("_foo", "@rpath/libml1.dylib"),
+            ("__bar", "flat-lookup"),
+            ("_bar", "@rpath/libml1.dylib"),
+            ("_both", "flat-lookup"),
+            ("_both", "@rpath/libml2.dylib"),
+            ("_only", "flat-lookup"),
+        ];
+        let mut names = flat_lookup_only(rows.into_iter())
+            .into_iter()
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["_Foo", "__bar", "_only"]);
+    }
+
+    #[test]
+    fn flat_namespace_image_names_no_library_for_its_indirect_symbols() {
+        // import-lazy is two-level and its undefined symbols carry library
+        // ordinals. The same bytes with MH_TWOLEVEL cleared (the 32-bit flags
+        // field of the header at offset 24) are a flat-namespace image: the
+        // ordinals are not libraries there.
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/bin/import-lazy");
+        let mut bytes = std::fs::read(path).expect("read fixture");
+        let metadata_dylibs = |bytes: &[u8]| {
+            let macho = goblin::mach::MachO::parse(bytes, 0).expect("parse");
+            super::build_indirect_symbol_metadata(&macho, &Default::default())
+                .into_values()
+                .map(|entry| (entry.ordinal, entry.dylib))
+                .collect::<Vec<_>>()
+        };
+        let twolevel = metadata_dylibs(&bytes);
+        assert!(
+            twolevel
+                .iter()
+                .any(|(ordinal, dylib)| ordinal.is_some_and(|o| o != 0) && dylib.is_some()),
+            "{twolevel:?}"
+        );
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_ne!(flags & object::macho::MH_TWOLEVEL.0, 0);
+        bytes[24..28].copy_from_slice(&(flags & !object::macho::MH_TWOLEVEL.0).to_le_bytes());
+        let flat = metadata_dylibs(&bytes);
+        assert!(flat.iter().all(|(_, dylib)| dylib.is_none()), "{flat:?}");
+    }
+
+    #[test]
     fn dylib_ordinals_are_one_based_and_skip_special_ordinals() {
         let libs = ["/usr/lib/libA.dylib", "/usr/lib/libB.dylib"];
 
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0x00), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0x00).as_deref(),
+            Some("self")
+        );
         assert_eq!(
             resolve_dylib_name_from_ordinal(&libs, 0x01).as_deref(),
             Some("/usr/lib/libA.dylib")
@@ -1690,8 +1879,14 @@ mod tests {
             Some("/usr/lib/libB.dylib")
         );
         assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0x03), None);
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0xfe), None);
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0xff), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0xfe).as_deref(),
+            Some("flat-lookup")
+        );
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0xff).as_deref(),
+            Some("main-executable")
+        );
     }
 
     #[test]
@@ -1703,7 +1898,10 @@ mod tests {
             "/usr/lib/libSystem.B.dylib",
         ];
 
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0x00), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0x00).as_deref(),
+            Some("self")
+        );
         assert_eq!(
             resolve_dylib_name_from_ordinal(&libs, 0x01).as_deref(),
             Some("@rpath/libdupalpha.dylib")
@@ -1716,7 +1914,10 @@ mod tests {
             resolve_dylib_name_from_ordinal(&libs, 0x03).as_deref(),
             Some("/usr/lib/libSystem.B.dylib")
         );
-        assert_eq!(resolve_dylib_name_from_ordinal(&libs, 0xff), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&libs, 0xff).as_deref(),
+            Some("main-executable")
+        );
     }
 
     #[test]
@@ -1730,7 +1931,10 @@ mod tests {
             resolve_dylib_name_from_ordinal(&refs, 0xfe).as_deref(),
             Some("/usr/lib/lib254.dylib")
         );
-        assert_eq!(resolve_dylib_name_from_ordinal(&refs, 0xff), None);
+        assert_eq!(
+            resolve_dylib_name_from_ordinal(&refs, 0xff).as_deref(),
+            Some("main-executable")
+        );
 
         let mut self_prefixed = Vec::with_capacity(255);
         self_prefixed.push("self".to_string());
@@ -1884,10 +2088,14 @@ mod tests {
     }
 }
 
+/// `flat_lookup_names` are the exact names that stand for dynamic lookup and
+/// not for the 254th library when the ordinal is the ambiguous 0xfe.
 fn build_indirect_symbol_metadata(
     macho: &goblin::mach::MachO<'_>,
+    flat_lookup_names: &HashSet<String>,
 ) -> BTreeMap<usize, IndirectSymbolMetadata> {
     let mut result = BTreeMap::new();
+    let twolevel = macho.header.flags & object::macho::MH_TWOLEVEL.0 != 0;
     let Some(symbols) = macho.symbols.as_ref() else {
         return result;
     };
@@ -1924,10 +2132,24 @@ fn build_indirect_symbol_metadata(
             continue;
         };
         let ordinal = ((nlist.n_desc >> 8) & 0xff) as u32;
-        let dylib = resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal);
+        // A flat-namespace image carries no library ordinal in n_desc; the
+        // symbol table reader (`dysymtab_symbols`) agrees.
+        let dylib = if twolevel {
+            if ordinal == crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL as u32
+                && flat_lookup_names.contains(name)
+            {
+                // The exact name decides, as it does for the import rows.
+                Some(FLAT_LOOKUP_DYLIB.to_string())
+            } else {
+                resolve_dylib_name_from_ordinal(macho.libs.as_slice(), ordinal)
+            }
+        } else {
+            None
+        };
         result.insert(
             symbol_index,
             IndirectSymbolMetadata {
+                raw_name: name.to_string(),
                 normalized_name: normalize_import_name(name),
                 ordinal: Some(ordinal),
                 dylib,
@@ -1938,19 +2160,26 @@ fn build_indirect_symbol_metadata(
 }
 
 fn resolve_dylib_name_from_ordinal(libs: &[&str], ordinal: u32) -> Option<String> {
-    const SELF_LIBRARY_ORDINAL: u32 = 0x00;
-    const DYNAMIC_LOOKUP_ORDINAL: u32 = 0xfe;
-    const EXECUTABLE_ORDINAL: u32 = 0xff;
+    // The legacy rule shared with `dysymtab_symbols`: 0xfe names the 254th
+    // library when that many are linked, and is dynamic lookup otherwise.
+    // `collect_imports` lets the bind rows and chained imports overrule the
+    // 254th library.
+    const SELF_LIBRARY_ORDINAL: u32 = crate::dysymtab_symbols::SELF_LIBRARY_ORDINAL as u32;
+    const DYNAMIC_LOOKUP_ORDINAL: u32 = crate::dysymtab_symbols::DYNAMIC_LOOKUP_ORDINAL as u32;
+    const EXECUTABLE_ORDINAL: u32 = crate::dysymtab_symbols::EXECUTABLE_ORDINAL as u32;
+    const LEGACY_LIBRARY_COUNT: usize = crate::dysymtab_symbols::AMBIGUOUS_LIBRARY_COUNT;
 
-    if ordinal == SELF_LIBRARY_ORDINAL || ordinal == EXECUTABLE_ORDINAL {
-        return None;
-    }
     let has_self_prefix = libs
         .first()
         .is_some_and(|name| name.is_empty() || *name == "self");
     let loaded_library_count = libs.len().saturating_sub(usize::from(has_self_prefix));
-    if ordinal == DYNAMIC_LOOKUP_ORDINAL && loaded_library_count < ordinal as usize {
-        return None;
+    match ordinal {
+        SELF_LIBRARY_ORDINAL => return Some(SELF_DYLIB.to_string()),
+        EXECUTABLE_ORDINAL => return Some(MAIN_EXECUTABLE_DYLIB.to_string()),
+        DYNAMIC_LOOKUP_ORDINAL if loaded_library_count < LEGACY_LIBRARY_COUNT => {
+            return Some(FLAT_LOOKUP_DYLIB.to_string());
+        }
+        _ => {}
     }
 
     let library_index = if has_self_prefix {
@@ -1970,10 +2199,12 @@ fn resolve_indirect_symbol<'a>(
     metadata: &BTreeMap<usize, IndirectSymbolMetadata>,
     imports_by_name: &BTreeMap<String, Vec<&'a Import>>,
     imports_by_dylib_and_name: &BTreeMap<(String, String), &'a Import>,
+    imports_by_dylib_and_exact_name: &BTreeMap<(String, String), &'a Import>,
 ) -> Result<Option<ResolvedIndirectSymbol<'a>>> {
     let metadata_entry = metadata.get(&symbol_index.0);
-    let (normalized_name, ordinal, dylib_name) = if let Some(entry) = metadata_entry {
+    let (raw_name, normalized_name, ordinal, dylib_name) = if let Some(entry) = metadata_entry {
         (
+            entry.raw_name.clone(),
             entry.normalized_name.clone(),
             entry.ordinal,
             entry.dylib.clone(),
@@ -1992,7 +2223,12 @@ fn resolve_indirect_symbol<'a>(
             ))
         })?;
         let raw_name = raw_name.to_string();
-        (normalize_import_name(&raw_name), None, None)
+        (
+            raw_name.clone(),
+            normalize_import_name(&raw_name),
+            None,
+            None,
+        )
     };
 
     let import = resolve_import_for_indirect_symbol(
@@ -2003,6 +2239,18 @@ fn resolve_indirect_symbol<'a>(
         imports_by_name,
         imports_by_dylib_and_name,
     )?;
+    // The folded name can match several imports of one library (`_foo`,
+    // `__foo`, `_Foo`); the row with the exact name of the symbol is the one
+    // that the symbol binds.
+    let import = import.map(|found| {
+        if found.name == raw_name {
+            return found;
+        }
+        imports_by_dylib_and_exact_name
+            .get(&(raw_name.clone(), found.dylib.clone()))
+            .copied()
+            .unwrap_or(found)
+    });
     Ok(import.map(|import| ResolvedIndirectSymbol { ordinal, import }))
 }
 
@@ -2061,6 +2309,15 @@ fn resolve_import_for_indirect_symbol<'a>(
         match imports_by_name.get(normalized_name) {
             None => Ok(None),
             Some(matches) if matches.len() == 1 => Ok(Some(matches[0])),
+            // One symbol bound at several slots (called and stored in data)
+            // is several rows of one library: any of them names it.
+            Some(matches)
+                if matches
+                    .iter()
+                    .all(|import| import.dylib == matches[0].dylib) =>
+            {
+                Ok(Some(matches[0]))
+            }
             Some(matches) => Err(MachoError::MalformedDyldPayload(format!(
                 "indirect symbol {symbol_index} ({normalized_name}) is ambiguous across {} imports",
                 matches.len()

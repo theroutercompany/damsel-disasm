@@ -1587,10 +1587,10 @@ fn elf_project_callgraph_same_in_every_index_state() {
         let _ = std::fs::remove_file(project.join(name));
     }
     assert_eq!(answers(), indexed, "no index");
-    assert!(
-        !index.exists(),
-        "the callgraph route does not create the index"
-    );
+    assert!(index.is_file(), "the callgraph route builds the index");
+    for name in ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
     let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
         .arg("index")
         .arg(scratch.0.join("calls.so"))
@@ -1683,8 +1683,8 @@ fn elf_project_function_routes_same_in_every_index_state() {
             }
         }
     };
-    // Whether the lookups of the project read an index, asked of the same
-    // store the routes read.
+    // Whether the project has a fresh index, asked of the same store the
+    // routes read.
     let is_indexed = || {
         let meta = damsel_project::AnalysisProjectMeta {
             project_id: damsel_project::ProjectId::new("test"),
@@ -1697,9 +1697,9 @@ fn elf_project_function_routes_same_in_every_index_state() {
             &meta,
         )
         .expect("open store");
-        damsel_project::FunctionLookup::open(&store)
-            .expect("open lookup")
-            .is_indexed()
+        damsel_project::nav::open_fresh(&store)
+            .expect("probe the index")
+            .is_ok()
     };
     let index = project.join("nav.db");
     let assert_answers = |expected: &[(u16, Value)], what: &str| {
@@ -1728,7 +1728,8 @@ fn elf_project_function_routes_same_in_every_index_state() {
     remove_index();
     assert!(!is_indexed());
     assert_answers(&indexed, "no index");
-    assert!(!index.exists(), "the routes do not create the index");
+    assert!(is_indexed(), "the routes build the missing index");
+    remove_index();
     restore_index("analyzed");
     assert!(is_indexed(), "the index put back is fresh");
     assert_answers(&indexed, "index put back");
@@ -1750,22 +1751,30 @@ fn elf_project_function_routes_same_in_every_index_state() {
     save_index("patched");
     remove_index();
     assert!(!is_indexed());
-    assert_answers(&patched, "facts of the patched state");
+    assert_answers(&patched, "index built for the patched state");
+    assert!(is_indexed());
+    remove_index();
     restore_index("patched");
     assert!(is_indexed());
     assert_answers(&patched, "patched index");
 
     // A rename with no index there leaves the index put back behind: an
-    // index of an older project state, which no route reads.
+    // index of an older project state, which the routes build again.
     remove_index();
     rename("walk", "Walk_Renamed");
-    assert!(!index.exists(), "a rename does not create the index");
+    assert!(
+        index.is_file(),
+        "a rename builds the index it looks the function up with"
+    );
     let walked = answers();
     assert_ne!(walked, patched, "the second rename shows");
     restore_index("patched");
     assert!(index.is_file());
     assert!(!is_indexed(), "the index of the older state is stale");
     assert_answers(&walked, "stale index");
+    assert!(is_indexed(), "the routes rebuild the stale index");
+    remove_index();
+    restore_index("patched");
 
     // `damsel index` makes the index current again.
     let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
@@ -1782,6 +1791,7 @@ fn elf_project_function_routes_same_in_every_index_state() {
     remove_index();
     assert!(!is_indexed());
     assert_answers(&walked, "no index after the renames");
+    assert!(is_indexed(), "the routes build the missing index");
 }
 
 /// Names for the fuzzy symbol search: an exact match of `mlc`, a prefix
@@ -2174,10 +2184,10 @@ fn elf_project_fuzzy_search_same_in_every_index_state() {
         let _ = std::fs::remove_file(project.join(name));
     }
     assert_eq!(answers(), indexed, "no index");
-    assert!(
-        !index.exists(),
-        "the search route does not create the index"
-    );
+    assert!(index.is_file(), "the search route builds the index");
+    for name in ["nav.db", "nav.db-wal", "nav.db-shm", "nav.db-journal"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
     let status = Command::new(env!("CARGO_BIN_EXE_damsel-cli"))
         .arg("index")
         .arg(scratch.0.join("fuzzy.so"))

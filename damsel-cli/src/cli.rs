@@ -49,7 +49,11 @@ use crate::output;
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
-#[command(name = "damsel", about = "Static Mach-O arm64 disassembler")]
+#[command(
+    name = "damsel",
+    version,
+    about = "Static analysis of Mach-O and ELF64 binaries (arm64, arm64e, x86_64)"
+)]
 struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormatArg::Text)]
     format: OutputFormatArg,
@@ -199,6 +203,7 @@ fn restore_default_sigpipe() {
 
 fn run(cli: Cli, output_settings: output::OutputSettings) -> Result<CliRunOutcome, CliRunError> {
     crate::commands::demangle::register_patch_display();
+    crate::commands::demangle::register_reader_open();
     match cli.command {
         Command::Doctor(args) => return handle_doctor(args, &output_settings),
         Command::Info(args) => handle_info(args, &output_settings)?,

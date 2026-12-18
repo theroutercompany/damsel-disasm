@@ -200,18 +200,19 @@ fn sweep(store: &StoreHandle) -> usize {
 }
 
 #[test]
-fn the_facts_and_the_index_list_what_the_summaries_do() {
+fn a_listing_builds_the_index_and_lists_what_the_summaries_do() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = project(dir.path());
     let nav_file = dir.path().join("p.damsel").join(nav::NAV_FILE);
 
-    // Without an index the facts answer, and no index is made.
+    // Without an index the listing builds it, and the index answers.
     assert_eq!(
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Missing)
     );
     assert!(sweep(&store) > 1000);
-    assert!(!nav_file.exists());
+    assert!(nav_file.exists());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
 
     // With one, the index answers.
     drop(nav::rebuild(&store).unwrap());
@@ -312,7 +313,17 @@ fn odd_seed_tags_and_keys_list_the_same_from_the_facts_and_the_index() {
     }
     store.commit_batch().unwrap();
 
-    let from_facts = list_functions(&store, None, usize::MAX, |_| true).unwrap();
+    // What the facts give, read from the summaries.
+    let from_facts: Vec<FunctionRow> = function_summaries(&store)
+        .unwrap()
+        .into_iter()
+        .map(|function| FunctionRow {
+            address: function.address,
+            source_id: function.source_id,
+            name: function.name,
+            seeds: function.seeds,
+        })
+        .collect();
     assert_eq!(
         nav::open_fresh(&store).unwrap().err(),
         Some(NotReady::Missing)

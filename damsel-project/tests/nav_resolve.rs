@@ -190,17 +190,12 @@ fn index_and_facts_resolve_alike() {
         nav::open_fresh(&store).unwrap().unwrap_err(),
         NotReady::Missing
     );
-    let on_facts = Resolver::open(&store).unwrap();
-    assert!(on_facts.index().is_none());
-    // Opening a resolver builds nothing.
-    assert_eq!(
-        nav::open_fresh(&store).unwrap().unwrap_err(),
-        NotReady::Missing
-    );
-    drop(nav::open(&store).unwrap());
+    // Opening a resolver builds the missing index and reads it.
     let on_index = Resolver::open(&store).unwrap();
     assert!(on_index.index().is_some());
-    assert!(Resolver::open_on_facts(&store).unwrap().index().is_none());
+    assert!(nav::open_fresh(&store).unwrap().is_ok());
+    let on_facts = Resolver::open_on_facts(&store).unwrap();
+    assert!(on_facts.index().is_none());
 
     let exprs = [
         "0x1000",
@@ -412,22 +407,22 @@ fn index_and_facts_resolve_alike() {
     assert_eq!(resolver.bound(0x9000, 1).unwrap(), None);
 }
 
-/// A file that is no index, and an index of an older state, are read
-/// around, not repaired and not reported.
+/// A file that is no index is replaced by one that is, and an index of an
+/// older state is brought up to date: neither is read around.
 #[test]
-fn an_unusable_index_is_read_around() {
+fn an_unusable_index_is_rebuilt_not_read_around() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = project(dir.path());
     let file = nav::nav_path(&store).unwrap();
     std::fs::write(&file, b"not a database").unwrap();
     let resolver = Resolver::open(&store).unwrap();
-    assert!(resolver.index().is_none());
+    assert!(resolver.index().is_some());
     assert_eq!(
         resolver.resolve("_f1", NameSpace::All).unwrap().address,
         Some(0x1100)
     );
     drop(resolver);
-    assert_eq!(std::fs::read(&file).unwrap(), b"not a database");
+    assert_ne!(std::fs::read(&file).unwrap(), b"not a database");
     std::fs::remove_file(&file).unwrap();
 
     drop(nav::open(&store).unwrap());

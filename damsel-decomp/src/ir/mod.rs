@@ -169,7 +169,24 @@ pub enum IrCallTarget {
     Named {
         address: u64,
         name: String,
+        /// Where the name comes from; decides whether a prototype of a
+        /// well-known function applies.
+        #[serde(default)]
+        origin: CallOrigin,
     },
+}
+
+/// Where the name of a direct call's callee comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallOrigin {
+    /// A symbol of the analysed image, or a name the user gave; also IR
+    /// stored before the origin was recorded. Never a known function.
+    #[default]
+    Symbol,
+    /// A Mach-O stub import (the name has lost its one underscore).
+    MachOImport,
+    /// An ELF PLT import (the name is the C name).
+    ElfImport,
 }
 
 /// Target of a direct call to `address`: named when a stub reference or
@@ -180,7 +197,11 @@ pub(crate) fn direct_call_target(
     address: u64,
 ) -> IrCallTarget {
     match callee_name(instruction, address) {
-        Some(name) => IrCallTarget::Named { address, name },
+        Some((name, origin)) => IrCallTarget::Named {
+            address,
+            name,
+            origin,
+        },
         None => IrCallTarget::Function(address),
     }
 }
@@ -243,7 +264,10 @@ fn c_name(import: &str, mach_o: bool) -> &str {
     }
 }
 
-fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> Option<String> {
+fn callee_name(
+    instruction: &damsel_core::DecodedInstruction,
+    address: u64,
+) -> Option<(String, CallOrigin)> {
     let stub = instruction.references.iter().find_map(|r| match r {
         damsel_core::Reference::Stub {
             stub_address,
@@ -273,11 +297,20 @@ fn callee_name(instruction: &damsel_core::DecodedInstruction, address: u64) -> O
             let c_name = import
                 .strip_prefix('_')
                 .filter(|c_name| mach_o && printable_callee_name(c_name));
+            // A Mach-O import has exactly one leading underscore; one
+            // without is not a C name (as for the noreturn lookup), and no
+            // prototype applies to it.
+            let origin = match (mach_o, c_name) {
+                (true, Some(_)) => CallOrigin::MachOImport,
+                (true, None) => CallOrigin::Symbol,
+                (false, _) => CallOrigin::ElfImport,
+            };
             c_name
                 .or(printable_callee_name(import).then_some(import))
-                .map(str::to_string)
+                .map(|name| (name.to_string(), origin))
         }
-        (None, Some(symbol)) => printable_callee_name(symbol).then(|| symbol.to_string()),
+        (None, Some(symbol)) => printable_callee_name(symbol)
+            .then(|| (symbol.to_string(), CallOrigin::Symbol)),
         (None, None) => None,
     }
 }
@@ -522,6 +555,18 @@ pub struct IrBlock {
     pub terminator_site: Option<u64>,
 }
 
+/// The architecture a function was lifted from; it fixes the registers the
+/// renderer reads call arguments from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IrArchitecture {
+    /// AAPCS64: `x0` to `x7`. What IR stored before the field was recorded
+    /// reads as.
+    #[default]
+    Arm64,
+    /// System V x86_64: `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`.
+    X86_64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrFunction {
     pub entry_address: u64,
@@ -532,6 +577,10 @@ pub struct IrFunction {
     /// lifters; not serialized, so IR read back from storage has none.
     #[serde(default, skip_serializing)]
     pub mnemonics: std::collections::BTreeMap<u64, String>,
+    /// The lifter that made the function. Part of the IR: it is serialized
+    /// and compared.
+    #[serde(default)]
+    pub architecture: IrArchitecture,
 }
 
 /// Equality is that of the IR itself: the mnemonics are provenance, kept
@@ -547,11 +596,13 @@ impl PartialEq for IrFunction {
             instruction_count,
             unknown_count,
             mnemonics: _,
+            architecture,
         } = self;
         *entry_address == other.entry_address
             && *blocks == other.blocks
             && *instruction_count == other.instruction_count
             && *unknown_count == other.unknown_count
+            && *architecture == other.architecture
     }
 }
 

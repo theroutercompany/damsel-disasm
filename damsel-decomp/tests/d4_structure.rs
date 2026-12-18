@@ -34,6 +34,7 @@ fn conditions_resolve_from_flag_assignments() {
         instruction_count: 2,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     match resolve_condition(&function, 0) {
         ResolvedCondition::Relational { lhs, op, rhs } => {
@@ -53,6 +54,7 @@ fn test_mask_conditions_resolve() {
         instruction_count: 2,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     match resolve_condition(&function, 0) {
         ResolvedCondition::Mask { lhs, rhs, nonzero } => {
@@ -82,6 +84,7 @@ fn missing_flags_stay_unresolved() {
         instruction_count: 1,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     assert!(matches!(
         resolve_condition(&function, 0),
@@ -128,6 +131,7 @@ fn diamonds_render_structured_without_gotos() {
         instruction_count: 8,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let pseudocode = render_pseudocode(&function, Some("diamond"));
     let texts: Vec<&str> = pseudocode.lines.iter().map(|l| l.text.as_str()).collect();
@@ -181,6 +185,7 @@ fn diamonds_are_detected() {
         instruction_count: 8,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let diamonds = find_diamonds(&function);
     assert_eq!(diamonds.len(), 1);
@@ -237,6 +242,7 @@ fn back_edges_are_detected_and_annotated() {
         instruction_count: 4,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let loops = find_loops(&function);
     assert_eq!(loops.len(), 1);
@@ -289,6 +295,7 @@ fn arm64_cmp_and_b_cond_resolve() {
         instruction_count: 2,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     match resolve_condition(&function, 0) {
         ResolvedCondition::Relational { lhs, op, rhs } => {
@@ -364,6 +371,7 @@ fn do_while_loop_renders_naturally() {
         instruction_count: 3,
         unknown_count: 0,
         mnemonics: Default::default(),
+        architecture: Default::default(),
     };
     let natural = find_natural_loops(&function);
     assert_eq!(natural.len(), 1, "self-loop is a natural loop");

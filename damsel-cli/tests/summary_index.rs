@@ -139,17 +139,23 @@ fn renamed_and_duplicate_names_answer_the_same() {
 }
 
 #[test]
-fn without_a_fresh_index_the_facts_answer() {
+fn without_a_fresh_index_the_summary_builds_it() {
     let (dir, project) = analyzed("arm64-symbolized", "stale");
     std::fs::remove_file(project.join("nav.db")).expect("the index file");
     let store = open(&project);
     let source = store.sources().unwrap()[0].source_id;
     let address = format!("{:#x}", function_summaries(&store).unwrap()[0].address);
     assert!(
+        damsel_project::nav::open_fresh(&store).unwrap().is_err(),
+        "the index is gone"
+    );
+    // The index answers, built first; it is not read around.
+    assert!(
         summarize_from_index(&store, source, &address)
             .unwrap()
-            .is_none()
+            .is_some()
     );
+    assert!(damsel_project::nav::open_fresh(&store).unwrap().is_ok());
     assert_eq!(
         outcome(summarize_named_indexed(&store, source, &address)),
         outcome(summarize_named(&store, source, &address))

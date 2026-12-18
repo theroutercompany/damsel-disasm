@@ -253,7 +253,7 @@ pub(crate) fn handle_timeline(
 
 #[derive(Debug, Args)]
 #[group(id = "Diff")]
-#[command(about = "Diff two analyzed projects (function-level, Wave 7)")]
+#[command(about = "Diff two analyzed projects (function-level)")]
 pub(crate) struct DiffArgs {
     pub(crate) left: PathBuf,
     pub(crate) right: PathBuf,

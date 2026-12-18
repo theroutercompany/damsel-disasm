@@ -326,3 +326,18 @@ fn a_bad_import_table_is_reported_next_to_a_bad_bind_stream() {
     assert!(names.contains(&"bind"), "{names:?}");
     assert!(names.contains(&"imports"), "{names:?}");
 }
+
+#[test]
+fn diagnostics_keep_the_order_of_the_tables() {
+    // The imports are read before the dyld tables, so a bad import table
+    // is named before a bad export trie.
+    let mut bytes = fixture("import-lazy");
+    let at = first_undefined_n_desc(&bytes);
+    bytes[at..at + 2].copy_from_slice(&0x7f00u16.to_le_bytes());
+    let size = dyld_info_field(&bytes, 9);
+    assert!(word(&bytes, size) > 0, "the fixture has an export trie");
+    let len = bytes.len() as u32;
+    put(&mut bytes, size, len);
+    let image = load_bounded(bytes).expect("the image loads");
+    assert_eq!(table_names(&image), vec!["imports", "export_trie"]);
+}

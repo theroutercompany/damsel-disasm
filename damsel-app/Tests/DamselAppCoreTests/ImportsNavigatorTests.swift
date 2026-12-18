@@ -168,7 +168,7 @@ final class ImportsNavigatorTests: XCTestCase {
     func testNavigatorHasAnImportsChoiceAfterBytes() {
         XCTAssertEqual(
             ProjectNavigator.allCases.map(\.title),
-            ["Functions", "Strings", "Search", "Coverage", "Bytes", "Imports"]
+            ["Functions", "Strings", "Search", "Coverage", "Bytes", "Imports", "Sections"]
         )
         XCTAssertEqual(ProjectNavigator.imports.rawValue, "imports")
         XCTAssertEqual(ProjectNavigator.imports.title, "Imports")

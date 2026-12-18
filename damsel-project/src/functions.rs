@@ -191,47 +191,25 @@ fn summaries_from_facts(facts: &[AnalysisFact]) -> Vec<FunctionSummary> {
 /// in it and those that start at the highest function start at or before
 /// `from`, which is the function `from` itself is in.
 ///
-/// Reads the navigation index when the project has one that matches it
-/// ([`crate::nav::open_fresh`]: never builds, writes or waits for one),
-/// and the facts otherwise, with the same answer.
+/// Reads the navigation index, brought up to date first
+/// ([`crate::nav::open_for_reader`]); when it cannot be, the answer is the
+/// error, never a read of the facts.
 pub fn list_functions(
     store: &crate::StoreHandle,
     window: Option<std::ops::RangeInclusive<u64>>,
     limit: usize,
-    mut keep: impl FnMut(Option<&str>) -> bool,
+    keep: impl FnMut(Option<&str>) -> bool,
 ) -> Result<Vec<crate::nav::FunctionRow>, StoreError> {
     let widened = |first: Option<u64>| match &window {
         None => 0..=u64::MAX,
         Some(window) => first.unwrap_or(*window.start())..=*window.end(),
     };
-    if let Ok(nav) = crate::nav::open_fresh(store)? {
-        let first = match &window {
-            Some(window) => nav.function_start_at_or_before(*window.start())?,
-            None => None,
-        };
-        return nav.scan_functions(widened(first), limit, keep);
-    }
-    let functions = function_summaries(store)?;
-    let first = window.as_ref().and_then(|window| {
-        functions
-            .iter()
-            .map(|function| function.address)
-            .filter(|address| address <= window.start())
-            .max()
-    });
-    let starts = widened(first);
-    Ok(functions
-        .into_iter()
-        .filter(|function| starts.contains(&function.address))
-        .filter(|function| keep(function.name.as_deref()))
-        .take(limit)
-        .map(|function| crate::nav::FunctionRow {
-            address: function.address,
-            source_id: function.source_id,
-            name: function.name,
-            seeds: function.seeds,
-        })
-        .collect())
+    let nav = crate::nav::open_for_reader(store)?;
+    let first = match &window {
+        Some(window) => nav.function_start_at_or_before(*window.start())?,
+        None => None,
+    };
+    nav.scan_functions(widened(first), limit, keep)
 }
 
 /// The function a lookup found at or before an address.
@@ -352,15 +330,15 @@ impl FactState {
 }
 
 /// Single-function questions about a project, each answered as one read
-/// of [`function_summaries`] would answer it, without that read where the
-/// navigation index can answer.
+/// of [`function_summaries`] would answer it, without that read.
 ///
-/// [`FunctionLookup::open`] takes the index when the project has one that
-/// matches it ([`crate::nav::open_fresh`]: never builds, writes or waits
-/// for one) and holds it for every lookup of the route, so that it is
-/// opened once. Without an index each lookup reads the summaries from the
-/// facts, once, on first use. Both ways give the same answer; the doc of
-/// each lookup states the rule.
+/// [`FunctionLookup::open`] takes the navigation index, brought up to date
+/// first ([`crate::nav::open_for_reader`]), and holds it for every lookup
+/// of the route, so that it is opened once. A lookup never answers from
+/// the whole facts because the index failed: an error of the index is the
+/// error of the lookup. Only a project with an address under another
+/// spelling, which the index cannot answer a narrow question about, reads
+/// the facts, by design; the doc of each lookup states the rule.
 ///
 /// What the answers hold for:
 ///
@@ -368,23 +346,13 @@ impl FactState {
 ///   rename or a rebuild committed between two of them can mix project
 ///   states in the answers of that request. The answers equal the facts
 ///   for a project that does not change during the request.
-/// - An index that is missing or does not match the project at
-///   [`FunctionLookup::open`] makes the lookups read the facts. So does an
-///   index that matches and then fails a read (it lost a table, say): an
-///   error raised inside an index-backed read, including a narrow read of
-///   the facts made as part of it, makes the lookup stop using the index;
-///   that lookup and every later one answer from the whole facts, which
-///   are read once. An error is returned only when the read of the whole
-///   facts fails.
 /// - Facts written without an event leave the index fresh: the freshness
 ///   key of the index is the project's event state, so such facts are not
-///   seen by an indexed lookup until the index is built again. No damsel
-///   command writes facts that way.
+///   seen by a lookup until the index is built again. No damsel command
+///   writes facts that way.
 pub struct FunctionLookup<'a> {
     store: &'a crate::StoreHandle,
-    nav: Option<crate::nav::Nav>,
-    /// Set when a read of the index failed: the lookups use the facts.
-    given_up: std::cell::Cell<bool>,
+    nav: crate::nav::Nav,
     facts: std::cell::OnceCell<Vec<FunctionSummary>>,
     /// What the questions of a function window read from the facts: the
     /// summaries with the bounds, extents and annotations.
@@ -395,41 +363,27 @@ pub struct FunctionLookup<'a> {
 }
 
 impl<'a> FunctionLookup<'a> {
+    /// Opens the index of the project, building it first when it is
+    /// missing, stale or damaged ([`crate::nav::open_for_reader`]).
     pub fn open(store: &'a crate::StoreHandle) -> Result<Self, StoreError> {
         Ok(Self {
             store,
-            nav: crate::nav::open_fresh(store)?.ok(),
-            given_up: std::cell::Cell::new(false),
+            nav: crate::nav::open_for_reader(store)?,
             facts: std::cell::OnceCell::new(),
             state: std::cell::OnceCell::new(),
             spellings: std::cell::Cell::new(None),
         })
     }
 
-    /// True when the lookups read the navigation index: not when there is
-    /// none, nor after a read of it failed.
-    pub fn is_indexed(&self) -> bool {
-        self.nav.is_some() && !self.given_up.get()
-    }
-
-    /// Run `read` on the index and give its answer; None where the lookup
-    /// is to read the whole facts: there is no index, or it was given up,
-    /// or `read` failed, which gives it up. `read` fails on an error of
-    /// the index and also on one of a narrow read of the facts made inside
-    /// it. Every lookup reads the index through here, so that none returns
-    /// an error of such a read: only the read of the whole facts does.
+    /// Run `read` on the index and give its answer or its error. Every
+    /// lookup reads the index through here or [`FunctionLookup::narrow`],
+    /// so that an error of the index (also one of a narrow read of the
+    /// facts made inside it) is the error of the lookup.
     fn indexed<T>(
         &self,
         read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>,
-    ) -> Option<T> {
-        let nav = self.nav.as_ref().filter(|_| !self.given_up.get())?;
-        match read(nav) {
-            Ok(answer) => Some(answer),
-            Err(_) => {
-                self.given_up.set(true);
-                None
-            }
-        }
+    ) -> Result<T, StoreError> {
+        read(&self.nav)
     }
 
     /// True once a lookup has read the summaries from the facts. A lookup
@@ -457,7 +411,7 @@ impl<'a> FunctionLookup<'a> {
     /// source's function at the same address hides from
     /// [`FunctionLookup::named_addresses`].
     pub fn first_named(&self, name: &str) -> Result<Option<u64>, StoreError> {
-        if let Some(found) = self.indexed(|nav| {
+        self.indexed(|nav| {
             let start = crate::nav::FunctionCursor {
                 address: 0,
                 source_id: i64::MIN,
@@ -467,14 +421,7 @@ impl<'a> FunctionLookup<'a> {
                 .into_iter()
                 .find(|function| function.name.as_deref() == Some(name))
                 .map(|function| function.address))
-        }) {
-            return Ok(found);
-        }
-        Ok(self
-            .summaries()?
-            .iter()
-            .find(|function| function.name.as_deref() == Some(name))
-            .map(|function| function.address))
+        })
     }
 
     /// The addresses, ascending and each once, of the functions whose
@@ -483,7 +430,7 @@ impl<'a> FunctionLookup<'a> {
     /// name does not count where the lowest source's function has another
     /// name or none.
     pub fn named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
-        if let Some(found) = self.indexed(|nav| {
+        self.indexed(|nav| {
             let mut addresses = Vec::new();
             const PAGE: usize = 64;
             let mut cursor = crate::nav::FunctionCursor {
@@ -506,21 +453,7 @@ impl<'a> FunctionLookup<'a> {
                     return Ok(addresses);
                 }
             }
-        }) {
-            return Ok(found);
-        }
-        let mut addresses = Vec::new();
-        for function in self.summaries()? {
-            if function.name.as_deref() == Some(name) && addresses.last() != Some(&function.address)
-            {
-                // The first function of an address is the lowest source's;
-                // a later one with the name is skipped by the check below.
-                if self.lowest_source_at(function.address)? == Some(function.source_id) {
-                    addresses.push(function.address);
-                }
-            }
-        }
-        Ok(addresses)
+        })
     }
 
     /// The lowest source with a function at `address`, from the summaries.
@@ -547,7 +480,9 @@ impl<'a> FunctionLookup<'a> {
     /// project has an address under another spelling the facts are
     /// read whole instead.
     pub fn symbol_named_addresses(&self, name: &str) -> Result<Vec<u64>, StoreError> {
-        if let Some(Some(found)) = self.indexed(|nav| self.symbol_named_from_index(nav, name)) {
+        // A project with another spelling of an address reads the facts,
+        // by design: the index cannot find the seeds of such an address.
+        if let Some(found) = self.indexed(|nav| self.symbol_named_from_index(nav, name))? {
             return Ok(found);
         }
         self.symbol_named_from_summaries(name)
@@ -629,25 +564,7 @@ impl<'a> FunctionLookup<'a> {
     /// The function that starts last at or before `address`; of the lowest
     /// source where several sources have a function there.
     pub fn at_or_before(&self, address: u64) -> Result<Option<FunctionAt>, StoreError> {
-        if let Some(found) = self.indexed(|nav| self.at_or_before_indexed(nav, address)) {
-            return Ok(found);
-        }
-        let functions = self.summaries()?;
-        let after = functions.partition_point(|function| function.address <= address);
-        let Some(last) = after.checked_sub(1).map(|index| &functions[index]) else {
-            return Ok(None);
-        };
-        Ok(self.lowest_source_at(last.address)?.and_then(|source| {
-            functions
-                .iter()
-                .find(|function| function.address == last.address && function.source_id == source)
-                .map(|function| FunctionAt {
-                    address: function.address,
-                    source_id: function.source_id,
-                    name: function.name.clone(),
-                    symbol_name: function.symbol_name.clone(),
-                })
-        }))
+        self.indexed(|nav| self.at_or_before_indexed(nav, address))
     }
 
     fn at_or_before_indexed(
@@ -692,21 +609,13 @@ impl<'a> FunctionLookup<'a> {
     /// name starts, in any source. A function without a name is not asked
     /// about, with a stored bound or without one.
     pub fn next_named_start_after(&self, address: u64) -> Result<Option<u64>, StoreError> {
-        if let Some(found) = self.indexed(|nav| {
+        self.indexed(|nav| {
             let Some(from) = address.checked_add(1) else {
                 return Ok(None);
             };
             let first = nav.scan_functions(from..=u64::MAX, 1, |name| name.is_some())?;
             Ok(first.first().map(|function| function.address))
-        }) {
-            return Ok(found);
-        }
-        Ok(self
-            .summaries()?
-            .iter()
-            .filter(|function| function.name.is_some() && function.address > address)
-            .map(|function| function.address)
-            .min())
+        })
     }
 
     /// The facts of the window questions, read whole on first use, in one
@@ -720,9 +629,13 @@ impl<'a> FunctionLookup<'a> {
     }
 
     /// [`FunctionLookup::indexed`] for a question about the function at
-    /// an address by the key `{:#x}` writes: not when the project has an
-    /// address under another spelling, where the facts are read instead.
-    fn narrow<T>(&self, read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>) -> Option<T> {
+    /// an address by the key `{:#x}` writes: None when the project has an
+    /// address under another spelling, where the facts are read instead,
+    /// by design. An error of the index is the error of the lookup.
+    fn narrow<T>(
+        &self,
+        read: impl FnOnce(&crate::nav::Nav) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
         self.indexed(|nav| {
             let spellings = match self.spellings.get() {
                 Some(spellings) => spellings,
@@ -737,7 +650,6 @@ impl<'a> FunctionLookup<'a> {
             }
             read(nav).map(Some)
         })
-        .flatten()
     }
 
     /// The stored bound of the function at `address` read from the facts
@@ -783,7 +695,7 @@ impl<'a> FunctionLookup<'a> {
                     bound: Some(bound),
                 }),
             })
-        }) {
+        })? {
             return Ok(found);
         }
         let state = self.state()?;
@@ -845,7 +757,7 @@ impl<'a> FunctionLookup<'a> {
                 }
             }
             Ok(entries)
-        }) {
+        })? {
             return Ok(found);
         }
         let state = self.state()?;
@@ -883,7 +795,7 @@ impl<'a> FunctionLookup<'a> {
                 None
             };
             Ok(function.into_iter().chain(bound).min())
-        }) {
+        })? {
             return Ok(found);
         }
         let state = self.state()?;
@@ -911,7 +823,7 @@ impl<'a> FunctionLookup<'a> {
                 _ => None,
             };
             Ok(function.into_iter().chain(bound).max())
-        }) {
+        })? {
             return Ok(found);
         }
         let state = self.state()?;
@@ -943,7 +855,7 @@ impl<'a> FunctionLookup<'a> {
                 }
             }
             Ok(end)
-        }) {
+        })? {
             return Ok(found);
         }
         Ok(self.state()?.extents.get(&address).copied())
@@ -966,30 +878,21 @@ impl<'a> FunctionLookup<'a> {
         };
         // Only the check is the index's: the facts it sends on are read
         // by the facts, where an error of theirs is returned.
-        if let Some(any) = self.indexed(|nav| nav.has_annotation_of_kind(AnnotationKind::Tag)) {
-            if !any {
-                return Ok(Vec::new());
-            }
-            if let Some(state) = self.state.get() {
-                return Ok(tags(&state.annotations));
-            }
-            let facts = self
-                .store
-                .facts_of_kinds(&[crate::annotations::ANNOTATION_FACT_KIND])?;
-            return Ok(tags(&facts));
+        if !self.indexed(|nav| nav.has_annotation_of_kind(AnnotationKind::Tag))? {
+            return Ok(Vec::new());
         }
-        Ok(tags(&self.state()?.annotations))
+        if let Some(state) = self.state.get() {
+            return Ok(tags(&state.annotations));
+        }
+        let facts = self
+            .store
+            .facts_of_kinds(&[crate::annotations::ANNOTATION_FACT_KIND])?;
+        Ok(tags(&facts))
     }
 
     /// True when a function of any source starts at `address`.
     pub fn exists_at(&self, address: u64) -> Result<bool, StoreError> {
-        if let Some(found) = self.indexed(|nav| Ok(nav.function_at(address)?.is_some())) {
-            return Ok(found);
-        }
-        Ok(self
-            .summaries()?
-            .iter()
-            .any(|function| function.address == address))
+        self.indexed(|nav| Ok(nav.function_at(address)?.is_some()))
     }
 }
 

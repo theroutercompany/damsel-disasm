@@ -7,6 +7,7 @@ public enum DamselCommandID: String, CaseIterable, Codable, Sendable {
     case revealBinary = "app.reveal_binary"
     case copyBinaryPath = "app.copy_binary_path"
     case reloadFile = "app.reload_file"
+    case exportFunctionListing = "file.export_function_listing"
     case runDisassembly = "analysis.disassemble"
     case refreshDisassembly = "analysis.refresh_disassembly"
     case cancelAnalysis = "analysis.cancel"
@@ -239,6 +240,14 @@ public enum DamselCommandRegistry {
         DamselCommandDescriptor(
             id: .reloadFile,
             title: "Reload File",
+            menuPath: ["File"]
+        ),
+        // Opens a sheet with the listing of the function that holds the
+        // selected instruction, as text or Markdown, to copy or to save
+        // (issue 544). It has no shortcut.
+        DamselCommandDescriptor(
+            id: .exportFunctionListing,
+            title: "Export Function Listing...",
             menuPath: ["File"]
         ),
         DamselCommandDescriptor(
