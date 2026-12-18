@@ -607,6 +607,8 @@ pub(super) struct Region<'a> {
     pub(super) address: u64,
     pub(super) size: u64,
     pub(super) executable: bool,
+    /// `SHT_NOBITS`: the file holds no bytes for it by design.
+    pub(super) nobits: bool,
 }
 
 impl Region<'_> {
@@ -625,6 +627,9 @@ fn is_tls_no_bits(name: &str) -> bool {
     name == ".tbss" || name.starts_with(".tbss.")
 }
 
+/// `sh_type` of a section the file holds no bytes for.
+const SHT_NOBITS: u32 = 8;
+
 /// The sections of an ELF image as the image routes and the page see them:
 /// the sections that are part of the loaded image and have a size. A
 /// section that is not allocated (`.symtab`, `.debug_*`) has no address,
@@ -642,6 +647,7 @@ pub(super) fn elf_regions(image: &ElfImage) -> Vec<Region<'_>> {
             address: section.address,
             size: section.size,
             executable: section.executable,
+            nobits: section.sh_type == SHT_NOBITS,
         })
         .collect();
     if !sections.is_empty() {
@@ -656,6 +662,7 @@ pub(super) fn elf_regions(image: &ElfImage) -> Vec<Region<'_>> {
             address: segment.address,
             size: segment.size,
             executable: segment.executable,
+            nobits: false,
         })
         .collect()
 }

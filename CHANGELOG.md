@@ -8,6 +8,18 @@ GitHub prerelease conventions:
 
 ## [Unreleased]
 
+### Fixed
+- Web panels use the loader facts of #590 (#564). The overview says
+  `PIE executable` for an ELF with `DF_1_PIE` in `DT_FLAGS_1`, a static PIE
+  included; it said `shared object or PIE`. The exports route sends
+  `versionDefault`, and the page shows `foo@@V2` for a default version and
+  `foo@V1` for a hidden one (both showed one `@`); the filter finds
+  `foo@@V2`. A `PROGBITS` section of an object file whose offset is past the
+  end of the file is `unreadable` in the sections route, not `zero-fill`;
+  only `SHT_NOBITS` is zero-fill (`ElfSection::sh_type` is new). A Mach-O
+  dylib command whose name offset lies inside the command header is no
+  longer dropped silently: the overview sets `librariesTruncated`.
+
 ## [1.0.0] - 2026-12-12
 
 First stable release. damsel analyzes Mach-O (including dyld shared caches)

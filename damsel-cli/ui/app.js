@@ -9920,8 +9920,8 @@ function exportsRequest(imageId, options = {}) {
 }
 
 // A page of the exports route as the list holds it: `{ rows, next, total,
-// sort }`, each row `{ name, address, kind, section, version }` with what the image
-// does not say as null; a kind other than "code" and "data" is none. Null for
+// sort }`, each row `{ name, address, kind, section, version, versionDefault }`
+// with what the image does not say as null (`versionDefault` is false then); a kind other than "code" and "data" is none. Null for
 // an answer of another form.
 function exportsPage(answer) {
   if (
@@ -9947,6 +9947,8 @@ function exportsPage(answer) {
       kind: entry.kind === "code" || entry.kind === "data" ? entry.kind : null,
       section: typeof entry.section === "string" && entry.section !== "" ? entry.section : null,
       version: typeof entry.version === "string" && entry.version !== "" ? entry.version : null,
+      versionDefault:
+        entry.versionDefault === true && typeof entry.version === "string" && entry.version !== "",
     });
   }
   return { rows, next: null, total: answer.total, sort: null };
@@ -9955,10 +9957,11 @@ function exportsPage(answer) {
 // What an export row shows, as text: the address, the name and the section
 // with what would hide or reorder text escaped (both are the binary's own),
 // and the detail "code · __text" with what the image says. A versioned
-// symbol shows its version after the name, "foo@VERS_1".
+// symbol shows its version after the name, "foo@VERS_1", or "foo@@VERS_2"
+// when it is the default version of a symbol the image defines.
 function exportRowParts(row) {
   const version = typeof row.version === "string" ? (stringDisplay(row.version) ?? "") : "";
-  const name = (stringDisplay(row.name) ?? "") + (version === "" ? "" : `@${version}`);
+  const name = (stringDisplay(row.name) ?? "") + (version === "" ? "" : `${row.versionDefault === true ? "@@" : "@"}${version}`);
   const section = typeof row.section === "string" ? (stringDisplay(row.section) ?? "") : "";
   const detail = [row.kind ?? "", section].filter(Boolean).join(" · ");
   return {
