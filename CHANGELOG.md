@@ -9,7 +9,13 @@ GitHub prerelease conventions:
 ## [Unreleased]
 
 ### Fixed
-
+- A command or web UI request that starts while another process builds the
+  navigation index waits for that build and answers from the index it
+  makes, as `damsel index` does (up to 600 s), instead of failing after
+  250 ms with `the navigation index is not ready (Busy)`. Before the readers
+  stopped reading the facts this wait ended in a facts read; since then it
+  failed ordinary concurrent first use (#593). `DAMSEL_NAV_WAIT_MS` bounds
+  the wait in milliseconds, up to 600000; any other value is an error.
 - Mach-O load: a skipped lazy bind stream is one `lazy_bind` load diagnostic.
   The loader also added a `stub_helpers` diagnostic about a missing lazy bind
   sequence, a consequence of the first fault. Other faults of the stub helper

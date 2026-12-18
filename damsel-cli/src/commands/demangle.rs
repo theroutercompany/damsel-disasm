@@ -222,7 +222,18 @@ pub(crate) fn register_patch_display() {
 /// ([`nav::open_for_reader`]) build it with the CLI's readable names, so
 /// that the CLI does not build it again.
 pub(crate) fn register_reader_open() {
-    nav::set_reader_open(open_index_within);
+    nav::set_reader_open(open_index_for_reader);
+}
+
+/// [`open_index_within`] with the wait of the CLI's commands
+/// ([`super::listing_source::index_wait`]) in place of the library's.
+fn open_index_for_reader(
+    store: &damsel_project::StoreHandle,
+    _library_wait: std::time::Duration,
+) -> StoreResult<Result<nav::Nav, nav::NotReady>> {
+    let wait = super::listing_source::index_wait()
+        .map_err(damsel_project::StoreError::IndexNotReady)?;
+    open_index_within(store, wait)
 }
 
 type StoreResult<T> = Result<T, damsel_project::StoreError>;
