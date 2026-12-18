@@ -239,6 +239,28 @@ test("a_cut_list_of_libraries_says_it_was_cut", async () => {
   assert.match(libraries.text, /3\+|more|cut/i);
 });
 
+test("an_empty_list_that_is_incomplete_is_not_shown_as_none", async () => {
+  const { overviewAnswer, overviewFacts } = await loadApp();
+  const answer = overviewAnswer({
+    ...machoAnswer(),
+    libraries: [],
+    librariesTruncated: true,
+    rpaths: [],
+    rpathsTruncated: true,
+  });
+  const facts = overviewFacts(answer);
+  for (const id of ["libraries", "rpaths"]) {
+    const row = fact(facts, id);
+    assert.notEqual(row.text, "none", `${id}: an incomplete empty list is not "none"`);
+    assert.match(row.text, /unknown|incomplete/i, id);
+  }
+  const complete = overviewFacts(
+    overviewAnswer({ ...machoAnswer(), libraries: [], rpaths: [] }),
+  );
+  assert.equal(fact(complete, "libraries").text, "none");
+  assert.equal(fact(complete, "rpaths").text, "none");
+});
+
 test("names_from_the_binary_are_shown_with_their_hidden_characters_written_out", async () => {
   const { overviewAnswer, overviewFacts } = await loadApp();
   const answer = overviewAnswer({
