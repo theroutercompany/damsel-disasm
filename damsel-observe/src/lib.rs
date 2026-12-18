@@ -11,6 +11,7 @@
 //! where one load bias puts it, and the address holds a byte that a
 //! segment loads from the file. Every "no answer" names its reason.
 
+pub mod capture;
 mod elf;
 mod error;
 #[cfg(target_os = "linux")]
@@ -41,7 +42,7 @@ pub use resolve::{
     resolve,
 };
 pub use tools::{
-    Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tools,
+    Ability, Access, KernelSettings, Tier, ToolReport, ToolState, access, check_tool, check_tools,
     parse_tool_version, tool_names,
 };
 pub use trace::{
