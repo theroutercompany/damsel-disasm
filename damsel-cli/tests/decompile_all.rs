@@ -115,7 +115,7 @@ fn all_covers_stripped_functions() {
     assert_eq!(lines.first(), Some(&"fn sub_1000004a0() {"));
     // The function ends at its own return: nothing of the next function.
     assert_eq!(
-        lines.iter().filter(|line| **line == "return;").count(),
+        lines.iter().filter(|line| **line == "return w0;").count(),
         1,
         "{lines:?}"
     );

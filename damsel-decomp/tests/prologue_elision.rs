@@ -147,7 +147,7 @@ fn arm64_non_leaf_prologue_and_epilogue_fold_into_one_line() {
     // What stays is the body: the copy of the argument, the call, the sum
     // and the return.
     assert!(lines.contains(&"x19 = arg0;"), "{lines:#?}");
-    assert!(lines.contains(&"return;"), "{lines:#?}");
+    assert!(lines.contains(&"return x0;"), "{lines:#?}");
     for line in &lines[2..] {
         assert!(
             !line.contains("sp") && !line.contains("fp") && !line.contains("lr"),
@@ -219,7 +219,7 @@ fn x86_push_rbp_frame_with_rbx_and_sub_rsp_folds() {
     let lines = body(&rendered.pseudocode);
     assert_eq!(lines[1], format!("{FOLD} (7 instructions)"));
     assert_eq!(elided_addresses(&rendered.pseudocode).len(), 7);
-    assert!(lines.contains(&"return;"), "{lines:#?}");
+    assert!(lines.contains(&"return rax;"), "{lines:#?}");
     for line in &lines[2..] {
         assert!(!line.contains("rsp") && !line.contains("rbp"), "{line}");
     }
