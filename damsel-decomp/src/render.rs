@@ -373,6 +373,11 @@ struct CallSegment<'a> {
     entries: Option<&'a std::collections::BTreeSet<u64>>,
     /// Whether the function is arm64 (System V x86_64 otherwise).
     arm64: bool,
+    /// The positions in `statements` where a segment starts, from
+    /// `Simplified::segment_starts` (an entry whose own statement was folded
+    /// into a later one maps to that statement, or to the end). `None`: the
+    /// walk goes by the statement sites alone.
+    starts: Option<&'a std::collections::BTreeSet<usize>>,
 }
 
 /// The argument registers written between the start of the call's
@@ -427,6 +432,10 @@ fn segment_writes(
     };
     let mut start = segment.index;
     while start > 0 {
+        // A path can enter here without passing the statements above.
+        if segment.starts.is_some_and(|starts| starts.contains(&start)) {
+            break;
+        }
         let previous = &segment.statements[start - 1];
         if matches!(
             previous,
@@ -610,6 +619,7 @@ fn returned_value(
     entries: Option<&std::collections::BTreeSet<u64>>,
     arm64: bool,
     ret_is_entry: bool,
+    starts: &std::collections::BTreeSet<usize>,
 ) -> ReturnedValue {
     if ret_is_entry && !statements.is_empty() {
         return ReturnedValue::Merged;
@@ -620,6 +630,7 @@ fn returned_value(
         index: statements.len(),
         entries,
         arm64,
+        starts: Some(starts),
     };
     let (start, writes) = segment_writes(&segment, &[register]);
     if let Some(write) = writes.get(&0) {
@@ -627,6 +638,12 @@ fn returned_value(
             Some(value) => format!("{value:#x}"),
             None => write.name.clone(),
         });
+    }
+    // The segment starts at an entry and writes nothing: what the register
+    // holds comes from the paths that reach the entry, not from the
+    // statements above it (a call result, or an earlier write).
+    if start > 0 && starts.contains(&start) {
+        return ReturnedValue::Merged;
     }
     match start.checked_sub(1).map(|previous| &statements[previous]) {
         Some(IrStatement::Call { target, .. }) => {
@@ -650,6 +667,10 @@ fn returned_value(
                 },
             }
         }
+        // The block writes the register but not in this segment (an unknown
+        // instruction or an entry sits between): the value is not the
+        // register's start value either.
+        _ if writes_return_register(statements, arm64) => ReturnedValue::Merged,
         _ => ReturnedValue::Unset,
     }
 }
@@ -1108,14 +1129,25 @@ fn render_pseudocode_impl(
         // that on as well.
         (writes_return_register(&block.statements, arm64)
             || matches!(
-                returned_value(&block.statements, entries.as_ref(), arm64, false),
+                returned_value(
+                    &block.statements,
+                    entries.as_ref(),
+                    arm64,
+                    false,
+                    &Default::default()
+                ),
                 ReturnedValue::Defined(_) | ReturnedValue::CallResult { .. }
             ))
-            && !matches!(
-                block.terminator,
-                IrTerminator::Trap | IrTerminator::Unknown { .. }
-            )
+            // A block that ends in an indirect jump counts too: its write may
+            // be an argument of a tail call or a value another path returns.
+            && !matches!(block.terminator, IrTerminator::Trap)
     });
+
+    let mut starts_of: Vec<std::collections::BTreeSet<usize>> =
+        vec![Default::default(); simplified.function.blocks.len()];
+    for &(block, _, position) in &simplified.segment_starts {
+        starts_of[block].insert(position);
+    }
 
     let mut rendered_blocks: std::collections::BTreeSet<usize> = Default::default();
     // Diamond arms render inside their cond block; skip standalone.
@@ -1156,6 +1188,7 @@ fn render_pseudocode_impl(
                         index,
                         entries: entries.as_ref(),
                         arm64,
+                        starts: None,
                     },
                 );
                 lines.push(PseudocodeLine {
@@ -1237,6 +1270,7 @@ fn render_pseudocode_impl(
                                 index,
                                 entries: entries.as_ref(),
                                 arm64,
+                                starts: None,
                             },
                         );
                         lines.push(PseudocodeLine {
@@ -1307,6 +1341,7 @@ fn render_pseudocode_impl(
                     index,
                     entries: entries.as_ref(),
                     arm64,
+                    starts: None,
                 },
             );
             lines.push(PseudocodeLine {
@@ -1337,6 +1372,7 @@ fn render_pseudocode_impl(
                 entries.as_ref(),
                 arm64,
                 ret_is_entry,
+                &starts_of[position],
             );
             render_return(value, arm64, others_return_value)
         } else {

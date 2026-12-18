@@ -309,21 +309,13 @@ fn arm64_ret_as_branch_target_after_a_void_call_is_not_a_bare_return() {
 #[test]
 fn x86_64_write_before_cdq_is_marked() {
     let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0x99, 0xc3], None); // mov eax,5; cdq; ret
-    assert!(
-        has(&lines, MERGED_X86_64),
-        "{}",
-        listing(&lines)
-    );
+    assert!(has(&lines, MERGED_X86_64), "{}", listing(&lines));
 }
 
 #[test]
 fn x86_64_write_before_rep_stosb_is_marked() {
     let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0xf3, 0xaa, 0xc3], None);
-    assert!(
-        has(&lines, MERGED_X86_64),
-        "{}",
-        listing(&lines)
-    );
+    assert!(has(&lines, MERGED_X86_64), "{}", listing(&lines));
 }
 
 #[test]
@@ -531,7 +523,9 @@ fn arm64_write_in_a_block_ending_in_an_indirect_jump_marks_a_bare_ret() {
         None,
     );
     assert!(
-        lines.iter().any(|l| l.starts_with("return") && l.contains("/*")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("return") && l.contains("/*")),
         "{}",
         listing(&lines)
     );

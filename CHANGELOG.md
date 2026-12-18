@@ -22,7 +22,12 @@ GitHub prerelease conventions:
   instruction or a mid-block entry now carries that marker instead of a bare
   `return;`, an unhandled instruction that writes all of `rax` names `rax` and
   not `eax`, and a call to a function with a 32-bit prototype returns `w0` /
-  `eax`.
+  `eax`. The check for an entry uses the segment starts of the simplifier, so a
+  join at an instruction that is folded into a later one (`mov`+`movk`,
+  `adrp`+`ldr`) or between a call and the `ret` is marked too, and a block that
+  writes the register itself reads `may differ by path`, not `not set in this
+  block`. A write in a block that ends in an indirect jump counts as a write
+  elsewhere.
 - A navigation index that opens but has a damaged page or a missing table
   is built again when a read finds it, and the same call reads once more
   from the new index (listings, `explain`, `inspect`, the comments of
