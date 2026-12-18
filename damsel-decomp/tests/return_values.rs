@@ -310,7 +310,7 @@ fn arm64_ret_as_branch_target_after_a_void_call_is_not_a_bare_return() {
 fn x86_64_write_before_cdq_is_marked() {
     let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0x99, 0xc3], None); // mov eax,5; cdq; ret
     assert!(
-        has(&lines, "return; /* rax not set in this block */"),
+        has(&lines, MERGED_X86_64),
         "{}",
         listing(&lines)
     );
@@ -320,7 +320,7 @@ fn x86_64_write_before_cdq_is_marked() {
 fn x86_64_write_before_rep_stosb_is_marked() {
     let lines = x86_64(&[0xb8, 5, 0, 0, 0, 0xf3, 0xaa, 0xc3], None);
     assert!(
-        has(&lines, "return; /* rax not set in this block */"),
+        has(&lines, MERGED_X86_64),
         "{}",
         listing(&lines)
     );
@@ -330,11 +330,7 @@ fn x86_64_write_before_rep_stosb_is_marked() {
 fn arm64_write_above_a_mid_block_entry_is_marked() {
     // cbz x1, 1f; mov w0, #1; 1: mov x1, #0; ret
     let lines = arm64(&[0xb4000041, 0x52800020, 0xd2800001, 0xd65f03c0], None);
-    assert!(
-        has(&lines, "return; /* x0 not set in this block */"),
-        "{}",
-        listing(&lines)
-    );
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
 }
 
 #[test]
@@ -392,6 +388,150 @@ fn x86_64_ret_that_sets_nothing_is_marked_when_another_returns_a_value() {
     assert!(has(&lines, "return 0x1;"), "{}", listing(&lines));
     assert!(
         has(&lines, "return; /* rax not set in this block */"),
+        "{}",
+        listing(&lines)
+    );
+}
+
+// Round 2. N1: the join is an instruction the simplifier folds into a later
+// statement, so no statement carries the join address.
+
+const CLANG_MOV_MOVK_JOIN: [u32; 8] = [
+    0xb4000080, 0x52800068, 0xb9000008, 0x52800020, // if (p) { *p = 3; r = 1; }
+    0x528acf08, 0x72a24688, 0xb9000028, 0xd65f03c0, // *q = 0x12345678; return r;
+];
+
+const CLANG_ADRP_JOIN: [u32; 9] = [
+    0xb4000080, 0x52800068, 0xb9000008, 0x52800020, // if (p) { *p = 3; r = 1; }
+    0x90000008, 0xf9400108, 0x528000a9, 0xb9000109, 0xd65f03c0, // g = 5; return r;
+];
+
+#[test]
+fn arm64_clang_join_at_mov_movk_is_marked() {
+    let lines = arm64(&CLANG_MOV_MOVK_JOIN, None);
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_clang_join_at_adrp_ldr_is_marked() {
+    let lines = arm64(&CLANG_ADRP_JOIN, None);
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_minimal_join_at_mov_movk_is_marked() {
+    // cbz x1, 1f; mov w0, #1; 1: mov w8, #0x1234; movk w8, #0x5678, lsl #16; ret
+    let lines = arm64(
+        &[0xb4000041, 0x52800020, 0x52824688, 0x72aacf08, 0xd65f03c0],
+        None,
+    );
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn arm64_minimal_join_at_adrp_ldr_is_marked() {
+    // cbz x1, 1f; mov w0, #1; 1: adrp x8, .; ldr x8, [x8]; ret
+    let lines = arm64(
+        &[0xb4000041, 0x52800020, 0x90000008, 0xf9400108, 0xd65f03c0],
+        None,
+    );
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+#[test]
+fn x86_64_minimal_join_at_folded_lea_add_is_marked() {
+    // test rdi,rdi; jz 1f; mov eax,1; 1: lea rcx,[rip+4]; add rcx,4; ret
+    #[rustfmt::skip]
+    let lines = x86_64(&[
+        0x48, 0x85, 0xff,                               // test rdi, rdi
+        0x74, 0x05,                                     // jz 1f
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // mov eax, 1
+        0x48, 0x8d, 0x0d, 0x04, 0x00, 0x00, 0x00,       // 1: lea rcx, [rip+4]
+        0x48, 0x83, 0xc1, 0x04,                         // add rcx, 4
+        0xc3,                                           // ret
+    ], None);
+    assert!(has(&lines, MERGED_X86_64), "{}", listing(&lines));
+    assert_marked_return(&lines);
+}
+
+// N2: the join sits between the call and the `ret`.
+
+#[test]
+fn arm64_clang_join_after_a_call_does_not_claim_a_call_result() {
+    // int h(int *p){ int r = 0; if (p) r = helper(p); g = 1; return r; }
+    // (clang -O2 --target=aarch64-linux-gnu; the bl is to itself, 0x100c)
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xb40000a0, // 1000: cbz x0, 0x1014
+        0xa9bf7bfd, // 1004: stp x29, x30, [sp, #-16]!
+        0x910003fd, // 1008: mov x29, sp
+        0x94000000, // 100c: bl _helper
+        0xa8c17bfd, // 1010: ldp x29, x30, [sp], #16
+        0x90000008, // 1014: adrp x8, .
+        0x52800029, // 1018: mov w9, #1
+        0xf9400108, // 101c: ldr x8, [x8]
+        0xb9000109, // 1020: str w9, [x8]
+        0xd65f03c0, // 1024: ret
+    ], Some((0x100c, "_helper")));
+    assert!(
+        !lines.iter().any(|l| l.contains("callee result")),
+        "{}",
+        listing(&lines)
+    );
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+}
+
+#[test]
+fn arm64_epilogue_join_after_a_call_does_not_claim_a_call_result() {
+    // stp x29,x30,[sp,#-16]!; cbz x0, 1f; bl _helper; 1: ldp x29,x30,[sp],#16; ret
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xa9bf7bfd, // 1000: stp x29, x30, [sp, #-16]!
+        0xb4000040, // 1004: cbz x0, 0x100c
+        0x94000002, // 1008: bl _helper (0x1010)
+        0xa8c17bfd, // 100c: ldp x29, x30, [sp], #16
+        0xd65f03c0, // 1010: ret
+    ], Some((0x1008, "_helper")));
+    assert!(
+        !lines.iter().any(|l| l.contains("callee result")),
+        "{}",
+        listing(&lines)
+    );
+    assert!(has(&lines, MERGED_ARM64), "{}", listing(&lines));
+}
+
+// N3: the block itself writes the register, so "not set in this block" is false.
+
+#[test]
+fn x86_64_epilogue_join_after_a_write_does_not_say_not_set() {
+    // test rdi,rdi; jz 1f; mov eax,2; 1: pop rbp; ret
+    let lines = x86_64(
+        &[0x48, 0x85, 0xff, 0x74, 0x05, 0xb8, 2, 0, 0, 0, 0x5d, 0xc3],
+        None,
+    );
+    assert!(has(&lines, MERGED_X86_64), "{}", listing(&lines));
+    assert!(
+        !lines.iter().any(|l| l.contains("not set in this block")),
+        "{}",
+        listing(&lines)
+    );
+}
+
+// N4: a write in a block that ends in an indirect jump still counts.
+
+#[test]
+fn arm64_write_in_a_block_ending_in_an_indirect_jump_marks_a_bare_ret() {
+    // cbz x1, 1f; mov w0, #1; br x8; 1: mov x1, #0; ret
+    let lines = arm64(
+        &[0xb4000061, 0x52800020, 0xd61f0100, 0xd2800001, 0xd65f03c0],
+        None,
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("return") && l.contains("/*")),
         "{}",
         listing(&lines)
     );
