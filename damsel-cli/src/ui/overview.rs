@@ -751,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn an_elf_with_an_interpreter_and_a_soname_is_a_shared_object() {
+    fn an_elf_with_an_interpreter_and_a_soname_is_a_shared_object_unless_df_1_pie_says_otherwise() {
         // Position independent, `ld.so` named: a PIE executable has no
         // SONAME; a shared library that names an interpreter (libc) does.
         assert_eq!(
@@ -776,9 +776,15 @@ mod tests {
             elf_file_type(false, true, false, false, true),
             "PIE executable"
         );
+        // The flag wins over a SONAME: glibc refuses to `dlopen` such a file
+        // as a position-independent executable.
         assert_eq!(
             elf_file_type(false, true, true, true, true),
-            "shared object"
+            "PIE executable"
+        );
+        assert_eq!(
+            elf_file_type(false, true, false, true, true),
+            "PIE executable"
         );
         assert_eq!(
             elf_file_type(true, true, false, false, false),
