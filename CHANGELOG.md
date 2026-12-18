@@ -16,6 +16,13 @@ GitHub prerelease conventions:
   after a call (with a marker when the callee has no prototype), and `return;`
   when the block sets nothing (with a marker when the function returns a value
   elsewhere).
+- A command or web UI request that starts while another process builds the
+  navigation index waits for that build and answers from the index it
+  makes, as `damsel index` does (up to 600 s), instead of failing after
+  250 ms with `the navigation index is not ready (Busy)`. Before the readers
+  stopped reading the facts this wait ended in a facts read; since then it
+  failed ordinary concurrent first use (#593). `DAMSEL_NAV_WAIT_MS` bounds
+  the wait in milliseconds, up to 600000; any other value is an error.
 
 ## [1.0.0] - 2026-12-12
 

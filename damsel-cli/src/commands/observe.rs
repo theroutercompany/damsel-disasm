@@ -50,7 +50,7 @@ pub(crate) enum ObserveCommand {
     Check,
     /// Run a program under strace and show what it did, in the terms of the static analysis
     #[command(
-        long_about = "Run a program under `strace`, or read saved strace logs, and show what the program did in the terms of the static analysis.\n\nThe program runs as `strace -ff -ttt -T -yy -k --seccomp-bpf -e trace=SET`: the kernel stops it only at the traced calls (about 0.4 ms each with stacks), and every other call runs at full speed. Its standard input, output and error are its own; with `--format json` its output goes to standard error so that standard output stays JSON.\n\nEvery stack frame strace printed is placed at a static address of its file and named from the project beside the file (`<file>.damsel`), a project given with `--project`, or the file's symbol table; the output says which. The file is the one at the path strace printed, as it is now: nothing in a trace proves it is the file that ran, and every file read is marked `identity: unverified`. A frame is not placed in a file that changed after the call was made (or up to 10 ms before it, a tick of the clock that dates the change), in a file whose symbols disagree with the names strace printed or that has no loadable segment at the offset of one of its frames, at a path that may hold a newline, or at a path that does not start at the root. Where strace named a symbol that none of the file's symbol tables holds, the frame is placed and marked (`tool_symbol_absent`): strace can know names from separate debug files. A frame in memory with no file behind it is tied to the traced call that mapped that memory.\n\nThe memory changes are replayed per address space (threads share one, a fork copies it, `execve` starts a new one) from `mmap`, `mprotect`, `munmap`, `mremap` and `brk`, in whole pages: of this kernel's size for a run, and of 4 KiB for saved logs unless `--page-size` gives the size where they were recorded (16384 or 65536 on some arm64 kernels; a log does not say). A size smaller than the real one can only add alarms; a larger one can lose them, and when a call in the logs names an address that is no multiple of the size given, a note says so and the count of alarms is marked incomplete. A `mprotect` that fails with ENOMEM, EACCES or EPERM has changed the pages before the place it failed at, and a trace does not say where that is: its alarm is raised for the pages it may have changed and says that the call failed (`call_failed`). Shared memory has one history for each of its pages, by the place of the page in the file (or in the anonymous shared mapping), once more than one mapping reaches them: a second `mmap` of the same file, a `mremap` with an old size of 0 or one that grows a shared mapping, the pages `MREMAP_DONTUNMAP` leaves behind, or a fork of the process that holds them (a fork costs nothing until the parent or the child changes its mappings). From then on, pages of it made or mapped executable after any shared mapping of those pages was writable raise `writable_to_executable`, and pages of it made or mapped writable after any mapping of those pages was executable raise `writable_and_executable`; such an alarm is marked `shared_history`, since the pages it names may never have had the other protection themselves. A write to a page of the file through a shared mapping is the same for a private mapping of that page: one that is mapped or made executable after it raises `writable_to_executable`; pages the private mapping wrote itself are its own. A `mprotect` to writable (without executable) that fails with EACCES (a file opened read-only) has changed the mappings before the one it was refused at and nothing from there on; a trace does not say which that is, so the last mapping of a file it covers that no successful call made writable is taken for it. When the call covers pages no traced call mapped, or a mapping of something the replay does not know, or no such mapping, any mapping it covers may have changed. A file is known by the path strace printed for it. A mapping with `MAP_HUGETLB` is followed as whole huge pages, of the size its flags name (`21<<MAP_HUGE_SHIFT` for 2 MiB, `30<<MAP_HUGE_SHIFT` for 1 GiB, as strace prints them; a size that is no number from 1 to 63, is below a page or above 16 GiB makes the call one not followed) or else the default one for the page size (2 MiB for 4 KiB pages), so its alarm names the whole mapping; a file on hugetlbfs has no flag and is followed in pages of the base size, so an alarm for it can name fewer bytes than the mapping has. Alarms: `writable_to_executable` (pages that were writable since they were mapped are made executable: code the program wrote is about to run), `writable_and_executable` (both at once), `executable_without_file` (anonymous memory, the heap or a memfd made executable). Pages mapped before the first traced call (the program, the loader, the stack) start with an unknown protection and raise no alarm on that.\n\nWhat raises no alarm: memory attached with `shmat`, `remap_file_pages`, the pages a mapping made with `MAP_GROWSDOWN` grows into below it, the pages a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` changes beyond the ones it names, and calls whose arguments were not understood, a `mremap` with a flag this command does not know among them (all counted in a note, and the line `alarms:` then says that the count may be incomplete); executable memory from a file that was deleted or opened without a name (`O_TMPFILE`), which counts as a file; pages of a file written through a descriptor, through the same file under another path (strace prints a path, not the file), or through a mapping made by a process that was not traced or in logs without the paths of `-yy`; `personality(READ_IMPLIES_EXEC)`; writes through `/proc/PID/mem`. A program that knows it is traced can also rewrite the trace: the logs of a run are files of the user it runs as, so it can delete them, replace them, or push them past a limit. A clean report means these signs are absent from what was logged; it proves nothing about what was not logged.\n\nThe text output lists the alarms, the files opened, the network endpoints, and the timeline with the calling function of each call (the first frame outside the system call wrapper). `--format json` gives every event and frame, and holds once, by index, what stands behind memory (`backings`) and the functions frames are in (`functions`: a frame is `static_address` less the function's `address` into it).\n\n`--import PATH` reads logs of an earlier run instead: the prefix given to `strace -ff -o PREFIX` (files `PREFIX.<thread id>`), or a single log of one process. Record with `-ttt -T -yy -k` for times, descriptors and stacks. Logs with times of day (`-tt`) are put in order on the assumption that the recording ran for less than a day, and the report says so and marks the count of alarms incomplete. The number after a stack frame is an offset in the file of its module when strace was built with libunwind, and an address as `nm` gives it when built with libdw (`strace -V` says which); a run knows which, and for saved logs from a libdw build `--unwinder libdw` says so (a file whose text address is not its file offset would otherwise have its frames placed wrongly). The placing was checked against strace 6.8 built with either.\n\nLimits: 200,000 events per trace and 64 frames per call; 65,536 thread logs, lowest thread ids first; lines up to 64 KiB; reading stops once 256 MiB of logs are read, and the logs after that point are not opened (the logs are taken by thread id, not by time, lowest first). Frames are placed in 65,536 different files at most and in 1,048,576 different functions from symbol tables, and in as many again from projects, so `functions` in the JSON report holds up to 2,097,152 entries; the projects are asked about 1,048,576 different addresses all together, and a frame is not placed in a file with more than 1,024 loadable segments (the module of the file says so, and a note counts the frames). The replay holds up to 1,048,576 ranges of memory at one time, all processes together, and 1,048,576 runs of pages of shared memory (past that, a memory counts as all its pages, which can only add alarms, and a note says so), and goes over at most 2 ranges per byte of log (8,388,608 at least); past that it stops: the line `alarms:` says that the count is incomplete, `replay_stopped_at` and a note name the last event followed, and after it only the alarms a call raises by itself are reported (`writable_and_executable`, and `executable_without_file` for a new mapping). The function names shown stay within the size of the logs, and within 64 MiB for smaller logs. Module files are read within the limits of `observe snapshot`. A module file on a mount that does not answer (FUSE, a dead NFS server) holds the command for as long as the mount takes, here and in `observe snapshot`; Ctrl-C ends the command at once there; after a run, twice. With `--keep DIR`, DIR must be a directory that only you can write in, in a path of directories that others cannot write in (a sticky one such as /tmp is fine on the way), and a name that begins with `|` or `!` is refused (strace would take it for a command, or refuse it itself with `-ff`); nothing is created in a directory that is refused. A signal to the command while the program runs (Ctrl-C, `kill`) is passed on to every process of the program, and the third one kills strace, and with `--seccomp-bpf` (the default) the program with it. When the program ends and the logs are whole, the report is written, with a note that a signal was passed on; when strace itself ended by the signal, was killed for the third, or the logs cannot be used, the directory of the logs is removed unless `--keep` names it and the error `interrupted` is given. A signal after strace has ended stops the analysis with `interrupted`, and a second one ends the command at once with the directory removed (SIGINT, SIGTERM, SIGHUP and SIGQUIT are taken; `--import` and `observe snapshot` take the default action). What is left out is counted in the notes; where it can hold a call that raises an alarm (events, lines or logs that were not read, memory that was not followed, a thread whose log has no end: strace stopped first, or the log was cut), the line `alarms:` says that the count may be incomplete (`alarms_incomplete` in JSON). Logs written to sit at these limits took up to 2.1 GiB of memory, 1.8 GiB of it for 12.8 million frames with a symbol each, and 47 s for the slowest replay; the names of the functions (up to the size of the logs) and the symbol indexes of the module files (1 GiB at most, as in `observe snapshot`) come on top. The report, text or JSON, is written as it is made and is never held whole. The text can be several times the size of the logs, since paths are shown with their control characters escaped; the name of a file on the line of a frame is cut at 255 characters. Linux only; needs `strace` on PATH.\n\nExit codes:\n  0 => success (the program's own exit status is in the output)\n  1 => typed command error (`invalid_args` for an unknown class of calls, `tool_missing`, `tool_failed`, `trace_not_found`, `trace_unreadable`, `trace_unwritable`, `interrupted`, `output_failed`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
+        long_about = "Run a program under `strace`, or read saved strace logs, and show what the program did in the terms of the static analysis.\n\nThe program runs as `strace -ff -ttt -T -yy -k --seccomp-bpf -e trace=SET`: the kernel stops it only at the traced calls (about 0.4 ms each with stacks), and every other call runs at full speed. Its standard input, output and error are its own; with `--format json` its output goes to standard error so that standard output stays JSON.\n\nEvery stack frame strace printed is placed at a static address of its file and named from the project beside the file (`<file>.damsel`), a project given with `--project`, or the file's symbol table; the output says which. The file is the one at the path strace printed, as it is now: nothing in a trace proves it is the file that ran, and every file read is marked `identity: unverified`. A frame is not placed in a file that changed after the call was made (or up to 10 ms before it, a tick of the clock that dates the change), in a file whose symbols disagree with the names strace printed or that has no loadable segment at the offset of one of its frames, at a path that may hold a newline, or at a path that does not start at the root. Where strace named a symbol that none of the file's symbol tables holds, the frame is placed and marked (`tool_symbol_absent`): strace can know names from separate debug files. A frame in memory with no file behind it is tied to the traced call that mapped that memory.\n\nThe memory changes are replayed per address space (threads share one, a fork copies it, `execve` starts a new one) from `mmap`, `mprotect`, `munmap`, `mremap` and `brk`, in whole pages: of this kernel's size for a run, and of 4 KiB for saved logs unless `--page-size` gives the size where they were recorded (16384 or 65536 on some arm64 kernels; a log does not say). A size smaller than the real one can only add alarms; a larger one can lose them, and when a call in the logs names an address that is no multiple of the size given, a note says so and the count of alarms is marked incomplete. A `mprotect` that fails with ENOMEM, EACCES or EPERM has changed the pages before the place it failed at, and a trace does not say where that is: its alarm is raised for the pages it may have changed and says that the call failed (`call_failed`). Shared memory has one history for each of its pages, by the place of the page in the file (or in the anonymous shared mapping), once more than one mapping reaches them: a second `mmap` of the same file, a `mremap` with an old size of 0 or one that grows a shared mapping, the pages `MREMAP_DONTUNMAP` leaves behind, or a fork of the process that holds them (a fork costs nothing until the parent or the child changes its mappings). From then on, pages of it made or mapped executable after any shared mapping of those pages was writable raise `writable_to_executable`, and pages of it made or mapped writable after any mapping of those pages was executable raise `writable_and_executable`; such an alarm is marked `shared_history`, since the pages it names may never have had the other protection themselves. A write to a page of the file through a shared mapping is the same for a private mapping of that page: one that is mapped or made executable after it raises `writable_to_executable`; pages the private mapping wrote itself are its own. A `mprotect` to writable (without executable) that fails with EACCES (a file opened read-only) has changed the mappings before the one it was refused at and nothing from there on; a trace does not say which that is, so the last mapping of a file it covers that no successful call made writable is taken for it (a refusal by a security module at a later mapping is not seen). When the call covers pages no traced call mapped, or a mapping of something the replay does not know, or no such mapping, any mapping it covers may have changed. A file is known by the path strace printed for it. A mapping with `MAP_HUGETLB` is followed as whole huge pages, of the size its flags name (`21<<MAP_HUGE_SHIFT` for 2 MiB, `30<<MAP_HUGE_SHIFT` for 1 GiB, as strace prints them; a size that is no number from 1 to 63, is below a page or above 16 GiB makes the call one not followed) or else the default one for the page size (2 MiB for 4 KiB pages), so its alarm names the whole mapping; a file on hugetlbfs has no flag and is followed in pages of the base size, so an alarm for it can name fewer bytes than the mapping has. Alarms: `writable_to_executable` (pages that were writable since they were mapped are made executable: code the program wrote is about to run), `writable_and_executable` (both at once), `executable_without_file` (anonymous memory, the heap or a memfd made executable). Pages mapped before the first traced call (the program, the loader, the stack) start with an unknown protection and raise no alarm on that.\n\nWhat raises no alarm: memory attached with `shmat`, `remap_file_pages`, the pages a mapping made with `MAP_GROWSDOWN` grows into below it, the pages a `mprotect` with `PROT_GROWSDOWN` or `PROT_GROWSUP` changes beyond the ones it names, and calls whose arguments were not understood, a `mremap` with a flag this command does not know among them (all counted in a note, and the line `alarms:` then says that the count may be incomplete); executable memory from a file that was deleted or opened without a name (`O_TMPFILE`), which counts as a file; pages of a file written through a descriptor, through the same file under another path (strace prints a path, not the file), or through a mapping made by a process that was not traced or in logs without the paths of `-yy`; `personality(READ_IMPLIES_EXEC)`; writes through `/proc/PID/mem`. A program that knows it is traced can also rewrite the trace: the logs of a run are files of the user it runs as, so it can delete them, replace them, or push them past a limit. A clean report means these signs are absent from what was logged; it proves nothing about what was not logged.\n\nThe text output lists the alarms, the files opened, the network endpoints, and the timeline with the calling function of each call (the first frame outside the system call wrapper). `--format json` gives every event and frame, and holds once, by index, what stands behind memory (`backings`) and the functions frames are in (`functions`: a frame is `static_address` less the function's `address` into it).\n\n`--import PATH` reads logs of an earlier run instead: the prefix given to `strace -ff -o PREFIX` (files `PREFIX.<thread id>`), or a single log of one process. Record with `-ttt -T -yy -k` for times, descriptors and stacks. Logs with times of day (`-tt`) are put in order on the assumption that the recording ran for less than a day, and the report says so and marks the count of alarms incomplete. The number after a stack frame is an offset in the file of its module when strace was built with libunwind, and an address as `nm` gives it when built with libdw (`strace -V` says which); a run knows which, and for saved logs from a libdw build `--unwinder libdw` says so (a file whose text address is not its file offset would otherwise have its frames placed wrongly). The placing was checked against strace 6.8 built with either.\n\nLimits: 200,000 events per trace and 64 frames per call; 65,536 thread logs, lowest thread ids first; lines up to 64 KiB; reading stops once 256 MiB of logs are read, and the logs after that point are not opened (the logs are taken by thread id, not by time, lowest first). Frames are placed in 65,536 different files at most and in 1,048,576 different functions from symbol tables, and in as many again from projects, so `functions` in the JSON report holds up to 2,097,152 entries; the projects are asked about 1,048,576 different addresses all together, and a frame is not placed in a file with more than 1,024 loadable segments (the module of the file says so, and a note counts the frames). The replay holds up to 1,048,576 ranges of memory at one time, all processes together, and 1,048,576 runs of pages of shared memory (past that, a memory counts as all its pages, which can only add alarms, and a note says so), and goes over at most 2 ranges per byte of log (8,388,608 at least); past that it stops: the line `alarms:` says that the count is incomplete, `replay_stopped_at` and a note name the last event followed, and after it only the alarms a call raises by itself are reported (`writable_and_executable`, and `executable_without_file` for a new mapping). The function names shown stay within the size of the logs, and within 64 MiB for smaller logs. Module files are read within the limits of `observe snapshot`. A module file on a mount that does not answer (FUSE, a dead NFS server) holds the command for as long as the mount takes, here and in `observe snapshot`; Ctrl-C ends the command at once there; after a run, twice. With `--keep DIR`, DIR must be a directory that only you can write in, in a path of directories that others cannot write in (a sticky one such as /tmp is fine on the way), and a name that begins with `|` or `!` is refused (strace would take it for a command, or refuse it itself with `-ff`); nothing is created in a directory that is refused, and a `..` after a directory that does not exist yet is refused (`../logs` is fine). A signal to the command while the program runs (Ctrl-C, `kill`) is passed on to every process of the program, and the third one kills strace, and with `--seccomp-bpf` (the default) the program with it. When the program ends and the logs are whole, the report is written, with a note that a signal was passed on; when strace itself ended by the signal, was killed for the third, or the logs cannot be used, the directory of the logs is removed unless `--keep` names it and the error `interrupted` is given. A signal after strace has ended stops the analysis with `interrupted`, and a second one ends the command at once with the directory removed (SIGINT, SIGTERM, SIGHUP and SIGQUIT are taken; `--import` and `observe snapshot` take the default action). What is left out is counted in the notes; where it can hold a call that raises an alarm (events, lines or logs that were not read, memory that was not followed, a thread whose log has no end: strace stopped first, or the log was cut), the line `alarms:` says that the count may be incomplete (`alarms_incomplete` in JSON). Logs written to sit at these limits took up to 2.1 GiB of memory, 1.8 GiB of it for 12.8 million frames with a symbol each, and 47 s for the slowest replay; the names of the functions (up to the size of the logs) and the symbol indexes of the module files (1 GiB at most, as in `observe snapshot`) come on top. The report, text or JSON, is written as it is made and is never held whole. The text can be several times the size of the logs, since paths are shown with their control characters escaped; the name of a file on the line of a frame is cut at 255 characters. Linux only; needs `strace` on PATH.\n\nExit codes:\n  0 => success (the program's own exit status is in the output)\n  1 => typed command error (`invalid_args` for an unknown class of calls, `tool_missing`, `tool_failed`, `trace_not_found`, `trace_unreadable`, `trace_unwritable`, `interrupted`, `output_failed`, `unsupported_platform`, `project_not_found`)\n  2 => argument parsing failure"
     )]
     Trace {
         /// Classes of calls to trace: memory, process, files, network, all, or names of single calls; default memory,process,files,network
@@ -489,6 +489,11 @@ pub(crate) trait FunctionSource {
     /// Name of the function that starts at `start`: the recovered
     /// name, or the one the analyst gave it.
     fn name_of(&self, start: u64) -> Result<Option<String>, String>;
+    /// Length in bytes of that name, without reading it: a name that
+    /// will be left out is then not copied out of the store (the store
+    /// may still read it into its own buffer to find the row, issue
+    /// #562).
+    fn name_len_of(&self, start: u64) -> Result<Option<u64>, String>;
 }
 
 impl FunctionSource for damsel_project::nav::Nav {
@@ -503,6 +508,11 @@ impl FunctionSource for damsel_project::nav::Nav {
             .map_err(|error| error.to_string())?
             .and_then(|function| function.name))
     }
+
+    fn name_len_of(&self, start: u64) -> Result<Option<u64>, String> {
+        self.function_name_len(start)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// What a project says of the name of one function, kept for the
@@ -510,12 +520,19 @@ impl FunctionSource for damsel_project::nav::Nav {
 enum KnownName {
     /// The project has no name for it.
     Unnamed,
-    /// Its name. The first thread in the function took it from the
-    /// budget, so the names kept here are never more than the budget.
+    /// Its name. It was kept because it fit in what was left of the
+    /// budget plus the name the asker held, which goes back to the
+    /// budget. So the names kept here are bounded by the budget plus the
+    /// names the threads held when the project was asked (about twice
+    /// the budget), not by the budget alone.
     Named(String),
     /// Its name, of this many bytes, did not fit in what was left of
-    /// the budget, and was not kept. A thread that comes when more is
-    /// left asks the project for it again.
+    /// the budget, and was not kept (nor copied out of the store: the
+    /// length is asked first). A thread of this function that comes later, and is not
+    /// named yet, asks the project again when more is left. The thread
+    /// that was left out is not asked again: a thread is named by a
+    /// project once, so it stays `name_left_out` even if room is freed
+    /// afterwards.
     LeftOut(u64),
 }
 
@@ -666,6 +683,21 @@ impl<S: FunctionSource> OpenedProject<S> {
         Ok(start)
     }
 
+    /// Whether the project knows the function that starts at `start`
+    /// and has no name for it. A function with a name is not read here.
+    pub(crate) fn has_no_name(&mut self, start: u64) -> Result<bool, String> {
+        match self.known.get(&start) {
+            Some(KnownName::Unnamed) => return Ok(true),
+            Some(_) => return Ok(false),
+            None => {}
+        }
+        let unnamed = self.source.name_len_of(start)?.is_none();
+        if unnamed {
+            self.known.insert(start, KnownName::Unnamed);
+        }
+        Ok(unnamed)
+    }
+
     /// How many answers about addresses are kept.
     pub(crate) fn addresses_kept(&self) -> usize {
         self.starts.len()
@@ -693,8 +725,9 @@ impl<S: FunctionSource> OpenedProject<S> {
     /// when the project's answer takes their place.
     ///
     /// `Ok(None)` when the project has no function there, and also when
-    /// the asker holds a name and the project's name does not fit: the
-    /// asker keeps the name it holds, and the budget is not changed.
+    /// the asker holds a name and the project has no name that replaces
+    /// it (the function is unnamed there, or its name does not fit):
+    /// the asker keeps the name it holds, and the budget is not changed.
     pub(crate) fn function_of(
         &mut self,
         address: u64,
@@ -715,24 +748,41 @@ impl<S: FunctionSource> OpenedProject<S> {
                 return Ok(self.left_out(start, address, held));
             }
             // Not asked yet, or left out when there was less room: the
-            // name is read, once more at most, since it is kept or
-            // given out when it fits.
-            Some(KnownName::LeftOut(_)) | None => match self.source.name_of(start)? {
+            // length is asked first, and the name is copied out of the
+            // store only when it fits, so a name that is left out is not
+            // copied. It is kept or given out once it is read.
+            Some(KnownName::LeftOut(_)) | None => match self.source.name_len_of(start)? {
                 None => {
                     self.known.insert(start, KnownName::Unnamed);
                     None
                 }
-                Some(name) if fits(name.len() as u64) => {
-                    self.known.insert(start, KnownName::Named(name.clone()));
-                    Some(name)
-                }
-                Some(name) => {
-                    self.known
-                        .insert(start, KnownName::LeftOut(name.len() as u64));
+                Some(bytes) if !fits(bytes) => {
+                    self.known.insert(start, KnownName::LeftOut(bytes));
                     return Ok(self.left_out(start, address, held));
                 }
+                Some(_) => match self.source.name_of(start)? {
+                    None => {
+                        self.known.insert(start, KnownName::Unnamed);
+                        None
+                    }
+                    Some(name) if fits(name.len() as u64) => {
+                        self.known.insert(start, KnownName::Named(name.clone()));
+                        Some(name)
+                    }
+                    // Longer than its length said a moment ago.
+                    Some(name) => {
+                        self.known
+                            .insert(start, KnownName::LeftOut(name.len() as u64));
+                        return Ok(self.left_out(start, address, held));
+                    }
+                },
             },
         };
+        // The project knows the function and has no name for it: a name
+        // the asker holds stays, with its source.
+        if name.is_none() && held > 0 {
+            return Ok(None);
+        }
         names.left = room - name.as_ref().map_or(0, |name| name.len() as u64);
         Ok(Some(FunctionName {
             name,
@@ -792,6 +842,70 @@ impl<S: FunctionSource> OpenedProject<S> {
     }
 }
 
+/// Name the threads of `modules` from the projects the modules use.
+/// `choose` says which project a module uses and `open` opens one by
+/// its path; they are the seams of the wiring, so that it can be tested
+/// without files.
+///
+/// The observed process chooses how many modules and threads there
+/// are: the threads are sorted by module once, and a project is opened
+/// once however many modules it is used for. A project that could not
+/// be read is given up for every module after it. The modules are taken
+/// in the order of their paths, so that the names the budget keeps do
+/// not depend on where the system mapped them.
+fn name_modules<S: FunctionSource>(
+    modules: &mut [ModuleReport],
+    threads: &mut [ThreadReport],
+    notes: &mut Vec<String>,
+    mut choose: impl FnMut(&ModuleReport) -> Option<ProjectUse>,
+    mut open: impl FnMut(&str) -> Result<OpenedProject<S>, String>,
+) {
+    let mut placed: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, thread) in threads.iter().enumerate() {
+        if let Some(place) = &thread.place
+            && let (Some(module), Some(_)) = (&place.module, place.static_address)
+        {
+            placed.entry(module.clone()).or_default().push(index);
+        }
+    }
+    let mut opened: HashMap<String, Result<OpenedProject<S>, String>> = HashMap::new();
+    let mut names = NameBudget::after(threads);
+    // The modules are in the order of their addresses, which the system
+    // chooses anew for each run. Which names the budget keeps must not
+    // depend on that: the modules are taken by path (and by place for
+    // two of one path).
+    let mut order: Vec<usize> = (0..modules.len()).collect();
+    order.sort_by(|a, b| modules[*a].path.cmp(&modules[*b].path));
+    for at in order {
+        let module = &mut modules[at];
+        let Some(mut project) = choose(module) else {
+            continue;
+        };
+        if project.used {
+            let slot = opened
+                .entry(project.path.clone())
+                .or_insert_with(|| open(&project.path));
+            let named = match slot {
+                Ok(opened) => opened.name_threads(
+                    placed.get(&module.path).map_or(&[], Vec::as_slice),
+                    threads,
+                    &mut names,
+                ),
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = named {
+                // A project that failed to be read is not asked again
+                // for the next module that uses it.
+                *slot = Err(error.clone());
+                project.used = false;
+                project.detail = Some(format!("the project could not be read: {error}"));
+            }
+        }
+        module.project = Some(project);
+    }
+    names.finish(notes, threads);
+}
+
 fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result<(), CliRunError> {
     let mut given = projects
         .iter()
@@ -824,47 +938,19 @@ fn add_project_names(report: &mut ProcessReport, projects: &[PathBuf]) -> Result
 
     let own_uid = KernelSettings::read().effective_uid;
     let ProcessReport {
-        modules, threads, ..
+        modules,
+        threads,
+        notes,
+        ..
     } = report;
-    // The observed process chooses how many modules and threads there
-    // are: the threads are sorted by module once, and a project is
-    // opened once however many modules it is used for.
-    let mut placed: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, thread) in threads.iter().enumerate() {
-        if let Some(place) = &thread.place
-            && let (Some(module), Some(_)) = (&place.module, place.static_address)
-        {
-            placed.entry(module.clone()).or_default().push(index);
-        }
-    }
-    let mut opened: HashMap<String, Result<OpenedProject<damsel_project::nav::Nav>, String>> =
-        HashMap::new();
-    let mut names = NameBudget::after(threads);
-    for module in modules.iter_mut() {
-        let Some(mut project) = project_of(module, &mut given, own_uid) else {
-            continue;
-        };
-        if project.used {
-            let named = match opened
-                .entry(project.path.clone())
-                .or_insert_with(|| open_project(Path::new(&project.path)))
-            {
-                Ok(opened) => opened.name_threads(
-                    placed.get(&module.path).map_or(&[], Vec::as_slice),
-                    threads,
-                    &mut names,
-                ),
-                Err(error) => Err(error.clone()),
-            };
-            if let Err(error) = named {
-                project.used = false;
-                project.detail = Some(format!("the project could not be read: {error}"));
-            }
-        }
-        module.project = Some(project);
-    }
+    name_modules(
+        modules,
+        threads,
+        notes,
+        |module| project_of(module, &mut given, own_uid),
+        |path| open_project(Path::new(path)),
+    );
 
-    names.finish(&mut report.notes, threads);
     for project in given.iter().filter(|project| !project.used) {
         report.notes.push(match &project.file_name {
             Some(file_name) => format!(
@@ -1360,14 +1446,26 @@ mod tests {
         name: Option<String>,
         starts_asked: std::cell::Cell<usize>,
         names_asked: std::cell::Cell<usize>,
+        /// Bytes of name handed out by `name_of`.
+        bytes_read: std::cell::Cell<u64>,
     }
 
     impl OneFunction {
         fn named(name: String) -> super::OpenedProject<Self> {
+            Self::with(Some(name))
+        }
+
+        /// A project that knows the function and has no name for it.
+        fn unnamed() -> super::OpenedProject<Self> {
+            Self::with(None)
+        }
+
+        fn with(name: Option<String>) -> super::OpenedProject<Self> {
             super::OpenedProject::new(Self {
-                name: Some(name),
+                name,
                 starts_asked: std::cell::Cell::new(0),
                 names_asked: std::cell::Cell::new(0),
+                bytes_read: std::cell::Cell::new(0),
             })
         }
     }
@@ -1381,7 +1479,15 @@ mod tests {
         fn name_of(&self, start: u64) -> Result<Option<String>, String> {
             assert_eq!(start, 0x1000);
             self.names_asked.set(self.names_asked.get() + 1);
+            self.bytes_read.set(
+                self.bytes_read.get() + self.name.as_ref().map_or(0, |name| name.len() as u64),
+            );
             Ok(self.name.clone())
+        }
+
+        fn name_len_of(&self, start: u64) -> Result<Option<u64>, String> {
+            assert_eq!(start, 0x1000);
+            Ok(self.name.as_ref().map(|name| name.len() as u64))
         }
     }
 
@@ -1529,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_longer_than_the_budget_is_asked_for_once_and_not_kept() {
+    fn a_name_longer_than_the_budget_is_not_read_and_not_kept() {
         use super::NameBudget;
         let mut threads = threads_at(40, 40, 0, None);
         let placed: Vec<usize> = (0..40).collect();
@@ -1539,9 +1645,11 @@ mod tests {
         project
             .name_threads(&placed, &mut threads, &mut names)
             .expect("named");
+        // Its length is asked first (once: the answer is kept), and the
+        // name itself is never read.
         assert_eq!(
             project.source.names_asked.get(),
-            1,
+            0,
             "times the name was read from the project"
         );
         assert_eq!(project.kept_bytes(), 0);
@@ -1613,6 +1721,60 @@ mod tests {
         assert_eq!(function.source, damsel_observe::NameSource::ElfSymbols);
         assert!(!function.name_left_out);
         assert_eq!(names.left, before);
+    }
+
+    #[test]
+    fn a_name_that_will_be_left_out_is_not_copied_out_of_the_store() {
+        use super::NameBudget;
+        // The budget is used up by 64 threads that hold 1 MiB each, and
+        // the thread with no name comes first: the project's name of
+        // 1 MiB does not fit for it, so it is not read at all. (#350)
+        let symbol = "s".repeat(MIB);
+        let mut threads = threads_at(65, 65, 64, Some(&symbol));
+        let mut names = NameBudget::after(&threads);
+        assert_eq!(names.left, 0);
+        let mut project = OneFunction::named("p".repeat(MIB));
+        project
+            .name_threads(&[64], &mut threads, &mut names)
+            .expect("named");
+        assert!(function_of(&threads[64]).name_left_out);
+        assert_eq!(project.source.bytes_read.get(), 0);
+        // Asked again while still no room: nothing is read either.
+        project
+            .name_threads(&[64], &mut threads, &mut names)
+            .expect("named");
+        assert_eq!(project.source.bytes_read.get(), 0);
+    }
+
+    #[test]
+    fn a_project_that_knows_the_function_but_not_its_name_leaves_the_symbol_name() {
+        use super::NameBudget;
+        // The symbol table named the function; the project has it with
+        // no name. Both the first thread and one that comes later (the
+        // answer is kept) keep the name they hold, and its source.
+        let mut threads = threads_at(2, 2, 2, Some("from_symbols"));
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::unnamed();
+        project
+            .name_threads(&[0, 1], &mut threads, &mut names)
+            .expect("named");
+        for thread in &threads {
+            let function = function_of(thread);
+            assert_eq!(function.name.as_deref(), Some("from_symbols"));
+            assert_eq!(function.source, damsel_observe::NameSource::ElfSymbols);
+        }
+        assert_eq!(names.left, damsel_observe::FUNCTION_NAME_BUDGET - 24);
+        // With no name held, the function is still placed by the project.
+        let mut threads = threads_at(1, 1, 0, None);
+        let mut names = NameBudget::after(&threads);
+        let mut project = OneFunction::unnamed();
+        project
+            .name_threads(&[0], &mut threads, &mut names)
+            .expect("named");
+        let function = function_of(&threads[0]);
+        assert_eq!(function.name, None);
+        assert_eq!(function.source, damsel_observe::NameSource::Project);
+        assert!(!function.name_left_out);
     }
 
     #[test]
@@ -1699,6 +1861,233 @@ mod tests {
         assert_eq!(notes, vec![names_left_out_note(1)]);
     }
 
+    /// A project of functions 0x100 bytes long, one after the other from
+    /// 0x1000, each with the name given (or none). `asked` counts the
+    /// questions it was asked; `fail` makes every one an error.
+    struct Table {
+        names: Vec<Option<String>>,
+        fail: bool,
+        asked: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl super::FunctionSource for Table {
+        fn start_of(&self, address: u64) -> Result<Option<u64>, String> {
+            self.asked.set(self.asked.get() + 1);
+            if self.fail {
+                return Err("the store cannot be read".to_string());
+            }
+            let index = address.checked_sub(0x1000).map(|offset| offset / 0x100);
+            Ok(index
+                .filter(|index| (*index as usize) < self.names.len())
+                .map(|index| 0x1000 + index * 0x100))
+        }
+
+        fn name_of(&self, start: u64) -> Result<Option<String>, String> {
+            Ok(self.names[((start - 0x1000) / 0x100) as usize].clone())
+        }
+
+        fn name_len_of(&self, start: u64) -> Result<Option<u64>, String> {
+            Ok(self.name_of(start)?.map(|name| name.len() as u64))
+        }
+    }
+
+    fn module(path: &str) -> damsel_observe::ModuleReport {
+        damsel_observe::ModuleReport {
+            path: path.to_string(),
+            start: 0x7000,
+            end: 0x8000,
+            mapped_bytes: 0x1000,
+            mappings: 1,
+            file: damsel_observe::FileState::Same,
+            opened_at: Some(path.to_string()),
+            image: true,
+            load_biases: vec![0x7000],
+            build_id: None,
+            symbols: 0,
+            detail: None,
+            project: None,
+        }
+    }
+
+    /// A thread waiting at static address `address` of `module`.
+    fn thread_in(tid: u32, module: &str, address: u64) -> damsel_observe::ThreadReport {
+        let mut thread = threads_at(1, 1, 0, None).remove(0);
+        thread.tid = tid;
+        let place = thread.place.as_mut().expect("a place");
+        place.module = Some(module.to_string());
+        place.static_address = Some(address);
+        thread
+    }
+
+    fn uses_project(path: &str) -> damsel_observe::ProjectUse {
+        damsel_observe::ProjectUse {
+            path: path.to_string(),
+            used: true,
+            identity: super::IDENTITY_UNVERIFIED,
+            detail: None,
+        }
+    }
+
+    /// What `name_modules` makes of `modules` and `threads` when every
+    /// module uses the one project `table` (opened `opened` times).
+    fn name_with_one_project(
+        modules: &mut [damsel_observe::ModuleReport],
+        threads: &mut [damsel_observe::ThreadReport],
+        table: Table,
+    ) -> (Vec<String>, usize) {
+        let mut notes = Vec::new();
+        let mut table = Some(table);
+        let mut opened = 0;
+        super::name_modules(
+            modules,
+            threads,
+            &mut notes,
+            |_| Some(uses_project("/p/app.damsel")),
+            |_| {
+                opened += 1;
+                Ok(super::OpenedProject::new(
+                    table.take().expect("the project is opened once"),
+                ))
+            },
+        );
+        (notes, opened)
+    }
+
+    fn table(names: &[Option<usize>], fail: bool) -> (Table, std::rc::Rc<std::cell::Cell<usize>>) {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let table = Table {
+            names: names
+                .iter()
+                .map(|bytes| bytes.map(|bytes| "n".repeat(bytes)))
+                .collect(),
+            fail,
+            asked: asked.clone(),
+        };
+        (table, asked)
+    }
+
+    #[test]
+    fn the_module_loop_opens_a_project_once_names_every_module_and_tells_what_was_left_out() {
+        // 65 threads at 65 addresses of one function with a name of
+        // 1 MiB, in two modules of one project: the project is opened
+        // once, the budget of 64 MiB is shared by both modules and
+        // starts with what the threads hold, and the one name left out
+        // is told once.
+        let mut modules = vec![module("/opt/a"), module("/opt/b")];
+        let mut threads: Vec<_> = (0..65)
+            .map(|tid| {
+                thread_in(
+                    tid,
+                    if tid < 30 { "/opt/a" } else { "/opt/b" },
+                    0x1000 + u64::from(tid),
+                )
+            })
+            .collect();
+        let (table, _) = table(&[Some(MIB)], false);
+        let (notes, opened) = name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(opened, 1);
+        assert_eq!(names_held(&threads), (64, 1, 64 * MIB as u64));
+        assert_eq!(notes, vec![damsel_observe::names_left_out_note(1)]);
+        assert!(
+            modules
+                .iter()
+                .all(|module| module.project.as_ref().is_some_and(|project| project.used))
+        );
+    }
+
+    #[test]
+    fn an_address_two_modules_name_is_asked_of_the_project_once() {
+        let mut modules = vec![module("/opt/a"), module("/opt/b")];
+        let mut threads = vec![
+            thread_in(1, "/opt/a", 0x1010),
+            thread_in(2, "/opt/b", 0x1010),
+        ];
+        let (table, asked) = table(&[Some(5)], false);
+        name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(names_held(&threads), (2, 0, 10));
+    }
+
+    #[test]
+    fn two_threads_in_a_function_the_project_has_no_name_for_are_not_left_out() {
+        let mut modules = vec![module("/opt/a")];
+        let mut threads = vec![
+            thread_in(1, "/opt/a", 0x1010),
+            thread_in(2, "/opt/a", 0x1020),
+        ];
+        let (table, _) = table(&[None], false);
+        let (notes, _) = name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(names_held(&threads), (0, 0, 0));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(
+            threads
+                .iter()
+                .all(|thread| function_of(thread).source == damsel_observe::NameSource::Project)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_of_a_project_is_not_asked_again_for_the_next_module() {
+        let mut modules = vec![module("/opt/a"), module("/opt/b"), module("/opt/c")];
+        let mut threads = vec![
+            thread_in(1, "/opt/a", 0x1010),
+            thread_in(2, "/opt/b", 0x1020),
+            thread_in(3, "/opt/c", 0x1030),
+        ];
+        let (table, asked) = table(&[Some(5)], true);
+        let (_, opened) = name_with_one_project(&mut modules, &mut threads, table);
+        assert_eq!(opened, 1);
+        assert_eq!(asked.get(), 1, "times the failed project was asked");
+        for module in &modules {
+            let project = module.project.as_ref().expect("a project");
+            assert!(!project.used);
+            assert!(
+                project
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cannot be read")),
+                "{:?}",
+                project.detail
+            );
+        }
+    }
+
+    #[test]
+    fn the_names_kept_at_the_limit_do_not_depend_on_the_order_of_the_modules() {
+        // Two functions of 40 MiB: one of them fits in the budget.
+        let run = |order: [&str; 2]| {
+            let mut modules: Vec<_> = order.iter().map(|path| module(path)).collect();
+            let mut threads = vec![
+                thread_in(1, "/opt/a", 0x1010),
+                thread_in(2, "/opt/b", 0x1110),
+            ];
+            let (table, _) = table(&[Some(40 * MIB), Some(40 * MIB)], false);
+            name_with_one_project(&mut modules, &mut threads, table);
+            let held: Vec<bool> = threads
+                .iter()
+                .map(|thread| function_of(thread).name.is_some())
+                .collect();
+            held
+        };
+        assert_eq!(run(["/opt/a", "/opt/b"]), run(["/opt/b", "/opt/a"]));
+    }
+
+    #[test]
+    fn a_note_is_replaced_only_when_it_is_exactly_the_note_that_was_told() {
+        use damsel_observe::names_left_out_note;
+        let near = names_left_out_note(1).replace("1 function", "11 function");
+        let mut notes = vec![near.clone(), names_left_out_note(1)];
+        super::NameBudget::holding(damsel_observe::FUNCTION_NAME_BUDGET, 0, 1).finish_with(
+            &mut notes,
+            2,
+            names_left_out_note,
+        );
+        assert_eq!(notes, vec![near, names_left_out_note(2)]);
+        // The wording of the count of one.
+        assert!(names_left_out_note(1).contains("that thread shows"));
+        assert!(names_left_out_note(2).contains("those threads show"));
+    }
+
     #[test]
     fn the_text_says_when_a_name_was_left_out() {
         let mut threads = threads_at(2, 2, 1, Some("parse"));
@@ -1712,11 +2101,7 @@ mod tests {
         );
         // A function the project has no name for is not a name left out.
         let mut names = super::NameBudget::after(&threads);
-        let mut project = super::OpenedProject::new(OneFunction {
-            name: None,
-            starts_asked: std::cell::Cell::new(0),
-            names_asked: std::cell::Cell::new(0),
-        });
+        let mut project = OneFunction::unnamed();
         project
             .name_threads(&[1], &mut threads, &mut names)
             .expect("named");
@@ -1807,6 +2192,7 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
+        let _removed = RemoveOnDrop(base.clone());
         let project = base.join("app.damsel");
         std::fs::create_dir_all(&project).expect("create");
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -1857,16 +2243,91 @@ mod tests {
             )
         };
         if set != 0 {
-            // A file system without ACLs: nothing to tell apart here.
-            eprintln!("skipped the ACL case: {}", std::io::Error::last_os_error());
+            // A file system without ACLs: nothing to tell apart here,
+            // except in CI, where the ACL is set or the test fails.
+            let error = std::io::Error::last_os_error();
+            assert!(
+                !in_ci(std::env::var_os("CI").as_deref()),
+                "the ACL could not be set in CI: {error}"
+            );
+            eprintln!("skipped the ACL case: {error}");
         } else {
             assert!(super::has_acl(&project));
             assert!(!super::trusted_dir_in(&project, Some(own), files));
         }
-        std::fs::remove_dir_all(&base).expect("remove");
+    }
+
+    /// A directory removed with everything in it when this is dropped,
+    /// also when the test fails.
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Whether the value of the variable `CI` says this is a CI run:
+    /// only a value that is not empty and not `false` or `0` does.
+    fn in_ci(value: Option<&std::ffi::OsStr>) -> bool {
+        value.is_some_and(|value| !(value.is_empty() || value == "false" || value == "0"))
+    }
+
+    #[test]
+    fn only_a_value_other_than_empty_false_or_zero_says_this_is_ci() {
+        use std::ffi::OsStr;
+        assert!(!in_ci(None));
+        for value in ["", "false", "0"] {
+            assert!(!in_ci(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["true", "1", "yes", "False"] {
+            assert!(in_ci(Some(OsStr::new(value))), "{value:?}");
+        }
     }
 
     use std::os::unix::fs::MetadataExt;
+
+    /// `trusted_dir_on_the_way` judges the last component as a way
+    /// through: a sticky directory is fine there, and still is not for
+    /// `trusted_dir`; one open to others and not sticky never is.
+    #[test]
+    fn a_sticky_directory_is_fine_on_the_way_and_not_as_the_directory_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "damsel-observe-way-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&base).expect("create");
+        // The temporary directory can be reached through a link (`/var`
+        // is one on macOS), which the rule does not take on the way.
+        let base = base.canonicalize().expect("canonicalize");
+        let sticky = base.join("sticky");
+        let open = base.join("open");
+        let inside = sticky.join("mine");
+        std::fs::create_dir_all(&inside).expect("create");
+        std::fs::create_dir_all(&open).expect("create");
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        mode(&base, 0o755);
+        mode(&inside, 0o755);
+        mode(&sticky, 0o1777);
+        mode(&open, 0o777);
+        let uid = Some(std::fs::metadata(&base).expect("metadata").uid());
+        assert!(super::trusted_dir_on_the_way(&sticky, uid));
+        assert!(!super::trusted_dir(&sticky, uid));
+        assert!(super::trusted_dir(&inside, uid));
+        assert!(super::trusted_dir_on_the_way(&inside, uid));
+        assert!(!super::trusted_dir_on_the_way(&open, uid));
+        let parent_step = open.join("..").join("sticky");
+        assert!(!super::trusted_dir_on_the_way(&parent_step, uid));
+        let relative = std::path::Path::new("sticky");
+        assert!(!super::trusted_dir_on_the_way(relative, uid));
+        // No user: nothing is trusted.
+        assert!(!super::trusted_dir_on_the_way(&sticky, None));
+        std::fs::remove_dir_all(&base).expect("remove");
+    }
 
     #[test]
     fn ownership_is_of_the_path_itself_and_unknown_users_own_nothing() {
