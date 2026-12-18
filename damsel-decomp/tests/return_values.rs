@@ -484,7 +484,7 @@ fn arm64_epilogue_join_after_a_call_does_not_claim_a_call_result() {
     let lines = arm64(&[
         0xa9bf7bfd, // 1000: stp x29, x30, [sp, #-16]!
         0xb4000040, // 1004: cbz x0, 0x100c
-        0x94000002, // 1008: bl _helper (0x1010)
+        0x94000400, // 1008: bl _helper (outside the function)
         0xa8c17bfd, // 100c: ldp x29, x30, [sp], #16
         0xd65f03c0, // 1010: ret
     ], Some((0x1008, "_helper")));
@@ -529,4 +529,77 @@ fn arm64_write_in_a_block_ending_in_an_indirect_jump_marks_a_bare_ret() {
         "{}",
         listing(&lines)
     );
+}
+
+// F1: an unknown instruction, or a join, between a call and the `ret`.
+
+fn assert_some_marked_return(lines: &[String]) {
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("return") && l.contains("/*")),
+        "{}",
+        listing(lines)
+    );
+    assert!(!has(lines, "return;"), "{}", listing(lines));
+}
+
+#[test]
+fn x86_64_clang_setl_after_a_call_does_not_print_a_bare_return() {
+    // unsigned long h(const char *p, int *q, int a, int b){
+    //   unsigned long r = strlen(p); *q = a < b; return r; }  (clang -O2)
+    #[rustfmt::skip]
+    let lines = x86_64(&[
+        0x55,                         // 1000: push rbp
+        0x41, 0x56,                   // 1001: push r14
+        0x53,                         // 1003: push rbx
+        0x89, 0xcb,                   // 1004: mov ebx, ecx
+        0x89, 0xd5,                   // 1006: mov ebp, edx
+        0x49, 0x89, 0xf6,             // 1008: mov r14, rsi
+        0xe8, 0, 0, 0, 0,             // 100b: call _strlen
+        0x31, 0xc9,                   // 1010: xor ecx, ecx
+        0x39, 0xdd,                   // 1012: cmp ebp, ebx
+        0x0f, 0x9c, 0xc1,             // 1014: setl cl
+        0x41, 0x89, 0x0e,             // 1017: mov [r14], ecx
+        0x5b, 0x41, 0x5e, 0x5d, 0xc3, // pop rbx; pop r14; pop rbp; ret
+    ], Some((0x100b, "_strlen")));
+    assert_some_marked_return(&lines);
+}
+
+#[test]
+fn arm64_clang_store_after_a_call_does_not_print_a_bare_return() {
+    // int h(int *p, int i){ int r = helper(p); g[i] = 5; return r; }
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xa9be7bfd, 0xf9000bf3, 0x910003fd, 0x2a0103f3,
+        0x94000000, // 1010: bl _helper
+        0x90000008, 0x528000a9, 0xf9400108, 0xb833d909,
+        0xf9400bf3, 0xa8c27bfd, 0xd65f03c0,
+    ], Some((0x1010, "_helper")));
+    assert_some_marked_return(&lines);
+}
+
+#[test]
+fn arm64_unknown_instruction_after_a_call_does_not_print_a_bare_return() {
+    // bl _strlen; mrs x8, tpidr_el0; ret
+    let lines = arm64(
+        &[0x94000000, 0xd53bd048, 0xd65f03c0],
+        Some((0x1000, "_strlen")),
+    );
+    assert_some_marked_return(&lines);
+}
+
+#[test]
+fn arm64_join_and_a_statement_after_a_call_does_not_print_a_bare_return() {
+    // stp; cbz x0, 1f; bl _atoi; mov x2, #0; 1: ldp; ret
+    #[rustfmt::skip]
+    let lines = arm64(&[
+        0xa9bf7bfd, // 1000: stp x29, x30, [sp, #-16]!
+        0xb4000060, // 1004: cbz x0, 0x1010
+        0x94000000, // 1008: bl _atoi
+        0xd2800002, // 100c: mov x2, #0
+        0xa8c17bfd, // 1010: ldp x29, x30, [sp], #16
+        0xd65f03c0, // 1014: ret
+    ], Some((0x1008, "_atoi")));
+    assert_some_marked_return(&lines);
 }
