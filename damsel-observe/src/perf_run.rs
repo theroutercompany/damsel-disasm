@@ -262,7 +262,7 @@ fn children_of(parent: u32) -> Vec<Process> {
 mod os {
     use super::Process;
 
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Signal {
         Term,
         Kill,
@@ -372,7 +372,7 @@ mod os {
 mod os {
     use super::Process;
 
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Signal {
         Term,
         Kill,
@@ -423,31 +423,53 @@ const DESCENDANT_KILL: Duration = Duration::from_secs(3);
 /// grace, and reap them. A run that ended by itself does not come here.
 fn end_descendants(before: &[Process], perf: u32) {
     let me = std::process::id();
+    sweep_descendants(
+        || {
+            children_of(me)
+                .into_iter()
+                .filter(|process| process.pid != perf && !before.contains(process))
+                .collect()
+        },
+        reap,
+        |process, signal| signal_process(process, me, signal),
+        DESCENDANT_GRACE,
+        DESCENDANT_KILL,
+        Duration::from_millis(20),
+    );
+}
+
+/// The loop of [`end_descendants`]: `list` gives the descendants seen
+/// now, `reap` reaps one that has ended, `signal` sends it a signal.
+fn sweep_descendants(
+    mut list: impl FnMut() -> Vec<Process>,
+    mut reap: impl FnMut(u32) -> bool,
+    mut signal: impl FnMut(Process, Signal),
+    grace: Duration,
+    kill: Duration,
+    poll: Duration,
+) {
     let started = Instant::now();
     let mut told: Vec<Process> = Vec::new();
     loop {
         let mut alive = Vec::new();
-        for process in children_of(me) {
-            if process.pid == perf || before.contains(&process) {
-                continue;
-            }
+        for process in list() {
             if reap(process.pid) {
                 continue;
             }
             alive.push(process);
         }
-        if alive.is_empty() || started.elapsed() > DESCENDANT_GRACE + DESCENDANT_KILL {
+        if alive.is_empty() || started.elapsed() > grace + kill {
             return;
         }
         for process in alive {
             if !told.contains(&process) {
                 told.push(process);
-                signal_process(process, me, Signal::Term);
-            } else if started.elapsed() > DESCENDANT_GRACE {
-                signal_process(process, me, Signal::Kill);
+                signal(process, Signal::Term);
+            } else if started.elapsed() > grace {
+                signal(process, Signal::Kill);
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(poll);
     }
 }
 
@@ -699,4 +721,80 @@ pub fn tool_at(path: &Path) -> Result<PerfTool, PerfError> {
 /// block or have effects when opened.
 pub fn open_input(path: &Path) -> Result<std::fs::File, String> {
     crate::strace_run::open_log(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Process, Signal, sweep_descendants};
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    fn process(pid: u32) -> Process {
+        Process {
+            pid,
+            started: u64::from(pid) * 10,
+        }
+    }
+
+    /// A child that ends between the read of the list and its reap is
+    /// reaped in that pass; its own child became a child of this process
+    /// after the list was read. That pass must not be the last one.
+    #[test]
+    fn a_child_of_a_descendant_that_ended_during_a_pass_is_still_ended() {
+        let wrapper = process(100);
+        let worker = process(200);
+        let pass = Cell::new(0);
+        let worker_ended = Cell::new(false);
+        let sent = RefCell::new(Vec::new());
+        sweep_descendants(
+            || {
+                pass.set(pass.get() + 1);
+                if pass.get() == 1 {
+                    vec![wrapper]
+                } else {
+                    vec![worker]
+                }
+            },
+            // The wrapper ended after the list was read.
+            |pid| pid == wrapper.pid || (pid == worker.pid && worker_ended.get()),
+            |process, signal| {
+                sent.borrow_mut().push((process.pid, signal));
+                if process == worker {
+                    worker_ended.set(true);
+                }
+            },
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_millis(1),
+        );
+        assert_eq!(sent.into_inner(), vec![(worker.pid, Signal::Term)]);
+    }
+
+    /// A descendant first seen after the grace is killed at once: one that
+    /// starts a successor on each termination signal would otherwise never
+    /// be sent a kill.
+    #[test]
+    fn a_descendant_first_seen_after_the_grace_is_killed_at_once() {
+        let current = Cell::new(process(1000));
+        let killed = Cell::new(false);
+        sweep_descendants(
+            || {
+                if killed.get() {
+                    vec![]
+                } else {
+                    vec![current.get()]
+                }
+            },
+            |_| false,
+            |seen, signal| match signal {
+                // It starts a successor and ends.
+                Signal::Term => current.set(process(seen.pid + 1)),
+                Signal::Kill => killed.set(true),
+            },
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+        );
+        assert!(killed.get(), "never killed");
+    }
 }
