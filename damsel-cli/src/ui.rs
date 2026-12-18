@@ -23,6 +23,7 @@ const SHUTDOWN_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs
 #[cfg(test)]
 mod annotation_index_tests;
 mod annotations_list;
+mod call_path;
 mod coverage;
 mod exports;
 mod find_bytes;
@@ -155,6 +156,8 @@ struct StoredImage {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
+    /// The call graph of the image, built in steps by the call-path requests.
+    call_index: Arc<call_path::CallState>,
     /// The sections route's answer, measured by the first request.
     sections: Arc<OnceLock<serde_json::Value>>,
     /// The overview route's answer, built by the first request.
@@ -172,6 +175,7 @@ struct StoredImageHandle {
     image: Arc<ServedImage>,
     labels: Arc<OnceLock<output::RowLabels>>,
     exports: Arc<OnceLock<exports::ExportRows>>,
+    call_index: Arc<call_path::CallState>,
     sections: Arc<OnceLock<serde_json::Value>>,
     overview: Arc<OnceLock<serde_json::Value>>,
     origin: Option<Arc<open_path::Origin>>,
@@ -183,6 +187,7 @@ impl StoredImage {
             image: Arc::clone(&self.image),
             labels: Arc::clone(&self.labels),
             exports: Arc::clone(&self.exports),
+            call_index: Arc::clone(&self.call_index),
             sections: Arc::clone(&self.sections),
             overview: Arc::clone(&self.overview),
             origin: self.origin.clone(),
@@ -549,6 +554,7 @@ impl ImageStore {
             image,
             labels: Arc::new(OnceLock::new()),
             exports: Arc::new(OnceLock::new()),
+            call_index: Arc::new(call_path::CallState::default()),
             sections: Arc::new(OnceLock::new()),
             overview: Arc::new(OnceLock::new()),
             origin,
@@ -565,7 +571,7 @@ impl ImageStore {
     /// Bring the stored images back inside the bounds after a request on
     /// `image_id` that may have built the lookup tables of its image. The
     /// bounds count the bytes of the images only; the tables built on a
-    /// request (the exports and sections caches, the labels) are not
+    /// request (the exports, sections and call-graph caches, the labels) are not
     /// counted. The least recently used images go first; `image_id` stays,
     /// as the newest image of an upload does.
     fn settle(&self, image_id: &str) {
@@ -802,6 +808,10 @@ async fn run_async(
         .route(
             "/api/images/{image_id}/exports",
             get(exports::image_exports_page),
+        )
+        .route(
+            "/api/images/{image_id}/call-path",
+            get(call_path::image_call_path),
         )
         .route(
             "/api/images/{image_id}/sections",
