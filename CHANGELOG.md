@@ -18,7 +18,11 @@ GitHub prerelease conventions:
   end of the file is `unreadable` in the sections route, not `zero-fill`;
   only `SHT_NOBITS` is zero-fill (`ElfSection::sh_type` is new). A Mach-O
   dylib command whose name offset lies inside the command header is no
-  longer dropped silently: the overview sets `librariesTruncated`.
+  longer dropped silently: the overview sets `librariesTruncated`, and the
+  page says `unknown (list incomplete)` for an empty list that is
+  incomplete, not `none`. `DF_1_PIE` wins over a SONAME in the file type: a
+  PIE with a SONAME is a `PIE executable`, not a `shared object`. The time
+  of the sections route for 60,000 sections is tracked in #607.
 - A command or web UI request that starts while another process builds the
   navigation index waits for that build and answers from the index it
   makes, as `damsel index` does (up to 600 s), instead of failing after

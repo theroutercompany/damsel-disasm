@@ -383,8 +383,8 @@ fn elf_file_type(
         "object file"
     } else if position_independent {
         // `DF_1_PIE` of `DT_FLAGS_1` says it is an executable, a static PIE
-        // included, whatever it names (glibc will not `dlopen` it). Without it (a linker that does not write it) the two
-        // are told apart by what they name: a shared library has a SONAME
+        // included, whatever it names (glibc will not `dlopen` it). Without
+        // it (a linker that does not write it) the two are told apart by what they name: a shared library has a SONAME
         // (libc names an interpreter too); a PIE executable has an
         // interpreter and no SONAME. With neither the file does not say.
         match (pie_flag, interpreter, soname) {
