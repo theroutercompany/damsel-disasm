@@ -42,33 +42,33 @@ Cli {
 
 $ damsel-cli
 DisplayHelpOnMissingArgumentOrSubcommand, exit code 2
-Static Mach-O arm64 disassembler
+Static analysis of Mach-O and ELF64 binaries (arm64, arm64e, x86_64)
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
 Commands:
   doctor          Report host compatibility and optionally enforce capability thresholds
-  info            
-  sections        
-  symbols         
-  imports         
-  relocs          
-  dyld            
-  slices          
+  info            Show the header of a Mach-O file: format, architecture, entry point
+  sections        List the sections of a Mach-O file
+  symbols         List the symbol table of a Mach-O file
+  imports         List the imported symbols of a Mach-O file and their libraries
+  relocs          List the relocations of a Mach-O file
+  dyld            Show the dyld load data of a Mach-O file: libraries, run paths, exports, binds, stubs
+  slices          List the architecture slices of a Mach-O or universal file
   kernelcache     Kernelcache (MH_FILESET) inventory and entry projection
   codesign        Inspect the code signature: entitlements, TeamID, hardened runtime
   headers         Reconstruct interface headers from runtime metadata
   swift           Swift semantic surface: symbols, protocols, types, conformances, fields
-  objc            
-  disasm          
-  ui              
-  analyze         Analyze a binary into a persistent project database (RE Power Wave 4)
+  objc            List the Objective-C classes, protocols, categories and methods of a Mach-O file
+  disasm          Disassemble part of a Mach-O file, or a function of an analyzed project
+  ui              Open the web interface (upload a binary in the page, or pass --project)
+  analyze         Analyze a binary into a persistent project database
   project         Inspect or export an analysis project database
   index           Bring a project's navigation index up to date
   functions       List functions discovered in an analyzed project
-  recon           First-touch triage: stripped-ness, entropy, packers, anti-analysis (Wave 7)
-  identify        
-  corpus-export   
+  recon           First-touch triage: stripped-ness, entropy, packers, anti-analysis
+  identify        Name the functions of a project that match a known library corpus
+  corpus-export   Write the functions of a project as a library corpus for `identify`
   trace           Time-travel debugging: deterministic trace with write queries
   frida           Frida bridge: spawn under Frida with ObjC method tracing
   debug           Debug under lldb: breakpoint from bounds, registers as facts
@@ -79,17 +79,17 @@ Commands:
   callgraph       Export the neighbourhood of a function in the call graph (edges, JSON, DOT)
   match           Match functions across two analyzed projects and transfer annotations
   timeline        Version timeline: chain diffs across N analyzed builds
-  diff            Diff two analyzed projects (function-level, Wave 7)
-  serve           Run as an MCP server exposing typed analysis tools (Wave 7)
-  batch           Batch-analyze a list of binaries, writing JSONL results (Wave 7)
-  decompile       Decompile a function to provenance-carrying pseudocode (Wave 6 D5)
-  summary         D0 function summary: calls, imports, strings, problems (Wave 6)
+  diff            Diff two analyzed projects (function-level)
+  serve           Run as an MCP server exposing typed analysis tools
+  batch           Batch-analyze a list of binaries, writing JSONL results
+  decompile       Decompile a function to pseudocode; each line keeps the addresses it came from
+  summary         Summarize a function: calls, imports, strings, problems
   search          Search functions, symbols, imports, sections, and strings
   annotate        Add, list, or undo user annotations (renames, comments, tags); bulk rename, export, import
   import-symbols  Rename functions from a symbol list of another tool (CSV or IDC)
   strings         List strings harvested from an analyzed project
   xrefs           Query stored cross-references by direction
-  cache           
+  cache           Inspect and index a dyld shared cache and the images inside it
   observe         Observe a running process (Linux)
   resolve         Resolve an expression to an address and its function, section and segment
   at              Show what is at an address: segment, section, function and offset, string
@@ -102,6 +102,7 @@ Options:
       --format <FORMAT>  [default: text] [possible values: text, json]
       --pretty           
   -h, --help             Print help
+  -V, --version          Print version
 
 $ damsel-cli no-such-command
 InvalidSubcommand, exit code 2
@@ -114,14 +115,6 @@ For more information, try '--help'.
 $ damsel-cli --no-such-flag
 UnknownArgument, exit code 2
 error: unexpected argument '--no-such-flag' found
-
-Usage: damsel-cli [OPTIONS] <COMMAND>
-
-For more information, try '--help'.
-
-$ damsel-cli --version
-UnknownArgument, exit code 2
-error: unexpected argument '--version' found
 
 Usage: damsel-cli [OPTIONS] <COMMAND>
 
@@ -5308,29 +5301,31 @@ For more information, try '--help'.
 
 $ damsel-cli cache
 DisplayHelpOnMissingArgumentOrSubcommand, exit code 2
+Inspect and index a dyld shared cache and the images inside it
+
 Usage: damsel-cli cache [OPTIONS] <COMMAND>
 
 Commands:
-  index             
+  index             Build the cache's lookup index (a `.didx` file)
   a2s               Address → symbol from the persisted symbol index (instant; requires `cache index --symbols`)
   s2a               Symbol name → cache addresses from the persisted symbol index (instant; requires `cache index --symbols`)
-  info              
-  images            
-  image             
-  exports           
-  lookup-address    
-  resolve-symbol    
-  image-deps        
-  dependents        
-  symbol-providers  
-  symbol-importers  
-  reexports         
-  sections          
-  symbols           
-  imports           
-  dyld              
-  objc              
-  disasm            
+  info              Show the cache header: UUID, architecture, member files, image count
+  images            List the images in the cache
+  image             Show one image of the cache: install name, base address, member file
+  exports           List the exports of one image
+  lookup-address    Name the mapping, image and symbol at a cache address
+  resolve-symbol    Find the addresses of a symbol in the cache's images
+  image-deps        List the libraries one image links against
+  dependents        List the images that link against one image
+  symbol-providers  List the images that export a symbol
+  symbol-importers  List the images that import a symbol
+  reexports         List the symbols one image re-exports
+  sections          List the sections of one image
+  symbols           List the symbols of one image
+  imports           List the imports of one image
+  dyld              Show the dyld load data of one image
+  objc              List the Objective-C metadata of one image
+  disasm            Disassemble part of one image
   help              Print this message or the help of the given subcommand(s)
 
 Options:

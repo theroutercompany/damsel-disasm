@@ -43,6 +43,7 @@ pub(crate) enum CacheDependencyKindArg {
 
 #[derive(Debug, Args)]
 #[group(id = "Cache")]
+#[command(about = "Inspect and index a dyld shared cache and the images inside it")]
 pub(crate) struct CacheArgs {
     #[command(subcommand)]
     pub(crate) command: CacheCommand,
@@ -50,6 +51,7 @@ pub(crate) struct CacheArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum CacheCommand {
+    /// Build the cache's lookup index (a `.didx` file).
     Index {
         cache: PathBuf,
         /// Also index every image's symbols (address→name and name→address
@@ -72,9 +74,11 @@ pub(crate) enum CacheCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Show the cache header: UUID, architecture, member files, image count.
     Info {
         cache: PathBuf,
     },
+    /// List the images in the cache.
     Images {
         cache: PathBuf,
         #[arg(long)]
@@ -84,10 +88,12 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum, default_value_t = CacheImageSortArg::Name)]
         sort: CacheImageSortArg,
     },
+    /// Show one image of the cache: install name, base address, member file.
     Image {
         cache: PathBuf,
         image: String,
     },
+    /// List the exports of one image.
     Exports {
         cache: PathBuf,
         image: String,
@@ -100,11 +106,13 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum, default_value_t = CacheExportSortArg::Address)]
         sort: CacheExportSortArg,
     },
+    /// Name the mapping, image and symbol at a cache address.
     LookupAddress {
         cache: PathBuf,
         #[arg(value_parser = parse_address)]
         vmaddr: u64,
     },
+    /// Find the addresses of a symbol in the cache's images.
     ResolveSymbol {
         cache: PathBuf,
         symbol: String,
@@ -113,6 +121,7 @@ pub(crate) enum CacheCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List the libraries one image links against.
     ImageDeps {
         cache: PathBuf,
         image: String,
@@ -121,12 +130,14 @@ pub(crate) enum CacheCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List the images that link against one image.
     Dependents {
         cache: PathBuf,
         image: String,
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List the images that export a symbol.
     SymbolProviders {
         cache: PathBuf,
         symbol: String,
@@ -135,6 +146,7 @@ pub(crate) enum CacheCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List the images that import a symbol.
     SymbolImporters {
         cache: PathBuf,
         symbol: String,
@@ -143,6 +155,7 @@ pub(crate) enum CacheCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List the symbols one image re-exports.
     Reexports {
         cache: PathBuf,
         image: String,
@@ -151,6 +164,7 @@ pub(crate) enum CacheCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List the sections of one image.
     Sections {
         cache: PathBuf,
         image: String,
@@ -163,6 +177,7 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum)]
         sort: Option<SectionSortArg>,
     },
+    /// List the symbols of one image.
     Symbols {
         cache: PathBuf,
         image: String,
@@ -177,6 +192,7 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum)]
         sort: Option<SymbolSortArg>,
     },
+    /// List the imports of one image.
     Imports {
         cache: PathBuf,
         image: String,
@@ -193,6 +209,7 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum)]
         sort: Option<ImportSortArg>,
     },
+    /// Show the dyld load data of one image.
     Dyld {
         cache: PathBuf,
         image: String,
@@ -229,6 +246,7 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum)]
         sort: Option<DyldSortArg>,
     },
+    /// List the Objective-C metadata of one image.
     Objc {
         cache: PathBuf,
         image: String,
@@ -243,6 +261,7 @@ pub(crate) enum CacheCommand {
         #[arg(long, value_enum)]
         category_source: Option<ObjcCategorySourceArg>,
     },
+    /// Disassemble part of one image.
     #[command(group(
         ArgGroup::new("target")
             .args(["symbol", "swift_symbol", "addr", "section", "objc_selector"])

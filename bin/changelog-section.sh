@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the body of the `## [VERSION]` section of a changelog: the lines
-# after that heading up to the next `## [` heading or a link reference
+# after that heading up to the next `## ` heading or a link reference
 # definition. Fails when the section is missing or has no non-blank line.
 set -euo pipefail
 
@@ -11,7 +11,7 @@ fi
 
 body="$(awk -v head="## [$2]" '
   index($0, head) == 1 && (length($0) == length(head) || substr($0, length(head) + 1, 1) == " ") { on = 1; next }
-  on && /^## \[/ { exit }
+  on && /^## / { exit }
   on && /^\[[^]]+\]: / { exit }
   on { print }
 ' "$1")"

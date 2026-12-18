@@ -8,6 +8,10 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// Tells apart scratch directories made in the same clock tick: the
+/// clock of some hosts counts only microseconds, and tests run in parallel.
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A fresh directory under the system temp directory, removed when the
 /// value drops.
 struct Scratch(PathBuf);
@@ -23,8 +27,9 @@ fn analyzed(fixture: &str) -> (Scratch, PathBuf) {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
+    let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "damsel-cli-elf-plt-{fixture}-{}-{nanos}",
+        "damsel-cli-elf-plt-{fixture}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");

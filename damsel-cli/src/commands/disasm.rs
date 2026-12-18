@@ -46,6 +46,7 @@ impl ObjcMethodKindArg {
         .required(true)
 ))]
 #[command(
+    about = "Disassemble part of a Mach-O file, or a function of an analyzed project",
     after_help = "On a binary file the target is --symbol, --swift-symbol, --addr, --section or --objc-selector.\n\nOn a project (a project directory, or a binary that has been analyzed, with --function or --at) the target is --function <place> or --at <place>, where <place> is anything `damsel resolve` takes. The bytes are those of the analyzed binary as it is on disk now, decoded at the function's recorded start and length. A renamed function shows its new name as the label and as the target of calls and branches, and a comment on an address is printed before its instruction; --no-annotations gives the plain listing. ELF projects are decoded with the decoder of the file's machine. `--at` without `--count` lists to the end of the function that holds the place (its recorded bound); where no function holds it, 256 instructions; the listing then ends with a line saying why it stopped, and JSON has `stopped` (`function_end` or `default_count`). With `--count N`, N is 1 to 1000000. An address that is not in an executable section is a `decode_error`. On x86_64 the encoding column shows the bytes of each instruction.\n\nExamples:\n  damsel disasm app --symbol _main --count 20\n  damsel disasm app.damsel --function main_entry\n  damsel disasm app.damsel --at main_entry+0x10 --count 8"
 )]
 pub(crate) struct DisasmArgs {

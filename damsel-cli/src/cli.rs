@@ -49,7 +49,11 @@ use crate::output;
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
-#[command(name = "damsel", about = "Static Mach-O arm64 disassembler")]
+#[command(
+    name = "damsel",
+    version,
+    about = "Static analysis of Mach-O and ELF64 binaries (arm64, arm64e, x86_64)"
+)]
 struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormatArg::Text)]
     format: OutputFormatArg,

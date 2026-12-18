@@ -1011,6 +1011,18 @@ pub(crate) fn map_cache_error(error: damsel_macho::MachoError) -> CliRunError {
 
 pub(crate) fn map_macho_error(error: damsel_macho::MachoError) -> CliRunError {
     match error {
+        // The commands that read a file directly are Mach-O only; an ELF
+        // file is read through `analyze` and the project commands.
+        damsel_macho::MachoError::UnsupportedInputKind(kind) if kind == "Elf64" => {
+            CliRunError::command(
+                "unsupported_input",
+                format!(
+                    "unsupported input kind: {kind}; this command reads Mach-O files. \
+                     For an ELF file run `damsel analyze <file>`, then the project \
+                     commands (functions, decompile, disasm --function, strings, xrefs)"
+                ),
+            )
+        }
         damsel_macho::MachoError::UnsupportedInputKind(kind) => CliRunError::command(
             "unsupported_input",
             format!("unsupported input kind: {kind}"),
