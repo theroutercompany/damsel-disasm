@@ -11,7 +11,7 @@ fn line(function: &IrFunction) -> String {
         .lines
         .iter()
         .map(|line| line.text.trim().to_string())
-        .filter(|text| !text.starts_with("fn ") && text != "}" && text != "return;")
+        .filter(|text| !text.starts_with("fn ") && text != "}" && text != "return;" && !text.starts_with("return "))
         .collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
     lines[0].clone()

@@ -31,6 +31,28 @@ GitHub prerelease conventions:
   only its root.
 
 ### Fixed
+
+- The decompiler no longer prints `return;` at every `ret` (DEC-F14). A `ret`
+  prints `return <value>;` when the block sets the return register (`x0`/`w0`,
+  `rax`/`eax`) since its start or the previous call, `return x0;` / `return rax;`
+  after a call (with a marker when the callee has no prototype), and `return;`
+  when the block sets nothing (with a marker when the function returns a value
+  elsewhere). A `ret` that a branch or call can enter (or any `ret` when an
+  indirect branch hides the entries) never prints a constant or a call-result
+  claim: it prints `return x0; /* x0 may differ by path */` (`rax` on x86_64)
+  when the function writes the register anywhere. A write before an unknown
+  instruction or a mid-block entry now carries that marker instead of a bare
+  `return;`, an unhandled instruction that writes all of `rax` names `rax` and
+  not `eax`, and a call to a function with a 32-bit prototype returns `w0` /
+  `eax`. The check for an entry uses the segment starts of the simplifier, so a
+  join at an instruction that is folded into a later one (`mov`+`movk`,
+  `adrp`+`ldr`) or between a call and the `ret` is marked too, and a block that
+  writes the register itself reads `may differ by path`, not `not set in this
+  block`. A write in a block that ends in an indirect jump counts as a write
+  elsewhere. A call whose
+  prototype is not void (or unknown) counts as a write too, so a `ret` after an
+  unhandled instruction or a join that follows a call is marked, not a bare
+  `return;`.
 - A navigation index that opens but has a damaged page or a missing table
   is built again when a read finds it, and the same call reads once more
   from the new index (listings, `explain`, `inspect`, the comments of

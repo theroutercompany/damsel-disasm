@@ -373,6 +373,11 @@ struct CallSegment<'a> {
     entries: Option<&'a std::collections::BTreeSet<u64>>,
     /// Whether the function is arm64 (System V x86_64 otherwise).
     arm64: bool,
+    /// The positions in `statements` where a segment starts, from
+    /// `Simplified::segment_starts` (an entry whose own statement was folded
+    /// into a later one maps to that statement, or to the end). `None`: the
+    /// walk goes by the statement sites alone.
+    starts: Option<&'a std::collections::BTreeSet<usize>>,
 }
 
 /// The argument registers written between the start of the call's
@@ -385,6 +390,33 @@ fn defined_arguments(
     segment: &CallSegment,
     registers: &[&str],
 ) -> std::collections::BTreeMap<usize, Option<u64>> {
+    segment_writes(segment, registers)
+        .1
+        .into_iter()
+        .map(|(position, write)| (position, write.constant))
+        .collect()
+}
+
+/// The last write of the segment to one of the registers.
+struct SegmentWrite {
+    /// The constant the write left, masked by the view width.
+    constant: Option<u64>,
+    /// The name the register is shown under: the written view when the
+    /// write is of the whole register (`w0`, `eax`), else the full name.
+    name: String,
+    /// The statement site and the bit width of the view the write came from:
+    /// of two writes of one site (`rax = ..; eax = ..` for one unhandled
+    /// instruction) the wider names the value.
+    site: u64,
+    bits: u32,
+}
+
+/// Where the segment of `segment.index` starts (the index of its first
+/// statement) and the last write to each register of `registers`.
+fn segment_writes(
+    segment: &CallSegment,
+    registers: &[&str],
+) -> (usize, std::collections::BTreeMap<usize, SegmentWrite>) {
     use crate::registers::{Register, classify};
     let site_of = |statement: &IrStatement| match statement {
         IrStatement::Assign { site, .. }
@@ -400,6 +432,10 @@ fn defined_arguments(
     };
     let mut start = segment.index;
     while start > 0 {
+        // A path can enter here without passing the statements above.
+        if segment.starts.is_some_and(|starts| starts.contains(&start)) {
+            break;
+        }
         let previous = &segment.statements[start - 1];
         if matches!(
             previous,
@@ -407,9 +443,17 @@ fn defined_arguments(
         ) {
             break;
         }
-        let (before, here) = (site_of(previous), site_of(&segment.statements[start]));
+        // The terminator of the block is not a statement: when the segment
+        // ends there, the block's own end is no entry the segment crosses.
+        let before = site_of(previous);
+        let here = segment.statements.get(start).map(site_of);
         // A statement with no site cannot be told from its neighbours.
-        if before == 0 || here == 0 || (before != here && is_entry(here)) {
+        if before == 0 {
+            break;
+        }
+        if let Some(here) = here
+            && (here == 0 || (before != here && is_entry(here)))
+        {
             break;
         }
         start -= 1;
@@ -439,9 +483,29 @@ fn defined_arguments(
             Some(IrExpr::Value(IrValue::Const(value))) if whole => Some(*value & view.mask()),
             _ => None,
         };
-        defined.insert(position, constant);
+        let name = if whole {
+            destination.clone()
+        } else {
+            view.canonical.clone()
+        };
+        let site = site_of(statement);
+        if let Some(previous) = defined.get(&position) {
+            let previous: &SegmentWrite = previous;
+            if site != 0 && previous.site == site && previous.bits > view.bits {
+                continue;
+            }
+        }
+        defined.insert(
+            position,
+            SegmentWrite {
+                constant,
+                name,
+                site,
+                bits: view.bits,
+            },
+        );
     }
-    defined
+    (start, defined)
 }
 
 /// The text between the parentheses of a direct call: the arguments the
@@ -526,6 +590,148 @@ fn call_arguments(statement: &IrStatement, segment: &CallSegment) -> String {
         (_, None) => arguments.join(", "),
         (true, Some(marker)) => format!("/* {marker} */"),
         (false, Some(marker)) => format!("{} /* {marker} */", arguments.join(", ")),
+    }
+}
+
+/// What a `ret` returns (DEC-F14).
+enum ReturnedValue {
+    /// The return register was written in the block since the previous call
+    /// or block entry: the value, or the name it is shown under.
+    Defined(String),
+    /// A call came last: the register holds its result. The flag says
+    /// whether the callee is known to return a value (a prototype) or the
+    /// result is only assumed.
+    CallResult { known: bool, bits: Option<u8> },
+    /// The `ret` is a possible entry of the function (a branch target, or any
+    /// instruction when an indirect branch makes the entries unknown): the
+    /// writes above it do not hold on every path.
+    Merged,
+    /// A call whose prototype returns nothing came last.
+    Void,
+    /// The block does not set the register.
+    Unset,
+}
+
+/// What the `ret` of the block at `position` returns, read from the
+/// block's statements as shown (the same segment rule as call arguments).
+fn returned_value(
+    statements: &[IrStatement],
+    entries: Option<&std::collections::BTreeSet<u64>>,
+    arm64: bool,
+    ret_is_entry: bool,
+    starts: &std::collections::BTreeSet<usize>,
+) -> ReturnedValue {
+    if ret_is_entry && !statements.is_empty() {
+        return ReturnedValue::Merged;
+    }
+    let register = if arm64 { "x0" } else { "rax" };
+    let segment = CallSegment {
+        statements,
+        index: statements.len(),
+        entries,
+        arm64,
+        starts: Some(starts),
+    };
+    let (start, writes) = segment_writes(&segment, &[register]);
+    if let Some(write) = writes.get(&0) {
+        return ReturnedValue::Defined(match write.constant {
+            Some(value) => format!("{value:#x}"),
+            None => write.name.clone(),
+        });
+    }
+    // The segment starts at an entry and writes nothing: what the register
+    // holds comes from the paths that reach the entry, not from the
+    // statements above it (a call result, or an earlier write).
+    if start > 0 && starts.contains(&start) {
+        return ReturnedValue::Merged;
+    }
+    match start.checked_sub(1).map(|previous| &statements[previous]) {
+        Some(IrStatement::Call { target, .. }) => match call_returns(target) {
+            Some(crate::prototypes::Returns::Void) => ReturnedValue::Void,
+            Some(crate::prototypes::Returns::Bits(bits)) => ReturnedValue::CallResult {
+                known: true,
+                bits: Some(bits),
+            },
+            None => ReturnedValue::CallResult {
+                known: false,
+                bits: None,
+            },
+        },
+        // The block writes the register but not in this segment (an unknown
+        // instruction or an entry sits between): the value is not the
+        // register's start value either.
+        _ if writes_return_register(statements, arm64) => ReturnedValue::Merged,
+        _ => ReturnedValue::Unset,
+    }
+}
+
+/// What the prototype table says a call returns; `None` when it is not known.
+fn call_returns(target: &IrCallTarget) -> Option<crate::prototypes::Returns> {
+    match target {
+        IrCallTarget::Named {
+            name,
+            origin: CallOrigin::MachOImport | CallOrigin::ElfImport,
+            ..
+        } => crate::prototypes::prototype(name).map(|prototype| prototype.returns),
+        _ => None,
+    }
+}
+
+/// Whether any statement writes the return register (any view of it), or is
+/// a call that may return a value.
+fn writes_return_register(statements: &[IrStatement], arm64: bool) -> bool {
+    use crate::registers::{Register, classify};
+    let register = if arm64 { "x0" } else { "rax" };
+    statements.iter().any(|statement| match statement {
+        // A call whose prototype is not void (or not known) may leave a
+        // value in the register, even when an unknown instruction or a
+        // join keeps the `ret` from reading it as the call result.
+        IrStatement::Call { target, .. } => {
+            !matches!(call_returns(target), Some(crate::prototypes::Returns::Void))
+        }
+        IrStatement::Assign { destination, .. } | IrStatement::Load { destination, .. } => {
+            matches!(classify(destination), Register::View(view) if view.canonical == register)
+        }
+        _ => false,
+    })
+}
+
+/// The line of a `ret`. `others_return_value` says that the function sets the
+/// return register in another block or another `ret` returns a value; a `ret`
+/// that sets nothing then says so, since void is not known.
+fn render_return(
+    value: ReturnedValue,
+    arm64: bool,
+    others_return_value: bool,
+) -> (String, Vec<String>) {
+    let register = if arm64 { "x0" } else { "rax" };
+    match value {
+        ReturnedValue::Defined(text) => (format!("return {text};"), Vec::new()),
+        ReturnedValue::CallResult {
+            known: true,
+            bits: Some(32),
+        } => (
+            format!("return {};", if arm64 { "w0" } else { "eax" }),
+            Vec::new(),
+        ),
+        ReturnedValue::CallResult { known: true, .. } => {
+            (format!("return {register};"), Vec::new())
+        }
+        ReturnedValue::Merged if others_return_value => (
+            format!("return {register}; /* {register} may differ by path */"),
+            vec![format!("{register} may differ by path")],
+        ),
+        ReturnedValue::CallResult { known: false, .. } => (
+            format!("return {register}; /* callee result, if it returns one */"),
+            vec!["callee has no prototype".to_string()],
+        ),
+        ReturnedValue::Unset if others_return_value => (
+            format!("return; /* {register} not set in this block */"),
+            vec![format!("{register} not set in this block")],
+        ),
+        ReturnedValue::Void | ReturnedValue::Merged | ReturnedValue::Unset => {
+            ("return;".to_string(), Vec::new())
+        }
     }
 }
 
@@ -921,6 +1127,35 @@ fn render_pseudocode_impl(
         });
     }
 
+    // A `ret` that sets nothing is `return;` unless the function returns a
+    // value elsewhere: another `ret` does, or a block sets the register.
+    let others_return_value = simplified.function.blocks.iter().any(|block| {
+        // Any write to the register counts, wherever it sits in the block:
+        // a path can reach a `ret` with it set, and an argument written for
+        // a call looks the same. A block that ends with a call result hands
+        // that on as well.
+        (writes_return_register(&block.statements, arm64)
+            || matches!(
+                returned_value(
+                    &block.statements,
+                    entries.as_ref(),
+                    arm64,
+                    false,
+                    &Default::default()
+                ),
+                ReturnedValue::Defined(_) | ReturnedValue::CallResult { .. }
+            ))
+            // A block that ends in an indirect jump counts too: its write may
+            // be an argument of a tail call or a value another path returns.
+            && !matches!(block.terminator, IrTerminator::Trap)
+    });
+
+    let mut starts_of: Vec<std::collections::BTreeSet<usize>> =
+        vec![Default::default(); simplified.function.blocks.len()];
+    for &(block, _, position) in &simplified.segment_starts {
+        starts_of[block].insert(position);
+    }
+
     let mut rendered_blocks: std::collections::BTreeSet<usize> = Default::default();
     // Diamond arms render inside their cond block; skip standalone.
     for diamond in diamonds {
@@ -960,6 +1195,7 @@ fn render_pseudocode_impl(
                         index,
                         entries: entries.as_ref(),
                         arm64,
+                        starts: None,
                     },
                 );
                 lines.push(PseudocodeLine {
@@ -1041,6 +1277,7 @@ fn render_pseudocode_impl(
                                 index,
                                 entries: entries.as_ref(),
                                 arm64,
+                                starts: None,
                             },
                         );
                         lines.push(PseudocodeLine {
@@ -1111,6 +1348,7 @@ fn render_pseudocode_impl(
                     index,
                     entries: entries.as_ref(),
                     arm64,
+                    starts: None,
                 },
             );
             lines.push(PseudocodeLine {
@@ -1127,7 +1365,26 @@ fn render_pseudocode_impl(
                 warnings,
             });
         }
-        let (text, warnings) = render_terminator(&block.terminator, function, block.id);
+        let (text, warnings) = if matches!(block.terminator, IrTerminator::Return) {
+            // A `ret` that a branch can jump to is reached with other
+            // values than the block's own writes; with the entries unknown,
+            // or no site recorded, it may be.
+            let ret_is_entry = block.terminator_site.is_none_or(|site| {
+                entries
+                    .as_ref()
+                    .is_none_or(|entries| entries.contains(&site))
+            });
+            let value = returned_value(
+                &simplified.function.blocks[position].statements,
+                entries.as_ref(),
+                arm64,
+                ret_is_entry,
+                &starts_of[position],
+            );
+            render_return(value, arm64, others_return_value)
+        } else {
+            render_terminator(&block.terminator, function, block.id)
+        };
         if !text.is_empty() {
             lines.push(PseudocodeLine {
                 id: String::new(),
