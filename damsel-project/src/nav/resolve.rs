@@ -724,10 +724,32 @@ impl<'a> Resolver<'a> {
     /// that cannot be had or read is the error, never a reason to read the
     /// facts: for that, [`Resolver::open_on_facts`] is the explicit way.
     pub fn open(store: &'a SqliteStore) -> Result<Self, StoreError> {
-        let nav = super::open_for_reader(store)?;
-        // An index that opens but cannot be read is damaged.
-        nav.function_count(None)?;
+        let mut nav = super::open_for_reader(store)?;
+        // An index that opens but cannot be read is damaged: it is built
+        // again once, and the read is made on that one.
+        if let Err(error) = nav.function_count(None) {
+            match nav.report(error) {
+                StoreError::IndexDamaged(_) => {
+                    drop(nav);
+                    nav = super::open_for_reader(store)?;
+                    nav.function_count(None)
+                        .map_err(|error| nav.report(error))?;
+                }
+                other => return Err(other),
+            }
+        }
         Self::over(store, Some(nav))
+    }
+
+    /// `result`, which a read of this resolver made: damage of the index
+    /// in it is [`StoreError::IndexDamaged`], and the index is invalidated
+    /// so that the next open builds it again. A resolver that is open
+    /// cannot take its index back and retry in place.
+    fn reported<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        match (&self.functions, result) {
+            (Functions::Index(nav), Err(error)) => Err(nav.report(error)),
+            (_, result) => result,
+        }
     }
 
     /// Open the resolver on the navigation index only: the reason when
@@ -792,8 +814,29 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Run `read` on the navigation index of this resolver; `None` when it
+    /// reads the facts. Damage of the index found by `read` invalidates the
+    /// index, and `read` runs once more on the index built again
+    /// ([`super::read_for_reader`]); damage the second time is
+    /// [`StoreError::IndexDamaged`]. `read` may run up to three times (once
+    /// on this resolver's index, then within [`super::read_for_reader`]),
+    /// so it must have no effects that cannot be repeated.
+    pub fn read_index<T>(
+        &self,
+        mut read: impl FnMut(&Nav) -> Result<T, StoreError>,
+    ) -> Option<Result<T, StoreError>> {
+        let Functions::Index(nav) = &self.functions else {
+            return None;
+        };
+        Some(match read(nav).map_err(|error| nav.report(error)) {
+            Err(StoreError::IndexDamaged(_)) => super::read_for_reader(self.store, read),
+            other => other,
+        })
+    }
+
     /// The navigation index this resolver reads; `None` when it reads the
-    /// facts.
+    /// facts. A reader of it that cannot retry reports an error through
+    /// [`Nav::report`]; one that can uses [`Resolver::read_index`].
     pub fn index(&self) -> Option<&Nav> {
         match &self.functions {
             Functions::Index(nav) => Some(nav),
@@ -897,6 +940,10 @@ impl<'a> Resolver<'a> {
 
     /// The functions whose current name is `name`.
     fn functions_named(&self, name: &str) -> Result<Vec<Candidate>, StoreError> {
+        self.reported(self.functions_named_unreported(name))
+    }
+
+    fn functions_named_unreported(&self, name: &str) -> Result<Vec<Candidate>, StoreError> {
         match &self.functions {
             Functions::Facts(functions) => Ok(functions
                 .iter()
@@ -938,6 +985,10 @@ impl<'a> Resolver<'a> {
 
     /// The renamed functions whose symbol name is `name`.
     fn renamed_from(&self, name: &str) -> Result<Vec<Candidate>, StoreError> {
+        self.reported(self.renamed_from_unreported(name))
+    }
+
+    fn renamed_from_unreported(&self, name: &str) -> Result<Vec<Candidate>, StoreError> {
         match &self.functions {
             Functions::Facts(functions) => Ok(functions
                 .iter()
@@ -1031,6 +1082,10 @@ impl<'a> Resolver<'a> {
     /// The function that starts last at or before `address`; of the
     /// lowest source when several sources have one there.
     fn start_at_or_before(&self, address: u64) -> Result<Option<Start>, StoreError> {
+        self.reported(self.start_at_or_before_unreported(address))
+    }
+
+    fn start_at_or_before_unreported(&self, address: u64) -> Result<Option<Start>, StoreError> {
         match &self.functions {
             Functions::Index(nav) => {
                 Ok(nav.function_at_or_before(address)?.map(|function| Start {
@@ -1373,6 +1428,10 @@ impl<'a> Resolver<'a> {
 
     /// The recorded string that holds `address`.
     pub fn string_at(&self, address: u64) -> Result<Option<StringAt>, StoreError> {
+        self.reported(self.string_at_unreported(address))
+    }
+
+    fn string_at_unreported(&self, address: u64) -> Result<Option<StringAt>, StoreError> {
         let string = match &self.functions {
             Functions::Index(nav) => nav.string_at_or_before(address)?,
             Functions::Facts(_) => {

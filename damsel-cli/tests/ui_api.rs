@@ -890,8 +890,7 @@ fn second_host_header_is_refused() {
 
 /// Standard base64 with padding, as the hex route sends it.
 fn base64_decode(text: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     assert_eq!(text.len() % 4, 0, "padded base64: {text}");
     let mut out = Vec::new();
     for group in text.as_bytes().chunks(4) {
@@ -1107,17 +1106,18 @@ fn annotation_round_trip_and_undo() {
         })
     };
 
-    assert_eq!(
-        list(),
-        serde_json::json!({ "count": 0, "annotations": [] })
-    );
+    assert_eq!(list(), serde_json::json!({ "count": 0, "annotations": [] }));
 
     // A rename by current name, then a comment and a tag by address.
     let (status, added) = add("_main", "rename", "entry");
     assert_eq!(status, reqwest::StatusCode::OK, "{added}");
     assert_eq!(added["annotation"], entry("rename", "entry"));
     assert!(added["eventSeq"].is_i64());
-    assert!(add("0x1000004b8", "comment", "parses the arguments | first").0.is_success());
+    assert!(
+        add("0x1000004b8", "comment", "parses the arguments | first")
+            .0
+            .is_success()
+    );
     assert!(add("entry", "tag", "reviewed").0.is_success());
     let listed = list();
     assert_eq!(listed["count"], 3);
@@ -1146,7 +1146,12 @@ fn annotation_round_trip_and_undo() {
     assert!(add("entry", "rename", "start").0.is_success());
     let listed = list();
     assert_eq!(listed["count"], 3);
-    assert!(listed["annotations"].as_array().unwrap().contains(&entry("rename", "start")));
+    assert!(
+        listed["annotations"]
+            .as_array()
+            .unwrap()
+            .contains(&entry("rename", "start"))
+    );
 
     // Remove one annotation; removing it again finds nothing.
     let remove = |kind: &str, value: &str| {
@@ -1939,31 +1944,78 @@ fn ui_project_routes_answer_index_busy_while_the_index_is_held() {
     }
 }
 
-/// An index that is fresh but damaged (a table is gone) is an error that
-/// says the index is damaged and how to rebuild it.
-#[test]
-fn ui_project_damaged_index_names_the_rebuild() {
+/// Damage the index so that its key still matches: drop `nav_function`, or
+/// overwrite the root page of that table.
+fn damage_index(index: &Path, drop_table: bool) {
+    let conn = rusqlite::Connection::open(index).expect("open index");
+    if drop_table {
+        conn.execute_batch("DROP TABLE IF EXISTS nav_function")
+            .expect("drop table");
+        return;
+    }
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .expect("page size") as u64;
+    let root: u64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'nav_function'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("root page") as u64;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("checkpoint");
+    drop(conn);
+    let mut bytes = std::fs::read(index).expect("read index");
+    let start = ((root - 1) * page_size) as usize;
+    bytes[start..start + page_size as usize].fill(0xff);
+    std::fs::write(index, bytes).expect("write index");
+}
+
+/// An index that is fresh by its key but damaged (a table is gone, or a
+/// page of it is overwritten): the route that hits it rebuilds the index
+/// and answers from it in the same request, as it did before the damage.
+fn ui_project_damaged_index_is_rebuilt(tag: &str, drop_table: bool) {
     let server = UiServer::spawn();
     let project = XrefProject::new(
-        "damaged",
+        tag,
         "arm64-symbolized",
         &std::fs::read(fixture("arm64-symbolized")).expect("read fixture"),
     );
-    let conn = rusqlite::Connection::open(project.index_file()).expect("open index");
-    conn.execute_batch("DROP TABLE nav_function").expect("drop table");
-    drop(conn);
-    let response = server
-        .client()
-        .get(project.url(&server, "search?q=main"))
-        .send()
-        .expect("project request");
-    assert_eq!(response.status().as_u16(), 500);
-    let body = parse_json(response);
-    let message = body["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("damaged") && message.contains("damsel index --force"),
-        "{body}"
-    );
+    let routes = ["search?q=main", "functions", "strings", "coverage"];
+    let expected: Vec<Value> = routes
+        .iter()
+        .map(|route| project.get(&server, route))
+        .collect();
+    for (route, want) in routes.iter().zip(&expected) {
+        damage_index(&project.index_file(), drop_table);
+        assert_eq!(&project.get(&server, route), want, "{route}");
+        let meta = damsel_project::AnalysisProjectMeta {
+            project_id: damsel_project::ProjectId::new("ui"),
+            name: String::new(),
+            analyzer_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        let store = damsel_project::open_store(
+            &project.dir.join("project.db"),
+            damsel_project::Create::Existing,
+            &meta,
+        )
+        .expect("open store");
+        assert!(
+            matches!(damsel_project::nav::open_fresh(&store), Ok(Ok(_))),
+            "{route}: the index is fresh again"
+        );
+    }
+}
+
+#[test]
+fn ui_project_dropped_index_table_is_rebuilt() {
+    ui_project_damaged_index_is_rebuilt("dropped", true);
+}
+
+#[test]
+fn ui_project_corrupt_index_page_is_rebuilt() {
+    ui_project_damaged_index_is_rebuilt("corrupt", false);
 }
 
 /// `analyze --refresh` replaces a project the server has answered from,

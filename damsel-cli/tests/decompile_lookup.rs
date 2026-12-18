@@ -359,10 +359,10 @@ fn elf_output_does_not_depend_on_the_index() {
     );
 }
 
-/// An index that is fresh by its key and lost a table is an error that
-/// names the cause for the command that needs the table: it is not read
-/// around, as it was when the command answered from the facts.
-fn damaged_index_is_an_error(table: &str, read_by_decompile: bool) {
+/// An index that is fresh by its key and lost a table, or a page of one,
+/// is rebuilt by the command that reads it, which answers as it does with
+/// a missing index; a table the command does not read changes nothing.
+fn damaged_index_is_rebuilt(table: &str, drop_table: bool) {
     let project = analyzed("elf-x86_64-sample");
     project.rename("checked_div", "mydiv");
     let selectors = [
@@ -393,37 +393,48 @@ fn damaged_index_is_an_error(table: &str, read_by_decompile: bool) {
     assert_eq!(project.nav_state(), Ok(()));
     let index = project.project.join("nav.db");
     let conn = rusqlite::Connection::open(&index).unwrap();
-    conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
-    drop(conn);
+    if drop_table {
+        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+    } else {
+        let page_size: u64 = conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap() as u64;
+        let root: u64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                [table],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(conn);
+        let mut bytes = std::fs::read(&index).unwrap();
+        let start = ((root - 1) * page_size) as usize;
+        bytes[start..start + page_size as usize].fill(0xff);
+        std::fs::write(&index, bytes).unwrap();
+    }
     assert_eq!(project.nav_state(), Ok(()), "the damaged index is fresh");
 
-    let damaged = decompile_all(&project.target, &selectors);
-    let mut failed = 0;
-    for ((label, damaged), (_, missing)) in damaged.iter().zip(&missing) {
-        if damaged == missing {
-            continue;
-        }
-        failed += 1;
-        assert_eq!(damaged.code, Some(1), "{label}: {damaged:?}");
-        assert!(
-            damaged.stderr.contains("store_error")
-                && damaged.stderr.contains(table)
-                && damaged.stderr.contains("damsel index --force"),
-            "{label}: {damaged:?}"
-        );
+    let repaired = decompile_all(&project.target, &selectors);
+    for ((label, repaired), (_, missing)) in repaired.iter().zip(&missing) {
+        assert_eq!(repaired, missing, "{label}");
     }
-    // A table the command does not read is no reason for it to fail.
-    assert_eq!(failed > 0, read_by_decompile, "{table}");
+    assert_eq!(project.nav_state(), Ok(()), "the index is fresh again");
 }
 
 #[test]
-fn an_index_without_its_function_table_is_an_error() {
-    damaged_index_is_an_error("nav_function", true);
+fn an_index_without_its_function_table_is_rebuilt() {
+    damaged_index_is_rebuilt("nav_function", true);
+}
+
+#[test]
+fn an_index_with_a_corrupt_function_page_is_rebuilt() {
+    damaged_index_is_rebuilt("nav_function", false);
 }
 
 #[test]
 fn an_unread_damaged_table_does_not_fail_the_command() {
-    damaged_index_is_an_error("nav_annotation", false);
+    damaged_index_is_rebuilt("nav_annotation", true);
 }
 
 /// The bytes the process `args` and its children read, as the kernel

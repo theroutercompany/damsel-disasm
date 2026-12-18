@@ -211,13 +211,38 @@ pub fn summarize_from_index(
     source_id: i64,
     selector: &str,
 ) -> Result<Option<Result<FunctionSummaryReport, SummaryError>>, SummaryError> {
-    use damsel_project::nav::{self, FunctionCursor};
+    use damsel_project::nav;
 
     let sources = store.sources()?;
     if sources.len() != 1 || sources[0].source_id != source_id {
         return Ok(None);
     }
     let nav = nav::open_for_reader(store)?;
+    // An index that is damaged is built again, and the summary is read
+    // once more from that one.
+    let report = |error: SummaryError, nav: &nav::Nav| match error {
+        SummaryError::Store(error) => SummaryError::Store(nav.report(error)),
+        other => other,
+    };
+    match summarize_on(store, &nav, source_id, selector).map_err(|error| report(error, &nav)) {
+        Err(SummaryError::Store(StoreError::IndexDamaged(_))) => {
+            drop(nav);
+            let nav = nav::open_for_reader(store)?;
+            summarize_on(store, &nav, source_id, selector).map_err(|error| report(error, &nav))
+        }
+        other => other,
+    }
+}
+
+/// [`summarize_from_index`] on an open index of a project with the single
+/// source `source_id`.
+fn summarize_on(
+    store: &damsel_project::StoreHandle,
+    nav: &damsel_project::nav::Nav,
+    source_id: i64,
+    selector: &str,
+) -> Result<Option<Result<FunctionSummaryReport, SummaryError>>, SummaryError> {
+    use damsel_project::nav::FunctionCursor;
 
     let not_found = |what: String| Ok(Some(Err(SummaryError::FunctionNotFound(what))));
     let own = if let Some(hex) = selector.strip_prefix("0x") {

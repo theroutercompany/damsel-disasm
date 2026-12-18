@@ -1328,3 +1328,328 @@ fn analyze_over_byte_bound_still_succeeds() {
     assert_eq!(structured(&analyzed)["truncated"], true);
     assert!(structured(&analyzed)["facts"].as_u64().unwrap_or(0) > 0);
 }
+
+/// What `damsel query --format json <project> <args>` prints, parsed.
+fn cli_query(project: &Path, args: &[&str]) -> Value {
+    let output = std::process::Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .args(["query", "--format", "json"])
+        .args(args)
+        .arg("--")
+        .arg(project)
+        .output()
+        .expect("run query");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("query JSON")
+}
+
+#[test]
+fn damsel_query_lists_callees_depth_and_node_bound_with_the_cli_bounds() {
+    let dir = smoke_dir("query-callees");
+    let (_target, project) = analyze_fixture(&dir, "elf-x86_64-sample", "chain");
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+
+    // The schema names the three fields and the bounds of the CLI.
+    let schemas = session.tool_schemas();
+    let (_, schema) = schemas
+        .iter()
+        .find(|(name, _)| name == "damsel_query")
+        .expect("damsel_query");
+    let properties = &schema["properties"];
+    assert_eq!(properties["callees_of"]["type"], "string", "{schema:#}");
+    assert_eq!(properties["depth"]["type"], "integer", "{schema:#}");
+    assert_eq!(properties["depth"]["minimum"], 1, "{schema:#}");
+    assert_eq!(properties["depth"]["maximum"], 32, "{schema:#}");
+    assert_eq!(properties["max_nodes"]["type"], "integer", "{schema:#}");
+    assert_eq!(properties["max_nodes"]["minimum"], 1, "{schema:#}");
+    assert_eq!(properties["max_nodes"]["maximum"], 1_000_000, "{schema:#}");
+    for field in ["callees_of", "depth", "max_nodes"] {
+        assert!(
+            properties[field]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{field} is described: {schema:#}"
+        );
+    }
+
+    // A call with each returns the answer of the CLI.
+    let path = project.display().to_string();
+    let cases: Vec<(Value, Vec<&str>)> = vec![
+        (
+            serde_json::json!({ "project": path, "callees_of": "sample_main" }),
+            vec!["--callees-of", "sample_main"],
+        ),
+        (
+            serde_json::json!({ "project": path, "callees_of": "_start", "depth": 3 }),
+            vec!["--callees-of", "_start", "--depth", "3"],
+        ),
+        (
+            serde_json::json!({ "project": path, "callers_of": "add_bias", "depth": 3 }),
+            vec!["--callers-of", "add_bias", "--depth", "3"],
+        ),
+        (
+            serde_json::json!({
+                "project": path, "callees_of": "_start", "depth": 3, "max_nodes": 2
+            }),
+            vec!["--callees-of", "_start", "--depth", "3", "--max-nodes", "2"],
+        ),
+    ];
+    for (arguments, args) in cases {
+        let response = session.call_tool("damsel_query", arguments.clone());
+        assert!(!tool_failed(&response), "{arguments}: {response:#}");
+        assert_eq!(
+            structured(&response),
+            &cli_query(&project, &args),
+            "{arguments}"
+        );
+    }
+    let cut = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": 3, "max_nodes": 2 }),
+    );
+    assert_eq!(structured(&cut)["truncated"], true, "{cut:#}");
+
+    // The bounds of the CLI are the bounds of the tool.
+    for arguments in [
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": 0 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": 33 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "max_nodes": 0 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "max_nodes": 1_000_001 }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "depth": "2" }),
+        serde_json::json!({ "project": path, "callees_of": "_start", "callers_of": "_start" }),
+        serde_json::json!({ "project": path, "from": "_start", "depth": 2 }),
+    ] {
+        let response = session.call_tool("damsel_query", arguments.clone());
+        assert!(tool_failed(&response), "{arguments}: {response:#}");
+    }
+}
+
+/// An analyzed static x86_64 ELF of `functions` functions `f0`, `f1`, ...
+/// where each calls `calls` others, built with the C compiler. `None` where
+/// there is no compiler or the host is not x86_64. Returns the project
+/// directory.
+fn build_call_graph(dir: &Path, functions: usize, calls: usize) -> Option<PathBuf> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let mut source = String::from(".text\n");
+    for at in 0..functions {
+        source.push_str(&format!(".globl f{at}\n.type f{at},@function\nf{at}:\n"));
+        for call in 0..calls {
+            let to = (at * (2 * call + 3) + call * 7919 + 1) % functions;
+            source.push_str(&format!("\tcall f{to}\n"));
+        }
+        source.push_str(&format!("\tret\n.size f{at}, .-f{at}\n"));
+    }
+    source.push_str(".globl _start\n.type _start,@function\n_start:\n\tcall f0\n\tret\n");
+    source.push_str(".size _start, .-_start\n");
+    build_from_source(dir, &source)
+}
+
+/// Assemble and link `source` as a static x86_64 ELF and analyze it.
+fn build_from_source(dir: &Path, source: &str) -> Option<PathBuf> {
+    let asm = dir.join("graph.s");
+    std::fs::write(&asm, source).expect("write source");
+    let target = dir.join("graph");
+    let built = std::process::Command::new("cc")
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-Wl,-Ttext=0x401000",
+            "-o",
+        ])
+        .arg(&target)
+        .arg(&asm)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !built {
+        return None;
+    }
+    Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+        .env_remove("DAMSEL_ACTOR")
+        .arg("analyze")
+        .arg(&target)
+        .assert()
+        .success();
+    Some(dir.join("graph.damsel"))
+}
+
+/// An analyzed ELF where `callers` functions `c0`, `c1`, ... each call `f0`.
+fn build_fan_in(dir: &Path, callers: usize) -> Option<PathBuf> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let mut source = String::from(".text\n");
+    source.push_str(".globl f0\n.type f0,@function\nf0:\n\tret\n.size f0, .-f0\n");
+    for at in 0..callers {
+        source.push_str(&format!(".globl c{at}\n.type c{at},@function\nc{at}:\n"));
+        source.push_str(&format!("\tcall f0\n\tret\n.size c{at}, .-c{at}\n"));
+    }
+    source.push_str(".globl _start\n.type _start,@function\n_start:\n\tcall f0\n\tret\n");
+    source.push_str(".size _start, .-_start\n");
+    build_from_source(dir, &source)
+}
+
+/// A flat list of callers at depth 1 keeps the exact count of the rows
+/// that did not fit: the walk is not cut before the answer is.
+#[test]
+fn damsel_query_callers_of_counts_every_caller_at_depth_one() {
+    let dir = smoke_dir("query-fan-in");
+    let Some(project) = build_fan_in(&dir, 5_999) else {
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
+        return;
+    };
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let response = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": project.display().to_string(), "callers_of": "f0" }),
+    );
+    assert!(!tool_failed(&response), "{response:#}");
+    let document = structured(&response);
+    assert_eq!(document["truncated"], true);
+    let shown = document["callers"].as_array().expect("callers").len() as u64;
+    let omitted = document["omitted_rows"]["/callers"].as_u64().expect("omitted");
+    // 5,999 callers plus _start.
+    assert_eq!(shown + omitted, 6_000, "{} shown, {omitted} omitted", shown);
+}
+
+/// The fields of the path query that the CLI rejects are rejected here too,
+/// and a null caller or callee field is an absent one.
+#[test]
+fn damsel_query_path_call_takes_no_node_bound_and_null_means_absent() {
+    let dir = smoke_dir("query-path-fields");
+    let Some(project) = build_call_graph(&dir, 20, 2) else {
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
+        return;
+    };
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let path = project.display().to_string();
+    let response = session.call_tool(
+        "damsel_query",
+        serde_json::json!({ "project": path, "from": "f0", "to": "f1", "max_nodes": 5 }),
+    );
+    assert!(tool_failed(&response), "{response:#}");
+    for field in ["callers_of", "callees_of"] {
+        let response = session.call_tool(
+            "damsel_query",
+            serde_json::json!({ "project": path, "from": "f0", "to": "f1", field: null }),
+        );
+        assert!(!tool_failed(&response), "{field}: {response:#}");
+    }
+}
+
+/// The functions of a `tree` value, the root included.
+fn tree_nodes(tree: &Value) -> usize {
+    1 + tree["children"]
+        .as_array()
+        .map_or(0, |children| children.iter().map(tree_nodes).sum())
+}
+
+/// A tree over `max_bytes` keeps the nodes that fit, from the root down,
+/// and says it was cut; it is not replaced by a bare root.
+#[test]
+fn damsel_query_tree_over_max_bytes_keeps_the_nodes_that_fit() {
+    let dir = smoke_dir("query-tree-bound");
+    let Some(project) = build_call_graph(&dir, 3_000, 8) else {
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
+        return;
+    };
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let path = project.display().to_string();
+    for (depth, max_bytes) in [(4, 4096), (6, 16384), (3, 2048)] {
+        let response = session.call_tool(
+            "damsel_query",
+            serde_json::json!({
+                "project": path, "callees_of": "f0", "depth": depth,
+                "max_nodes": 100000, "max_bytes": max_bytes
+            }),
+        );
+        assert!(!tool_failed(&response), "{response:#}");
+        let text = tool_text(&response);
+        assert!(
+            text.len() <= max_bytes,
+            "{} bytes > {max_bytes}",
+            text.len()
+        );
+        let document = structured(&response);
+        assert_eq!(document["truncated"], true, "{text}");
+        // More than the root and its direct callees: a tree of depth.
+        let nodes = tree_nodes(&document["tree"]);
+        assert!(
+            nodes > 10,
+            "depth {depth}, max_bytes {max_bytes}: {nodes} nodes in {text}"
+        );
+        // The kept and the omitted nodes are the nodes the CLI walks for
+        // the same bound.
+        let bound = max_bytes / 24 + 1;
+        let walked = Command::new(assert_cmd::cargo_bin!("damsel-cli"))
+            .env_remove("DAMSEL_ACTOR")
+            .args(["query", "--format", "json", "--callees-of", "f0"])
+            .arg(format!("--depth={depth}"))
+            .arg(format!("--max-nodes={bound}"))
+            .arg(&path)
+            .output()
+            .expect("run the CLI");
+        assert!(walked.status.success(), "{walked:?}");
+        let walked: Value = serde_json::from_slice(&walked.stdout).expect("CLI JSON");
+        let omitted = document["omitted_rows"]["/tree"].as_u64().expect("omitted");
+        assert_eq!(
+            nodes as u64 + omitted,
+            tree_nodes(&walked["tree"]) as u64,
+            "depth {depth}, max_bytes {max_bytes}: {text}"
+        );
+        let deepest = text.matches("\"depth\":").count();
+        assert!(deepest > 1, "{text}");
+        // The text and structuredContent are one document.
+        assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), document);
+    }
+}
+
+/// The peak resident memory of a live process, in kilobytes.
+#[cfg(target_os = "linux")]
+fn peak_resident_kb(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmHWM")
+}
+
+/// The server does not hold the whole answer of a request for a million
+/// nodes: its peak memory stays small while the bound still applies.
+#[cfg(target_os = "linux")]
+#[test]
+fn damsel_query_big_node_request_keeps_the_server_small() {
+    let dir = smoke_dir("query-server-memory");
+    let Some(project) = build_call_graph(&dir, 20_000, 8) else {
+        eprintln!("skipped: needs an x86_64 host with a C compiler");
+        return;
+    };
+    let mut session = McpSession::start(&dir);
+    session.request("initialize", serde_json::json!({}));
+    let before = peak_resident_kb(session.child.id());
+    let response = session.call_tool(
+        "damsel_query",
+        serde_json::json!({
+            "project": project.display().to_string(), "callees_of": "f0",
+            "depth": 7, "max_nodes": 1_000_000
+        }),
+    );
+    assert!(!tool_failed(&response), "{}", &tool_text(&response)[..200]);
+    assert_eq!(structured(&response)["truncated"], true);
+    assert!(tool_text(&response).len() <= 65536);
+    let after = peak_resident_kb(session.child.id());
+    assert!(
+        after < before + 40_000,
+        "server peak went from {before} kB to {after} kB"
+    );
+}
