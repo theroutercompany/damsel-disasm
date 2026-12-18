@@ -219,3 +219,36 @@ fn a_missing_file_is_an_error() {
     assert!(looks_like_elf(&path).is_err());
     assert!(ElfStringReader::open(&path).is_err());
 }
+
+/// `e_phoff` 0 means no program header table whatever `e_phnum` says. The
+/// loader maps nothing for such a file; the reader must not take the ELF
+/// header and what follows for program headers.
+#[test]
+fn a_file_with_no_program_header_table_is_not_read_from_its_first_bytes() {
+    let mut bytes = std::fs::read(fixture("elf-x86_64-dynamic")).expect("fixture");
+    // A string to point a made-up PT_LOAD at: the first run of printable
+    // bytes past the headers that ends in a NUL.
+    let text_at = (0x200..bytes.len() - 8)
+        .find(|&at| bytes[at..at + 6].iter().all(|b| b.is_ascii_alphabetic()) && bytes[at + 6] == 0)
+        .expect("a short string");
+    // With e_phoff 0 and three entries, entry 2 sits at bytes 112..168.
+    bytes[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+    bytes[0x38..0x3a].copy_from_slice(&3u16.to_le_bytes());
+    let entry = 2 * 56;
+    bytes[entry..entry + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    bytes[entry + 4..entry + 8].copy_from_slice(&4u32.to_le_bytes());
+    bytes[entry + 8..entry + 16].copy_from_slice(&(text_at as u64).to_le_bytes());
+    bytes[entry + 16..entry + 24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+    bytes[entry + 32..entry + 40].copy_from_slice(&16u64.to_le_bytes());
+    bytes[entry + 40..entry + 48].copy_from_slice(&16u64.to_le_bytes());
+    let path = temp_file("no-phoff", &bytes);
+
+    let image = load(&path).expect("loads");
+    assert_eq!(
+        read_elf_c_string(&image, 0x7000_0000, 16),
+        None,
+        "the loader maps nothing"
+    );
+    let reader = ElfStringReader::open(&path).expect("opens");
+    assert_eq!(reader.read_c_string(0x7000_0000, 16), None);
+}

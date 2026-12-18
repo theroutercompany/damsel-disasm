@@ -296,6 +296,27 @@ mod interrupt {
         SCAN_CUT.load(Ordering::SeqCst)
     }
 
+    /// Whether `pid` still names `strace` as its tracer, read from its
+    /// status now.
+    #[cfg(target_os = "linux")]
+    fn still_traced_by(pid: i32, strace: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| tracer_in(&status))
+            == Some(strace)
+    }
+
+    /// Whether a failed `pidfd_open` leaves the signal by process number
+    /// as the way: only where the call does not exist (`ENOSYS`, an old
+    /// kernel) or a filter forbids it (`EPERM`). `ESRCH` is a process that
+    /// ended since the scan, which is just what the descriptor is for,
+    /// and `EMFILE` and `ENFILE` say nothing of the process: its number
+    /// may be another process's by now.
+    #[cfg(target_os = "linux")]
+    fn pidfd_error_allows_the_number(errno: i32) -> bool {
+        matches!(errno, libc::ENOSYS | libc::EPERM)
+    }
+
     /// Send `signal` to `pid` if strace is still its tracer. The process
     /// is held by a descriptor first, so that its id cannot go to another
     /// process between the check and the signal.
@@ -307,11 +328,7 @@ mod interrupt {
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
             if fd >= 0 {
                 let fd = fd as libc::c_int;
-                let still = std::fs::read_to_string(format!("/proc/{pid}/status"))
-                    .ok()
-                    .and_then(|status| tracer_in(&status))
-                    == Some(strace);
-                if still {
+                if still_traced_by(pid, strace) {
                     // SAFETY: a signal to the process the descriptor
                     // holds; no `siginfo`, no flags.
                     unsafe {
@@ -330,9 +347,21 @@ mod interrupt {
                 }
                 return;
             }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if !pidfd_error_allows_the_number(errno) {
+                return;
+            }
+            // No descriptor to be had: the number, as the scan read it,
+            // once more checked to be a process strace still traces.
+            if !still_traced_by(pid, strace) {
+                return;
+            }
         }
-        // No descriptor (an old kernel): the id, as the scan read it.
-        // SAFETY: a signal to a process that strace traced a moment ago.
+        // `observe trace` runs on Linux only: elsewhere there is no
+        // tracer to check.
+        #[cfg(not(target_os = "linux"))]
+        let _ = strace;
+        // SAFETY: a signal to a process that strace traces.
         unsafe {
             libc::kill(pid, signal);
         }
@@ -377,6 +406,86 @@ mod interrupt {
         // SAFETY: a signal to the process this command started.
         unsafe {
             libc::kill(strace as i32, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::{pidfd_error_allows_the_number, still_traced_by};
+
+        #[test]
+        fn only_a_missing_or_forbidden_pidfd_open_falls_back_to_the_number() {
+            assert!(pidfd_error_allows_the_number(libc::ENOSYS));
+            assert!(pidfd_error_allows_the_number(libc::EPERM));
+            for errno in [libc::ESRCH, libc::EMFILE, libc::ENFILE, libc::EINVAL, 0] {
+                assert!(!pidfd_error_allows_the_number(errno), "{errno}");
+            }
+        }
+
+        #[test]
+        fn a_process_that_strace_runs_is_traced_by_that_strace() {
+            use std::process::{Command, Stdio};
+            let spawned = Command::new("strace")
+                .args(["-o", "/dev/null", "sleep", "30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            let Ok(mut strace) = spawned else {
+                assert!(
+                    !std::env::var_os("CI").is_some_and(|value| {
+                        !(value.is_empty() || value == "false" || value == "0")
+                    }),
+                    "strace is not on PATH; CI installs strace for these tests"
+                );
+                eprintln!("skipped: strace is not on PATH");
+                return;
+            };
+            let tracer = strace.id();
+            // The program strace runs is its child; wait for it.
+            let children = format!("/proc/{tracer}/task/{tracer}/children");
+            let mut child = None;
+            for _ in 0..200 {
+                let text = std::fs::read_to_string(&children).unwrap_or_default();
+                if let Some(pid) = text
+                    .split_whitespace()
+                    .next()
+                    .and_then(|pid| pid.parse::<i32>().ok())
+                {
+                    // Traced once its status names the tracer.
+                    if still_traced_by(pid, tracer) {
+                        child = Some(pid);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let child = child;
+            if let Some(pid) = child {
+                assert!(!still_traced_by(pid, tracer + 1));
+                assert!(!still_traced_by(pid, 1));
+            }
+            if let Some(pid) = child {
+                // SAFETY: ends the program started above, by its number.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = strace.kill();
+            let _ = strace.wait();
+            assert!(
+                child.is_some(),
+                "the program strace ran was not seen as traced by it"
+            );
+        }
+
+        #[test]
+        fn a_process_is_traced_by_the_tracer_its_status_names() {
+            let own = std::process::id();
+            // This test process is traced by nobody (or by a debugger,
+            // never by the numbers asked here).
+            assert!(!still_traced_by(own as i32, own));
+            assert!(!still_traced_by(own as i32, 0xffff_fff0));
+            // No such process.
+            assert!(!still_traced_by(i32::MAX, 1));
         }
     }
 }
@@ -467,6 +576,21 @@ fn log_dir(keep: Option<&Path>) -> Result<LogDir, CliRunError> {
             .ancestors()
             .find(|near| near.as_os_str().is_empty() || near.exists())
         {
+            // A `..` in the part still to be made could lead out of the
+            // directories judged below, and what is made before it is
+            // walked back is left behind: refused before anything is
+            // made. A `..` in the part that exists makes nothing and is
+            // judged by its real path.
+            let to_make = keep.strip_prefix(near).unwrap_or(keep);
+            if to_make
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(unwritable(format!(
+                    "{}: a `..` after a directory that does not exist yet is not taken; name the directory without it",
+                    keep.display()
+                )));
+            }
             let near = if near.as_os_str().is_empty() {
                 Path::new(".")
             } else {
@@ -735,14 +859,26 @@ fn trace_project_of(
     Some(project_use(&beside, true, "beside the file"))
 }
 
-fn add_trace_project_names(
-    report: &mut TraceReport,
-    projects: &[PathBuf],
-) -> Result<Vec<String>, CliRunError> {
-    let mut given = projects
+/// The projects given with `--project`, found and checked. A run
+/// checks them before the program starts: no program runs for a project
+/// that is refused.
+fn given_projects(projects: &[PathBuf]) -> Result<Vec<GivenProject>, CliRunError> {
+    projects
         .iter()
         .map(|project| {
             let dir = resolve_project_dir(project)?;
+            // The path is carried as text and opened from that text: a
+            // path that is not UTF-8 would open another project than
+            // the one named.
+            if dir.to_str().is_none() {
+                return Err(CliRunError::command(
+                    "project_not_found",
+                    format!(
+                        "the project path `{}` is not valid UTF-8; name it with a path that is",
+                        shown(&dir.to_string_lossy())
+                    ),
+                ));
+            }
             let file_name = dir
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -754,7 +890,10 @@ fn add_trace_project_names(
                 used: false,
             })
         })
-        .collect::<Result<Vec<_>, CliRunError>>()?;
+        .collect()
+}
+
+fn add_trace_project_names(report: &mut TraceReport, mut given: Vec<GivenProject>) -> Vec<String> {
     let own_uid = KernelSettings::read().effective_uid;
 
     // The project of each module that has one to use, opened once.
@@ -787,7 +926,7 @@ fn add_trace_project_names(
     if !project_of.is_empty() {
         name_frames(report, &mut opened, project_of, MAX_TRACE_FUNCTIONS);
     }
-    Ok(given
+    given
         .iter()
         .filter(|project| !project.used)
         .map(|project| match &project.file_name {
@@ -800,7 +939,7 @@ fn add_trace_project_names(
                 project.dir.display()
             ),
         })
-        .collect())
+        .collect()
 }
 
 /// Name the frames with the functions of the projects of their
@@ -813,6 +952,10 @@ fn add_trace_project_names(
 /// when no frame has it any more, before any name is read from a
 /// project: the names of one report are limited in all, and a report
 /// that came full has room for the names that take their place.
+///
+/// A frame that holds a name from the symbols of its file stays in that
+/// function when the project knows the function and has no name for it,
+/// as a thread does in `observe snapshot`.
 ///
 /// What is kept of a project's answers is one entry for an address, and
 /// a log chooses how many addresses it names and in how many files with
@@ -861,6 +1004,9 @@ fn name_frames<S: FunctionSource>(
     let mut not_asked = 0u64;
     // Answers about addresses kept by all the projects together.
     let mut kept_in_all = 0usize;
+    // (project, start of a function) -> the project has no name for it,
+    // for the functions a frame with a name from symbols was asked about.
+    let mut no_name: HashMap<(usize, u64), bool> = HashMap::new();
     let gave_up = |project: &mut ProjectUse, named: u64, error: &str| {
         project.used = named > 0;
         project.detail = Some(if named > 0 {
@@ -902,6 +1048,35 @@ fn name_frames<S: FunctionSource>(
                 continue;
             }
         };
+        // The project knows the function and has no name for it: a frame
+        // that holds a name from the symbols of its file keeps it, with
+        // its source, as a thread does in `observe snapshot`.
+        if frame
+            .function
+            .and_then(|old| functions.get(old as usize))
+            .is_some_and(|old| old.name.is_some())
+        {
+            let unnamed = match no_name.get(&(index, start)) {
+                Some(unnamed) => Ok(*unnamed),
+                None => project.has_no_name(start),
+            };
+            match unnamed {
+                Ok(true) => {
+                    no_name.insert((index, start), true);
+                    continue;
+                }
+                Ok(false) => {
+                    no_name.insert((index, start), false);
+                }
+                Err(error) => {
+                    project_of.remove(path);
+                    if let Some(project) = modules[at].project.as_mut() {
+                        gave_up(project, frames_named.get(&at).copied().unwrap_or(0), &error);
+                    }
+                    continue;
+                }
+            }
+        }
         let function = match placed.get(&(index, start)) {
             Some(function) => *function,
             None => {
@@ -1005,6 +1180,8 @@ pub(crate) fn handle_trace(
     output_settings: &output::OutputSettings,
 ) -> Result<(), CliRunError> {
     let json = output_settings.format == output::OutputFormat::Json;
+    // Given before a run, so that no program runs for a bad project.
+    let mut given = None;
     let (log, info, _dir) = match request.import {
         Some(path) => {
             if !cfg!(target_os = "linux") {
@@ -1042,6 +1219,7 @@ pub(crate) fn handle_trace(
                     "name a program to run after `--`, or a saved log with `--import`",
                 ));
             }
+            given = Some(given_projects(request.projects)?);
             let (mut log, info, dir) =
                 run_strace(request.program, request.syscalls, request.keep, json)?;
             // The program ran on this kernel.
@@ -1050,12 +1228,16 @@ pub(crate) fn handle_trace(
         }
     };
     let mut report = damsel_observe::trace_report(log).map_err(map_trace_error)?;
+    let given = match given {
+        Some(given) => given,
+        None => given_projects(request.projects)?,
+    };
     if let Some(dir) = &_dir
         && interrupt::happened()
     {
         return Err(interrupted(dir));
     }
-    let notes = add_trace_project_names(&mut report, request.projects)?;
+    let notes = add_trace_project_names(&mut report, given);
     if let Some(dir) = &_dir
         && interrupt::happened()
     {
@@ -1066,7 +1248,7 @@ pub(crate) fn handle_trace(
         report.notes.push(if interrupt::from_process() {
             "a signal was sent to this command during the run and passed on to the program; the trace is what the program did until it ended".to_string()
         } else {
-            "a signal came from the terminal during the run; the terminal sent it to the program too, and this command did not pass it on; the trace is what the program did until it ended".to_string()
+            "a signal came from the terminal during the run; the terminal sends it to the foreground process group, which holds the program unless it left that group, and this command did not pass it on; the trace is what the program did until it ended".to_string()
         });
         if interrupt::scan_cut() {
             report.notes.push(
@@ -1532,6 +1714,8 @@ mod tests {
         starts_fail_after: usize,
         /// Asking for a name fails from this many asked on.
         names_fail_after: usize,
+        /// The project knows the functions and has no name for them.
+        unnamed: bool,
     }
 
     impl Functions {
@@ -1542,6 +1726,14 @@ mod tests {
                 names_asked: Rc::new(Cell::new(0)),
                 starts_fail_after: usize::MAX,
                 names_fail_after: usize::MAX,
+                unnamed: false,
+            }
+        }
+
+        fn unnamed() -> Self {
+            Self {
+                unnamed: true,
+                ..Self::named(String::new())
             }
         }
     }
@@ -1560,7 +1752,14 @@ mod tests {
                 return Err("the database is gone".to_string());
             }
             self.names_asked.set(self.names_asked.get() + 1);
-            Ok(Some(self.name.clone()))
+            Ok((!self.unnamed).then(|| self.name.clone()))
+        }
+
+        fn name_len_of(&self, _start: u64) -> Result<Option<u64>, String> {
+            if self.names_asked.get() >= self.names_fail_after {
+                return Err("the database is gone".to_string());
+            }
+            Ok((!self.unnamed).then_some(self.name.len() as u64))
         }
     }
 
@@ -1687,6 +1886,29 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_in_a_project_function_without_a_name_keeps_its_symbol_name() {
+        // The file's symbols name the functions; the project knows them
+        // and has no name for any: the frames keep the names they had,
+        // with their source, and nothing is left out.
+        let mut report = report(4, "from_symbols");
+        name(&mut report, Functions::unnamed());
+        let mut frames = 0;
+        for frame in report
+            .events
+            .iter()
+            .flat_map(|event| event.frames.iter())
+            .filter(|frame| frame.function.is_some())
+        {
+            let function = &report.functions[frame.function.expect("a function") as usize];
+            assert_eq!(function.name.as_deref(), Some("from_symbols"));
+            assert_ne!(function.source, NameSource::Project);
+            frames += 1;
+        }
+        assert_eq!(frames, 16);
+        assert_eq!(left_out(&report), 0);
+    }
+
+    #[test]
     fn the_text_of_a_trace_is_written_as_it_is_made_and_stops_when_it_cannot_be() {
         let report = report(1_000, "f");
         let info = RunInfo {
@@ -1731,7 +1953,8 @@ mod tests {
         let (starts_asked, names_asked) =
             (project.starts_asked.clone(), project.names_asked.clone());
         name(&mut report, project);
-        assert_eq!((starts_asked.get(), names_asked.get()), (200, 100));
+        // A name that does not fit is not read: 64 of the 100 are.
+        assert_eq!((starts_asked.get(), names_asked.get()), (200, 64));
         // The names of the symbols went before the project's came: the
         // report holds as many names as before, each once, and every
         // frame is in a function of the project.

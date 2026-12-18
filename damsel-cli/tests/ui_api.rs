@@ -36,6 +36,8 @@ impl UiServer {
             .args(["ui", "--no-open", "--port", "0"])
             // Annotation writes are attributed to this variable's value.
             .env_remove("DAMSEL_ACTOR")
+            // A held index stands for a stuck build: give up on it quickly.
+            .env("DAMSEL_NAV_WAIT_MS", "250")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

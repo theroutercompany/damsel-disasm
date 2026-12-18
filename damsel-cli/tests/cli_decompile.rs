@@ -12,6 +12,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Tells apart scratch directories made in the same clock tick: the
+/// clock of some hosts counts only microseconds, and tests run in parallel.
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -67,8 +71,9 @@ fn scratch_dir(name: &str) -> Scratch {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
+    let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "damsel-cli-decompile-{name}-{}-{nanos}",
+        "damsel-cli-decompile-{name}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
@@ -692,6 +697,170 @@ fn elf_symbol_name_with_pipe_selects_the_function() {
 }
 
 const PIPE_FN_ADDRESS: u64 = 0x401010;
+
+// A symbol named `weird` and another named `weird|name`: each exact name
+// selects its own function, although the seed of `weird|name` is named
+// `weird` (the seed payload cuts names at `|`).
+#[test]
+fn elf_name_before_a_pipe_selects_its_own_symbol() {
+    let target = scratch_dir("pipe-prefix").file("pipe-prefix");
+    if !build_elf(&target, PIPE_AND_PREFIX_ASM) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    for (name, address) in [("weird", PREFIX_FN_ADDRESS), ("weird|name", PIPE_FN_ADDRESS)] {
+        let by_name = decompile_json(&target, &["--function", name]);
+        let by_address = decompile_json(&target, &["--function", &format!("{address:#x}")]);
+        assert!(!lines(&by_name).is_empty(), "{name}");
+        assert_eq!(body_lines(&by_name), body_lines(&by_address), "{name}");
+    }
+}
+
+const PREFIX_FN_ADDRESS: u64 = 0x401020;
+
+// A function renamed to the part of its `|` symbol name before the `|` is
+// selected by that name when no symbol has it as its whole name.
+#[test]
+fn elf_rename_to_the_part_before_a_pipe_selects_the_function() {
+    let target = scratch_dir("pipe-rename").file("pipe-named");
+    if !build_pipe_named_elf(&target) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+    damsel()
+        .arg("annotate")
+        .arg(&target)
+        .args(["--function", &format!("{PIPE_FN_ADDRESS:#x}"), "--rename", "weird"])
+        .assert()
+        .success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address = decompile_json(&target, &["--function", &format!("{PIPE_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
+// A function with both `weird|name` and a local `weird` keeps `weird` as a
+// whole name of its own, so another function's local `weird` does not take
+// the selection from it.
+#[test]
+fn elf_whole_name_alias_keeps_the_lower_function() {
+    let target = scratch_dir("pipe-alias").file("pipe-alias");
+    if !build_elf_from(&target, &[PIPE_WITH_ALIAS_ASM, LOCAL_WEIRD_ASM]) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address = decompile_json(&target, &["--function", &format!("{PIPE_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
+// A data symbol named `weird` is no function, so it does not make the
+// function `weird|name` give up the name `weird`.
+#[test]
+fn elf_data_symbol_does_not_take_a_cut_name() {
+    let target = scratch_dir("pipe-data").file("pipe-data");
+    let asm = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+         .p2align 4\n.globl \"weird|name\"\n.type \"weird|name\",@function\n\"weird|name\":\n\
+         \tmov $7, %eax\n\tadd $5, %eax\n\tret\n\t.size \"weird|name\", .-\"weird|name\"\n\
+         .data\n.globl weird\n.type weird,@object\nweird:\n\t.quad 1\n\t.size weird, 8\n";
+    if !build_elf(&target, asm) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address = decompile_json(&target, &["--function", &format!("{PIPE_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
+/// `_start` at 0x401000, `weird|a` at 0x401010, `weird|b` at 0x401020,
+/// `other` at `RENAMED_FN_ADDRESS` and `weird` at 0x401040, each a
+/// different body.
+const TWO_CUTS_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+     .p2align 4\n.globl \"weird|a\"\n.type \"weird|a\",@function\n\"weird|a\":\n\tmov $2, %eax\n\tret\n\t.size \"weird|a\", .-\"weird|a\"\n\
+     .p2align 4\n.globl \"weird|b\"\n.type \"weird|b\",@function\n\"weird|b\":\n\tmov $3, %eax\n\tret\n\t.size \"weird|b\", .-\"weird|b\"\n\
+     .p2align 4\n.globl other\n.type other,@function\nother:\n\tmov $4, %eax\n\tret\n\t.size other, .-other\n\
+     .p2align 4\n.globl weird\n.type weird,@function\nweird:\n\tmov $5, %eax\n\tret\n\t.size weird, .-weird\n";
+
+const RENAMED_FN_ADDRESS: u64 = 0x401030;
+
+// Two cut names before it do not hide a function renamed to the selector:
+// the rename is found before the symbol of that whole name.
+#[test]
+fn elf_rename_after_two_cut_names_is_found() {
+    let target = scratch_dir("pipe-two-cuts").file("pipe-two-cuts");
+    if !build_elf(&target, TWO_CUTS_ASM) {
+        eprintln!("skipping: no C compiler for an x86_64 ELF");
+        return;
+    }
+    damsel().arg("analyze").arg(&target).assert().success();
+    damsel()
+        .arg("annotate")
+        .arg(&target)
+        .args(["--function", &format!("{RENAMED_FN_ADDRESS:#x}"), "--rename", "weird"])
+        .assert()
+        .success();
+
+    let by_name = decompile_json(&target, &["--function", "weird"]);
+    let by_address =
+        decompile_json(&target, &["--function", &format!("{RENAMED_FN_ADDRESS:#x}")]);
+    assert!(!lines(&by_name).is_empty());
+    assert_eq!(body_lines(&by_name), body_lines(&by_address));
+}
+
+/// `_start` at 0x401000 and, at `PIPE_FN_ADDRESS`, a function with the
+/// global symbol `weird|name` and the local alias `weird` (returns 12).
+const PIPE_WITH_ALIAS_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+     .p2align 4\n.globl \"weird|name\"\n.type \"weird|name\",@function\n.type weird,@function\n\"weird|name\":\nweird:\n\
+     \tmov $7, %eax\n\tadd $5, %eax\n\tret\n\t.size \"weird|name\", .-\"weird|name\"\n\t.size weird, .-weird\n";
+
+/// A second object whose local function `weird` (returns 1) links after
+/// the first object's text.
+const LOCAL_WEIRD_ASM: &str = ".text\n.p2align 4\n.type weird,@function\nweird:\n\
+     \tmov $1, %eax\n\tret\n\t.size weird, .-weird\n";
+
+/// Assemble and link `sources`, in order, into a static x86_64 ELF at `out`
+/// with its text at 0x401000; `false` without a C compiler.
+fn build_elf_from(out: &Path, sources: &[&str]) -> bool {
+    let mut command = std::process::Command::new("cc");
+    command.args(["-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x401000", "-o"]).arg(out);
+    for (index, asm) in sources.iter().enumerate() {
+        let source = out.with_extension(format!("{index}.s"));
+        std::fs::write(&source, asm).expect("write asm");
+        command.arg(&source);
+    }
+    command.status().is_ok_and(|status| status.success())
+}
+
+/// `_start` at 0x401000, `weird|name` at `PIPE_FN_ADDRESS` (returns 12)
+/// and `weird` at `PREFIX_FN_ADDRESS` (returns 1).
+const PIPE_AND_PREFIX_ASM: &str = ".text\n.globl _start\n.type _start,@function\n_start:\n\tret\n\t.size _start, .-_start\n\
+     .p2align 4\n.globl \"weird|name\"\n.type \"weird|name\",@function\n\"weird|name\":\n\
+     \tmov $7, %eax\n\tadd $5, %eax\n\tret\n\t.size \"weird|name\", .-\"weird|name\"\n\
+     .p2align 4\n.globl weird\n.type weird,@function\nweird:\n\
+     \tmov $1, %eax\n\tret\n\t.size weird, .-weird\n";
+
+/// Assemble and link `asm` into a static x86_64 ELF at `out` with its text
+/// at 0x401000; `false` without a C compiler.
+fn build_elf(out: &Path, asm: &str) -> bool {
+    let source = out.with_extension("s");
+    std::fs::write(&source, asm).expect("write asm");
+    std::process::Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x401000", "-o"])
+        .arg(out)
+        .arg(&source)
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 /// A static x86_64 ELF with `_start` at 0x401000 and a function
 /// symbol `weird|name` at `PIPE_FN_ADDRESS`, written to `out` beside its

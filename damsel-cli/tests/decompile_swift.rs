@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Tells apart scratch directories made in the same clock tick: the
+/// clock of some hosts counts only microseconds, and tests run in parallel.
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const PUBLIC_ADD: &str = "_$s17DamselSwiftSample9publicAddyS2iF";
 
 /// A scratch directory that is removed when the test ends.
@@ -20,8 +24,9 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
+        let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "damsel-decompile-swift-{name}-{}-{nanos}",
+            "damsel-decompile-swift-{name}-{}-{nanos}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create scratch dir");

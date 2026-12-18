@@ -800,6 +800,54 @@ fn elf_name_may_resolve(
     }))
 }
 
+/// Whether `selector` names the function at `address` only as the part
+/// before `|` of a longer symbol name there, while another defined symbol
+/// has `selector` as its whole name. A rename to the cut part, with no
+/// symbol of that whole name, still selects the function, and so does a
+/// symbol at `address` whose whole name is `selector`. Only a text symbol
+/// competes: the seeds are text symbols, so a data symbol names no
+/// function.
+fn elf_name_is_cut(image: &damsel_elf::ElfImage, address: u64, selector: &str) -> bool {
+    let defined = || image.symbols.iter().filter(|symbol| symbol.defined);
+    !defined().any(|symbol| symbol.address == address && symbol.name == selector)
+        && defined().any(|symbol| {
+            symbol.is_text && symbol.name == selector && symbol.address != address
+        })
+        && defined().any(|symbol| {
+            symbol.address == address
+                && symbol.name.len() > selector.len()
+                && symbol.name.split('|').next() == Some(selector)
+        })
+}
+
+/// The first function named `selector`, in address order, whose name is
+/// not cut (see [`elf_name_is_cut`]). Reads more names while every name
+/// read so far is cut, so cut names never hide a later match.
+fn elf_first_uncut_named(
+    index: &FunctionIndex<'_>,
+    image: &damsel_elf::ElfImage,
+    selector: &str,
+) -> Result<Option<FunctionEntry>, CliRunError> {
+    let mut limit = 2usize;
+    loop {
+        let entries = index
+            .lookup
+            .entries_named(selector, limit)
+            .map_err(map_store_error)?;
+        let read = entries.len();
+        if let Some(function) = entries
+            .into_iter()
+            .find(|function| !elf_name_is_cut(image, function.address, selector))
+        {
+            return Ok(Some(function));
+        }
+        if read < limit {
+            return Ok(None);
+        }
+        limit = limit.saturating_mul(2);
+    }
+}
+
 fn handle_decompile_elf(
     project: PathBuf,
     selector: &str,
@@ -862,13 +910,16 @@ fn handle_decompile_elf(
             }
         },
         None => {
-            let by_name = index.named(selector)?.into_iter().next();
+            // A seed's name is its symbol's name up to the first `|`, so
+            // `weird` also names the seed of `weird|name`. Such a cut name
+            // gives way to a symbol whose whole name is the selector.
+            let by_name = elf_first_uncut_named(&index, &image, selector)?;
             let found = match by_name {
                 Some(function) => Some(function),
                 None => match image
                     .symbols
                     .iter()
-                    .filter(|symbol| symbol.defined && symbol.name == selector)
+                    .filter(|symbol| symbol.defined && symbol.is_text && symbol.name == selector)
                     .map(|symbol| symbol.address)
                     .min()
                 {

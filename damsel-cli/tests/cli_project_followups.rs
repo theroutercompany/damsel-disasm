@@ -48,7 +48,11 @@ impl Drop for Scratch {
 /// `damsel <args>` with `DAMSEL_NAV_INDEX` set to `mode` (`None`: not set).
 fn run(mode: Option<&str>, args: &[&str]) -> Output {
     let mut command = Command::new(BIN);
-    command.args(args).env_remove("DAMSEL_ACTOR");
+    // A held index stands for a stuck build: give up on it quickly.
+    command
+        .args(args)
+        .env_remove("DAMSEL_ACTOR")
+        .env("DAMSEL_NAV_WAIT_MS", "250");
     match mode {
         Some(mode) => command.env(NAV_INDEX, mode),
         None => command.env_remove(NAV_INDEX),
