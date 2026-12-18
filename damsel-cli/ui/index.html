@@ -258,6 +258,15 @@
               >Overview</button>
               <button
                 class="tool-button"
+                id="call-path-button"
+                type="button"
+                aria-pressed="false"
+                aria-controls="call-path-pane"
+                title="The shortest call paths between two functions (p)"
+                hidden
+              >Call path</button>
+              <button
+                class="tool-button"
                 id="calls-button"
                 type="button"
                 aria-pressed="false"
@@ -588,6 +597,71 @@
                 </table>
               </div>
             </section>
+            <section class="find-pane call-path-pane" id="call-path-pane" aria-labelledby="call-path-title" hidden>
+              <div class="section-head find-head">
+                <p class="micro-label">Image</p>
+                <h2 id="call-path-title">Call path</h2>
+                <button class="bookmark-remove find-close" id="call-path-close" type="button" title="Close the call path (Esc)" aria-label="Close the call path">×</button>
+              </div>
+              <form class="call-path-form" id="call-path-form" autocomplete="off">
+                <div class="call-path-field">
+                  <label for="call-path-from">From</label>
+                  <div class="suggest-anchor">
+                    <input
+                      id="call-path-from"
+                      class="mono"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded="false"
+                      aria-controls="call-path-from-suggestions"
+                      placeholder="Any entry point"
+                    >
+                    <div class="suggest-box is-floating" id="call-path-from-suggest" hidden>
+                      <ul class="suggest-list" id="call-path-from-suggestions" role="listbox" aria-label="Functions that match, best first"></ul>
+                      <p class="suggest-count" id="call-path-from-count" role="status"></p>
+                    </div>
+                  </div>
+                  <label class="checkline call-path-check" title="The entry point of the image, main and its constructors; its dynamic exports only where those reach nothing">
+                    <input id="call-path-any" type="checkbox" checked>
+                    <span>Any entry point</span>
+                  </label>
+                </div>
+                <div class="call-path-field">
+                  <label for="call-path-to">To</label>
+                  <div class="suggest-anchor">
+                    <input
+                      id="call-path-to"
+                      class="mono"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded="false"
+                      aria-controls="call-path-to-suggestions"
+                      placeholder="The function of the selected row"
+                    >
+                    <div class="suggest-box is-floating" id="call-path-to-suggest" hidden>
+                      <ul class="suggest-list" id="call-path-to-suggestions" role="listbox" aria-label="Functions that match, best first"></ul>
+                      <p class="suggest-count" id="call-path-to-count" role="status"></p>
+                    </div>
+                  </div>
+                </div>
+                <label class="checkline call-path-check" title="Find who reaches the target from anywhere: the nearest entry points and functions nothing calls">
+                  <input id="call-path-reverse" type="checkbox">
+                  <span>Reverse: who reaches the target</span>
+                </label>
+                <button class="tool-button" id="call-path-run" type="submit">Find paths</button>
+                <button class="tool-button" id="call-path-stop" type="button" hidden>Stop</button>
+              </form>
+              <p class="find-hint" id="call-path-hint">Direct calls only (<code>bl</code>, <code>call</code>): indirect calls and tail jumps are not followed, and a linear sweep of the code may read data in code as calls, and where an image has neither symbols nor unwind tables the function bounds are guessed. Up to five shortest paths; a click on a function or a call goes there. The first search of a file indexes its code in steps.</p>
+              <p class="find-status" id="call-path-status" role="status" aria-live="polite"></p>
+              <p class="find-status" id="call-path-progress"></p>
+              <p class="find-message" id="call-path-message" role="alert" hidden></p>
+              <ol class="call-path-results" id="call-path-results" aria-labelledby="call-path-title"></ol>
             <section class="functions-pane annotations-pane" id="annotations-pane" aria-labelledby="annotations-title" hidden>
               <div class="section-head functions-head">
                 <p class="micro-label">Project</p>

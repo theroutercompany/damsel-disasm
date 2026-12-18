@@ -653,6 +653,7 @@ fn collect_sections<'a>(
     file_len: u64,
     segments: &[Segment],
 ) -> Vec<Section> {
+    let index = SegmentIndex::new(segments);
     file.sections()
         .map(|section| {
             let segment_name = section
@@ -664,8 +665,7 @@ fn collect_sections<'a>(
             // A section whose segment holds no file bytes (the program's
             // `__TEXT` in a dSYM) has none either, whatever offset its
             // header gives.
-            let in_empty_segment =
-                segment_without_file_bytes(&segment_name, section.address(), segments);
+            let in_empty_segment = index.without_file_bytes(&segment_name, section.address());
             let file_range = section.file_range().filter(|_| !in_empty_segment);
             let (raw_file_offset, raw_file_size) = file_range.unwrap_or((0, 0));
             let file_size = clamped_file_size(raw_file_offset, raw_file_size, file_len);
@@ -695,7 +695,7 @@ fn collect_sections<'a>(
                 // the segment that holds its address. Any other section
                 // is clamped to the bytes the file holds.
                 size: if zerofill {
-                    zerofill_size(section.address(), section.size(), segments)
+                    index.zerofill_size(section.address(), section.size())
                 } else {
                     section.size().min(file_size)
                 },
@@ -708,37 +708,106 @@ fn collect_sections<'a>(
         .collect()
 }
 
-/// True when the segment named `segment_name` that holds `address` has
-/// no file bytes. A section whose segment is not found (an object file's
-/// one unnamed segment) is not judged here.
-pub(crate) fn segment_without_file_bytes(
-    segment_name: &str,
-    address: u64,
-    segments: &[Segment],
-) -> bool {
-    segments.iter().any(|segment| {
-        segment.name == segment_name
-            && segment.file_size == 0
-            && segment.size > 0
-            && address >= segment.address
-            && address - segment.address < segment.size
-    })
+thread_local! {
+    // Per thread: the loader does not fan out, so a load counts on the thread
+    // that called it, and tests in one binary do not see each other's probes.
+    static SEGMENT_INDEX_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// VM size of a zerofill section at `address`: its declared size, cut at
-/// the end of the segment that holds `address`, and 0 outside every
-/// segment.
-pub(crate) fn zerofill_size(address: u64, size: u64, segments: &[Segment]) -> u64 {
-    segments
-        .iter()
-        .filter_map(|segment| {
-            let end = segment.address.checked_add(segment.size)?;
-            (segment.address..end)
-                .contains(&address)
-                .then(|| size.min(end - address))
+/// How many searches of a [`SegmentIndex`] the calling thread has made. For
+/// tests of the open's cost, which should not depend on the clock.
+#[doc(hidden)]
+pub fn segment_index_probes() -> u64 {
+    SEGMENT_INDEX_PROBES.with(std::cell::Cell::get)
+}
+
+/// The segments of a file by address, for the questions each section asks
+/// of them. A scan of the segment list per section makes a file with many
+/// segments quadratic to open.
+pub(crate) struct SegmentIndex {
+    /// Per segment name, the segments with no file bytes and a size, by
+    /// address.
+    empty: std::collections::HashMap<String, Cover>,
+    /// Every segment whose end fits the address space.
+    all: Cover,
+}
+
+/// Ranges ordered by start, with the largest end so far: the largest end of
+/// the ranges that hold an address is found by one search.
+#[derive(Default)]
+struct Cover {
+    starts: Vec<u64>,
+    max_ends: Vec<u128>,
+}
+
+impl Cover {
+    fn new(mut ranges: Vec<(u64, u128)>) -> Self {
+        ranges.sort_unstable();
+        let mut max_end = 0u128;
+        let max_ends = ranges
+            .iter()
+            .map(|&(_, end)| {
+                max_end = max_end.max(end);
+                max_end
+            })
+            .collect();
+        Self {
+            starts: ranges.iter().map(|&(start, _)| start).collect(),
+            max_ends,
+        }
+    }
+
+    /// The largest end of the ranges that hold `address`.
+    fn end_holding(&self, address: u64) -> Option<u128> {
+        SEGMENT_INDEX_PROBES.with(|probes| probes.set(probes.get() + 1));
+        let at = self.starts.partition_point(|&start| start <= address);
+        let end = *self.max_ends.get(at.checked_sub(1)?)?;
+        (end > u128::from(address)).then_some(end)
+    }
+}
+
+impl SegmentIndex {
+    pub(crate) fn new(segments: &[Segment]) -> Self {
+        let mut empty: std::collections::HashMap<String, Vec<(u64, u128)>> = Default::default();
+        let mut all = Vec::new();
+        for segment in segments {
+            if segment.file_size == 0 && segment.size > 0 {
+                empty.entry(segment.name.clone()).or_default().push((
+                    segment.address,
+                    u128::from(segment.address) + u128::from(segment.size),
+                ));
+            }
+            if let Some(end) = segment.address.checked_add(segment.size) {
+                all.push((segment.address, u128::from(end)));
+            }
+        }
+        Self {
+            empty: empty
+                .into_iter()
+                .map(|(name, ranges)| (name, Cover::new(ranges)))
+                .collect(),
+            all: Cover::new(all),
+        }
+    }
+
+    /// True when the segment named `segment_name` that holds `address` has
+    /// no file bytes. A section whose segment is not found (an object file's
+    /// one unnamed segment) is not judged here.
+    pub(crate) fn without_file_bytes(&self, segment_name: &str, address: u64) -> bool {
+        self.empty
+            .get(segment_name)
+            .is_some_and(|cover| cover.end_holding(address).is_some())
+    }
+
+    /// VM size of a zerofill section at `address`: its declared size, cut at
+    /// the end of the segment that holds `address`, and 0 outside every
+    /// segment.
+    pub(crate) fn zerofill_size(&self, address: u64, size: u64) -> u64 {
+        self.all.end_holding(address).map_or(0, |end| {
+            // `end` is above `address` and within the address space.
+            size.min((end - u128::from(address)) as u64)
         })
-        .max()
-        .unwrap_or(0)
+    }
 }
 
 pub(crate) fn clamped_file_size(file_offset: u64, file_size: u64, file_len: u64) -> u64 {
@@ -1053,6 +1122,14 @@ fn augment_dysymtab_bindings_and_stubs(
             acc
         },
     );
+    let imports_by_dylib_and_exact_name = imports.iter().fold(
+        BTreeMap::<(String, String), &Import>::new(),
+        |mut acc, import| {
+            acc.entry((import.name.clone(), import.dylib.clone()))
+                .or_insert(import);
+            acc
+        },
+    );
     let lazy_bindings_by_sequence = binds
         .iter()
         .filter(|import| import.is_lazy)
@@ -1113,6 +1190,7 @@ fn augment_dysymtab_bindings_and_stubs(
                 &indirect_symbol_metadata,
                 &imports_by_name,
                 &imports_by_dylib_and_name,
+                &imports_by_dylib_and_exact_name,
             )?
             else {
                 continue;
@@ -1190,6 +1268,7 @@ fn augment_dysymtab_bindings_and_stubs(
                 &indirect_symbol_metadata,
                 &imports_by_name,
                 &imports_by_dylib_and_name,
+                &imports_by_dylib_and_exact_name,
             )?
             else {
                 continue;
@@ -1426,6 +1505,8 @@ fn normalize_import_name(name: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct IndirectSymbolMetadata {
+    /// The symbol name as the symbol table spells it.
+    raw_name: String,
     normalized_name: String,
     ordinal: Option<u32>,
     dylib: Option<String>,
@@ -2068,6 +2149,7 @@ fn build_indirect_symbol_metadata(
         result.insert(
             symbol_index,
             IndirectSymbolMetadata {
+                raw_name: name.to_string(),
                 normalized_name: normalize_import_name(name),
                 ordinal: Some(ordinal),
                 dylib,
@@ -2117,10 +2199,12 @@ fn resolve_indirect_symbol<'a>(
     metadata: &BTreeMap<usize, IndirectSymbolMetadata>,
     imports_by_name: &BTreeMap<String, Vec<&'a Import>>,
     imports_by_dylib_and_name: &BTreeMap<(String, String), &'a Import>,
+    imports_by_dylib_and_exact_name: &BTreeMap<(String, String), &'a Import>,
 ) -> Result<Option<ResolvedIndirectSymbol<'a>>> {
     let metadata_entry = metadata.get(&symbol_index.0);
-    let (normalized_name, ordinal, dylib_name) = if let Some(entry) = metadata_entry {
+    let (raw_name, normalized_name, ordinal, dylib_name) = if let Some(entry) = metadata_entry {
         (
+            entry.raw_name.clone(),
             entry.normalized_name.clone(),
             entry.ordinal,
             entry.dylib.clone(),
@@ -2139,7 +2223,12 @@ fn resolve_indirect_symbol<'a>(
             ))
         })?;
         let raw_name = raw_name.to_string();
-        (normalize_import_name(&raw_name), None, None)
+        (
+            raw_name.clone(),
+            normalize_import_name(&raw_name),
+            None,
+            None,
+        )
     };
 
     let import = resolve_import_for_indirect_symbol(
@@ -2150,6 +2239,18 @@ fn resolve_indirect_symbol<'a>(
         imports_by_name,
         imports_by_dylib_and_name,
     )?;
+    // The folded name can match several imports of one library (`_foo`,
+    // `__foo`, `_Foo`); the row with the exact name of the symbol is the one
+    // that the symbol binds.
+    let import = import.map(|found| {
+        if found.name == raw_name {
+            return found;
+        }
+        imports_by_dylib_and_exact_name
+            .get(&(raw_name.clone(), found.dylib.clone()))
+            .copied()
+            .unwrap_or(found)
+    });
     Ok(import.map(|import| ResolvedIndirectSymbol { ordinal, import }))
 }
 
