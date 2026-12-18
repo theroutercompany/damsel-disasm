@@ -162,3 +162,28 @@ test("the_export_open_action_goes_to_the_address", async () => {
   assert.equal(exportOpenAction({ address: "0x10", project: true }), "goto", "an export is not a slot");
   assert.equal(exportOpenAction({ address: null }), "none");
 });
+
+test("a_default_version_shows_two_at_signs_and_a_hidden_one_shows_one", async () => {
+  const { exportsPage, exportRowParts } = await loadApp();
+
+  const page = exportsPage({
+    exports: [
+      entry("foo", { version: "VERS_1", versionDefault: false }),
+      entry("foo", { version: "VERS_2", versionDefault: true }),
+      entry("bar", { version: null, versionDefault: true }),
+      entry("baz", { version: "V", versionDefault: "yes" }),
+    ],
+    total: 4,
+  });
+  assert.deepEqual(
+    page.rows.map((row) => row.versionDefault),
+    [false, true, false, false],
+  );
+  assert.equal(exportRowParts(page.rows[0]).name, "foo@VERS_1");
+  assert.equal(exportRowParts(page.rows[1]).name, "foo@@VERS_2");
+  assert.match(exportRowParts(page.rows[1]).title, /foo@@VERS_2/);
+  // No version, no `@`, whatever else the row says.
+  assert.equal(exportRowParts(page.rows[2]).name, "bar");
+  // An answer of an older server has no field: one `@`, as before.
+  assert.equal(exportRowParts(entry("foo", { version: "VERS_1" })).name, "foo@VERS_1");
+});
